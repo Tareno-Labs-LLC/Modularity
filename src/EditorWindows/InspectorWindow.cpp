@@ -10259,6 +10259,57 @@ void Engine::renderInspectorPanel() {
                     }
                 }
 
+                if (!cameraUses2D && !orthographic3D) {
+                    sectionRow("2.5D Camera");
+                    TexelSplatSettings& splat = obj.camera.texelSplat;
+                    if (boolRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT", "Texel Splatting"), &splat.enabled)) { changed = true; }
+                    if (splat.enabled) {
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_RESOLUTION", "Texels / Face"));
+                        if (ImGui::DragInt("##TexelSplatResolution", &splat.resolution, 4.0f, 32, 1024)) {
+                            splat.resolution = std::clamp(splat.resolution, 32, 1024);
+                            changed = true;
+                        }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_GRID", "Probe Grid Size"));
+                        if (ImGui::DragFloat("##TexelSplatGrid", &splat.gridSize, 0.05f, 0.05f, 100.0f, "%.2f")) {
+                            splat.gridSize = std::max(0.05f, splat.gridSize);
+                            changed = true;
+                        }
+                        if (boolRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_EXCLUDE_SPRITES", "Keep Sprites Crisp"), &splat.excludeSprites)) { changed = true; }
+                        if (boolRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_EYE_PROBE", "Eye Probe"), &splat.eyeProbe)) { changed = true; }
+                        if (splat.eyeProbe) {
+                            fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_EYE_BIAS", "Eye Probe Bias"));
+                            if (ImGui::DragFloat("##TexelSplatEyeBias", &splat.eyeProbeBias, 0.001f, 0.0f, 0.5f, "%.3f")) {
+                                splat.eyeProbeBias = std::clamp(splat.eyeProbeBias, 0.0f, 0.5f);
+                                changed = true;
+                            }
+                        }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_TRANSITION", "Snap Crossfade"));
+                        if (ImGui::DragFloat("##TexelSplatTransition", &splat.transitionSeconds, 0.01f, 0.0f, 2.0f, "%.2f s")) {
+                            splat.transitionSeconds = std::clamp(splat.transitionSeconds, 0.0f, 2.0f);
+                            changed = true;
+                        }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_UPDATE", "Probe Update Interval"));
+                        if (ImGui::DragInt("##TexelSplatUpdate", &splat.updateInterval, 0.2f, 1, 60, "%d frames")) {
+                            splat.updateInterval = std::clamp(splat.updateInterval, 1, 60);
+                            changed = true;
+                        }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_BLOCK_DEPTH", "Block Depth"));
+                        if (ImGui::SliderFloat("##TexelSplatBlockDepth", &splat.blockDepth, 0.0f, 4.0f, splat.blockDepth <= 0.0f ? "Flat" : "%.2f")) { changed = true; }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_BLOCK_SHADE", "Block Shade"));
+                        if (ImGui::SliderFloat("##TexelSplatBlockShade", &splat.blockShade, 0.0f, 1.0f, "%.2f")) { changed = true; }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_POSTERIZE", "Posterize Bands"));
+                        if (ImGui::DragInt("##TexelSplatPosterize", &splat.posterizeBands, 0.2f, 0, 32, splat.posterizeBands == 0 ? "Off" : "%d")) {
+                            splat.posterizeBands = std::clamp(splat.posterizeBands, 0, 32);
+                            changed = true;
+                        }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_OUTLINE", "Outline"));
+                        if (ImGui::SliderFloat("##TexelSplatOutline", &splat.outlineStrength, 0.0f, 1.0f, "%.2f")) { changed = true; }
+                        fieldRow(Loc::T("COMPONENT_CAMERA_TEXEL_SPLAT_CREASE", "Crease"));
+                        if (ImGui::SliderFloat("##TexelSplatCrease", &splat.creaseStrength, 0.0f, 1.0f, "%.2f")) { changed = true; }
+                        noteRow("Renders the scene into cubemaps from grid-snapped probes and splats each texel as a world-space quad, so pixels stay locked under camera rotation and movement. Costs up to 12 scene renders per frame; lower Texels / Face or raise Probe Update Interval to save time.");
+                    }
+                }
+
                 sectionRow("Environment");
                 {
                     const char* backgroundModes[] = { "Skybox", "Solid Color" };

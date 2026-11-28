@@ -4,10 +4,12 @@
 #include "ScriptSdkCommon.h"
 #include "Lighting2DTypes.h"
 #include "AudioFX.h"
+#include "TexelSplatSettings.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -376,6 +378,22 @@ inline void NormalizeAnimationClipSlots(AnimationComponent& animation) {
     animation.clipAssetPath = animation.clips[resolvedIndex].assetPath;
 }
 
+// Duplicate, paste and prefab packaging append " (Copy)" to object names, sometimes
+// more than once. Imported bone/node names never carry it, so skeletal binding and
+// animation channel lookup compare against the name with those suffixes removed.
+inline std::string_view StripDuplicateNameSuffixes(std::string_view name) {
+    constexpr std::string_view kCopySuffix = " (Copy)";
+    while (name.size() > kCopySuffix.size() &&
+           name.substr(name.size() - kCopySuffix.size()) == kCopySuffix) {
+        name.remove_suffix(kCopySuffix.size());
+    }
+    return name;
+}
+
+inline bool ImportedNodeNameMatches(std::string_view objectName, std::string_view importedName) {
+    return objectName == importedName || StripDuplicateNameSuffixes(objectName) == importedName;
+}
+
 struct SkeletalAnimationComponent {
     bool enabled = true;
     bool useGpuSkinning = true;
@@ -738,6 +756,7 @@ struct CameraComponent {
     SceneCameraBackground background = SceneCameraBackground::Skybox;
     glm::vec3 backgroundColor = glm::vec3(0.10f, 0.10f, 0.12f);
     uint32_t cullingMask = 0xFFFFFFFFu;
+    TexelSplatSettings texelSplat; // 2.5D Camera
 };
 
 inline float ResolveCameraVerticalFovDeg(const CameraComponent& cam, float aspectWidthOverHeight) {

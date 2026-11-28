@@ -6,6 +6,10 @@
 #include "LoadBalancing-cpp/inc/Client.h"
 #include "LoadBalancing-cpp/inc/Listener.h"
 
+// Works around a null-check miscompilation in the prebuilt Linux Common-cpp
+// library. Must live in this object file so it always links. See the file.
+#include "PhotonAllocShim.inl"
+
 #include <algorithm>
 #include <deque>
 #include <mutex>
@@ -84,8 +88,16 @@ public:
             return false;
         }
 
+        // A configured region pins every client to the same Photon region; left empty,
+        // Photon's default selection applies. Clients in different regions never
+        // share rooms.
+        ExitGames::LoadBalancing::ClientConstructOptions constructOptions;
+        if (!cfg.region.empty()) {
+            constructOptions.setRegionSelectionMode(
+                ExitGames::LoadBalancing::RegionSelectionMode::SELECT);
+        }
         client.reset(new ExitGames::LoadBalancing::Client(
-            *this, ToJ(cfg.appId), ToJ(cfg.appVersion)));
+            *this, ToJ(cfg.appId), ToJ(cfg.appVersion), constructOptions));
         client->setAutoJoinLobby(false);
         return true;
     }
@@ -374,6 +386,22 @@ private:
                               const ExitGames::Common::Hashtable&,
                               int errorCode, const JString& errorString) override {
         finishJoin(errorCode, errorString);
+    }
+
+    void onAvailableRegions(const JVector<JString>& availableRegions,
+                            const JVector<JString>&) override {
+        if (!client || availableRegions.getSize() == 0) return;
+        const JString wanted = ToJ(cfg.region);
+        for (unsigned int i = 0; i < availableRegions.getSize(); ++i) {
+            if (availableRegions[i] == wanted) {
+                client->selectRegion(availableRegions[i]);
+                return;
+            }
+        }
+        setError(Net::ErrorCode::InvalidRegion, 0,
+                 "Photon region '" + cfg.region + "' is not available; using '" +
+                     ToStd(availableRegions[0]) + "'.");
+        client->selectRegion(availableRegions[0]);
     }
 
     void onRoomListUpdate(void) override { rebuildRoomList(); }

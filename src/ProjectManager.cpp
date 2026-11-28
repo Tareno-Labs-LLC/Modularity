@@ -2251,6 +2251,19 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
             file << "cameraBackground=" << static_cast<int>(obj.camera.background) << "\n";
             file << "cameraBackgroundColor=" << obj.camera.backgroundColor.r << "," << obj.camera.backgroundColor.g << "," << obj.camera.backgroundColor.b << "\n";
             file << "cameraCullingMask=" << obj.camera.cullingMask << "\n";
+            file << "cameraTexelSplat=" << (obj.camera.texelSplat.enabled ? 1 : 0) << "\n";
+            file << "cameraTexelSplatResolution=" << obj.camera.texelSplat.resolution << "\n";
+            file << "cameraTexelSplatGridSize=" << obj.camera.texelSplat.gridSize << "\n";
+            file << "cameraTexelSplatEyeProbe=" << (obj.camera.texelSplat.eyeProbe ? 1 : 0) << "\n";
+            file << "cameraTexelSplatEyeBias=" << obj.camera.texelSplat.eyeProbeBias << "\n";
+            file << "cameraTexelSplatTransition=" << obj.camera.texelSplat.transitionSeconds << "\n";
+            file << "cameraTexelSplatUpdateInterval=" << obj.camera.texelSplat.updateInterval << "\n";
+            file << "cameraTexelSplatPosterize=" << obj.camera.texelSplat.posterizeBands << "\n";
+            file << "cameraTexelSplatOutline=" << obj.camera.texelSplat.outlineStrength << "\n";
+            file << "cameraTexelSplatCrease=" << obj.camera.texelSplat.creaseStrength << "\n";
+            file << "cameraTexelSplatExcludeSprites=" << (obj.camera.texelSplat.excludeSprites ? 1 : 0) << "\n";
+            file << "cameraTexelSplatBlockDepth=" << obj.camera.texelSplat.blockDepth << "\n";
+            file << "cameraTexelSplatBlockShade=" << obj.camera.texelSplat.blockShade << "\n";
             file << "uiAnchor=" << static_cast<int>(obj.ui.anchor) << "\n";
             file << "uiPosition=" << obj.ui.position.x << "," << obj.ui.position.y << "\n";
             file << "uiRotation=" << obj.ui.rotation << "\n";
@@ -3591,6 +3604,19 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"cameraBackground", +[](SceneObject& obj, const std::string& value) { obj.camera.background = static_cast<SceneCameraBackground>(std::clamp(std::stoi(value), 0, 1)); }},
         {"cameraBackgroundColor", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.camera.backgroundColor); }},
         {"cameraCullingMask", +[](SceneObject& obj, const std::string& value) { obj.camera.cullingMask = static_cast<uint32_t>(std::stoul(value)); }},
+        {"cameraTexelSplat", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.enabled = (std::stoi(value) != 0); }},
+        {"cameraTexelSplatResolution", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.resolution = std::stoi(value); }},
+        {"cameraTexelSplatGridSize", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.gridSize = std::stof(value); }},
+        {"cameraTexelSplatEyeProbe", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.eyeProbe = (std::stoi(value) != 0); }},
+        {"cameraTexelSplatEyeBias", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.eyeProbeBias = std::stof(value); }},
+        {"cameraTexelSplatTransition", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.transitionSeconds = std::stof(value); }},
+        {"cameraTexelSplatUpdateInterval", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.updateInterval = std::stoi(value); }},
+        {"cameraTexelSplatPosterize", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.posterizeBands = std::stoi(value); }},
+        {"cameraTexelSplatOutline", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.outlineStrength = std::stof(value); }},
+        {"cameraTexelSplatCrease", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.creaseStrength = std::stof(value); }},
+        {"cameraTexelSplatExcludeSprites", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.excludeSprites = (std::stoi(value) != 0); }},
+        {"cameraTexelSplatBlockDepth", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.blockDepth = std::stof(value); }},
+        {"cameraTexelSplatBlockShade", +[](SceneObject& obj, const std::string& value) { obj.camera.texelSplat.blockShade = std::stof(value); }},
         {"uiAnchor", +[](SceneObject& obj, const std::string& value) { obj.ui.anchor = static_cast<UIAnchor>(std::stoi(value)); }},
         {"uiPosition", +[](SceneObject& obj, const std::string& value) { ParseVec2(value, obj.ui.position); }},
         {"uiRotation", +[](SceneObject& obj, const std::string& value) { obj.ui.rotation = std::stof(value); }},

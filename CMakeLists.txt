@@ -648,10 +648,22 @@ endif()
 # backend is disabled with an explanation instead of shipping an editor that
 # crashes the moment networking starts. Drop in a newer SDK and this passes on its
 # own with no CMake changes.
+# Bump when the probe changes so cached verdicts from an older probe are redone.
+set(_modularity_photon_probe_rev 2)
+if(NOT "${MODULARITY_PHOTON_PROBE_REV}" STREQUAL "${_modularity_photon_probe_rev}")
+    unset(MODULARITY_PHOTON_SDK_USABLE CACHE)
+    set(MODULARITY_PHOTON_PROBE_REV "${_modularity_photon_probe_rev}" CACHE INTERNAL
+        "Revision of the Photon ABI probe that produced MODULARITY_PHOTON_SDK_USABLE")
+endif()
+
 if(_modularity_photon_found AND NOT DEFINED MODULARITY_PHOTON_SDK_USABLE)
     set(_photon_probe "${CMAKE_BINARY_DIR}/CMakeFiles/photon_abi_probe.cpp")
+    # The probe links the same allocator shim PhotonBackend.cpp does: the prebuilt
+    # Linux Common-cpp library crashes on its first JString without it (see
+    # src/Network/PhotonAllocShim.inl). The shim is a no-op under MSVC.
     file(WRITE "${_photon_probe}"
 "#include \"Common-cpp/inc/Common.h\"\n"
+"#include \"${PROJECT_SOURCE_DIR}/src/Network/PhotonAllocShim.inl\"\n"
 "#include <string>\n"
 "int main() {\n"
 "    std::string s = \"photon-abi-probe\";\n"

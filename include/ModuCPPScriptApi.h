@@ -1262,6 +1262,9 @@ struct ObjectFacade {
         return raw();
     }
 
+    // Direct-read identity, matching SceneObj::Id() so scripts can write obj.Id().
+    int Id() const { SceneObject* o = raw(); return o ? o->id : -1; }
+
     bool IsInvariable() const { return Invariable.get(); }
     void SetInvariable(bool value) { Invariable.set(value); }
 };

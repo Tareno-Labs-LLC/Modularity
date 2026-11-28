@@ -3,16 +3,81 @@
 #include "SceneSerializationInternal.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 
 namespace ModuObj {
 namespace {
+
+// Script settings store object references as "Object.ID-<id>" tokens ([ObjectRef]
+// strings, SceneObj fields, reference lists). An id only means something in the id
+// space it was written in, so packaging rewrites scene ids to local ids and
+// instantiating rewrites local ids to the freshly allocated scene ids. Without this an
+// IK target or bone ref inside a prefab points at whatever object happens to own that
+// number in the scene the prefab lands in. Ids missing from the map are left as-is.
+bool RemapObjectRefIds(std::string& value,
+                       const std::unordered_map<int, int>& idMap,
+                       std::vector<int>* unmapped) {
+    constexpr std::string_view kPrefix = "Object.ID-";
+    size_t pos = value.find(kPrefix);
+    if (pos == std::string::npos) return false;
+
+    std::string out;
+    size_t copied = 0;
+    bool changed = false;
+    while (pos != std::string::npos) {
+        const size_t digitsBegin = pos + kPrefix.size();
+        size_t digitsEnd = digitsBegin;
+        while (digitsEnd < value.size() && std::isdigit(static_cast<unsigned char>(value[digitsEnd]))) {
+            ++digitsEnd;
+        }
+        int id = -1;
+        const auto parsed = std::from_chars(value.data() + digitsBegin, value.data() + digitsEnd, id);
+        if (digitsEnd > digitsBegin && parsed.ec == std::errc()) {
+            auto it = idMap.find(id);
+            if (it != idMap.end()) {
+                if (!changed) out.reserve(value.size() + 8);
+                out.append(value, copied, digitsBegin - copied);
+                out += std::to_string(it->second);
+                copied = digitsEnd;
+                changed = true;
+            } else if (unmapped) {
+                unmapped->push_back(id);
+            }
+        }
+        pos = value.find(kPrefix, digitsEnd);
+    }
+    if (!changed) return false;
+    out.append(value, copied, std::string::npos);
+    value = std::move(out);
+    return true;
+}
+
+void RemapScriptObjectRefs(SceneObject& obj,
+                           const std::unordered_map<int, int>& idMap,
+                           std::vector<std::string>* outExternalRefs) {
+    std::vector<int> unmapped;
+    for (ScriptComponent& script : obj.scripts) {
+        for (ScriptSetting& setting : script.settings) {
+            unmapped.clear();
+            RemapObjectRefIds(setting.value, idMap, outExternalRefs ? &unmapped : nullptr);
+            if (!outExternalRefs) continue;
+            for (int id : unmapped) {
+                outExternalRefs->push_back(
+                    "Object \"" + obj.name + "\" script " + script.path + " setting \"" +
+                    setting.key + "\" references object id " + std::to_string(id) +
+                    " outside the selection.");
+            }
+        }
+    }
+}
 
 std::string Trim(const std::string& value) {
     size_t start = 0;
@@ -470,6 +535,7 @@ bool BuildAssetFromSelection(const std::vector<SceneObject>& sceneObjects,
             }
         }
         copy.childIds = std::move(mappedChildren);
+        RemapScriptObjectRefs(copy, sceneToLocal, &outExternalRefs);
 
         copy.hasModuObjInstance = false;
         copy.moduObjInstance = ModuObjInstanceRef{};
@@ -527,6 +593,7 @@ InstanceResult Instantiate(const Asset& asset,
             if (it != result.localToScene.end()) children.push_back(it->second);
         }
         obj.childIds = std::move(children);
+        RemapScriptObjectRefs(obj, result.localToScene, nullptr);
 
         const bool isRoot = std::find(asset.roots.begin(), asset.roots.end(), src.id) != asset.roots.end();
         obj.hasModuObjInstance = true;

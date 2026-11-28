@@ -167,6 +167,13 @@ glm::vec2 ResolveSpriteFrameScale(const UIElementComponent& ui) {
                      static_cast<float>(std::max(1, frameRect.w)) / referenceHeight);
 }
 
+// 2.5D objects for the 2.5D Camera: quad sprites and Sprite25D objects. They are kept out of the
+// texel-splat capture and drawn crisp over it.
+bool IsTexelSplatSpriteObject(const SceneObject& obj) {
+    return obj.type == ObjectType::Sprite25D ||
+           (obj.hasRenderer && obj.renderType == RenderType::Sprite);
+}
+
 bool IsMaskedSprite25DUiLayerObject(const SceneObject& obj) {
     return obj.type == ObjectType::Sprite25D &&
            obj.hasUI &&
@@ -2625,6 +2632,7 @@ Renderer::~Renderer() {
 #endif
         optState.reset();
     }
+    releaseTexelSplat();
     shaderCache.clear();
     shader = nullptr;
     defaultShader = nullptr;
@@ -6236,7 +6244,8 @@ void Renderer::OptimizationState::buildQueue(Renderer& renderer, Pass& pass,
     pass.shaders.clear();
     pass.probes.clear();
 
-    bool multiDrawPlanned = plan.multiDraw;
+    // Batches are chosen by layer on the GPU, which cannot tell 2.5D objects apart.
+    bool multiDrawPlanned = plan.multiDraw && !renderer.texelSplatIsolating;
     {
         MODU_PROFILE_SCOPE("Renderer::BuildRenderQueue", ProfilerSampleCategory::RenderDetail);
         state.refreshMaterials(sceneObjects, renderer.frameSerial, !plan.staticCache);
@@ -6282,7 +6291,8 @@ void Renderer::OptimizationState::buildQueue(Renderer& renderer, Pass& pass,
         }
     }
 
-    const bool cullingMaskAllowsAll = (pass.cullingMask == 0xFFFFFFFFu);
+    const bool cullingMaskAllowsAll = (pass.cullingMask == 0xFFFFFFFFu) &&
+                                      renderer.texelSplatPass == TexelSplatPass::None;
     const bool multiDrawActive = multiDrawPlanned && !md.batches.empty() &&
                                  md.objectSlot.size() == sceneObjects.size();
     const bool useStaticMerge = !multiDrawPlanned;
@@ -6317,8 +6327,9 @@ void Renderer::OptimizationState::buildQueue(Renderer& renderer, Pass& pass,
         return true;
     };
     const auto layerVisible = [&](const SceneObject& obj) {
-        return cullingMaskAllowsAll ||
-               (pass.cullingMask & (1u << (static_cast<uint32_t>(obj.layer) & 31u))) != 0u;
+        return (cullingMaskAllowsAll ||
+                (pass.cullingMask & (1u << (static_cast<uint32_t>(obj.layer) & 31u))) != 0u) &&
+               renderer.texelSplatAllowsObject(obj);
     };
 
     const auto cullStart = Clock::now();
@@ -6810,6 +6821,20 @@ void Renderer::OptimizationState::finishPass(Renderer& renderer, Pass& pass, Ren
             stats->gpuVisible = passStats.gpuVisible;
         }
     }
+}
+
+bool Renderer::texelSplatAllowsObject(const SceneObject& obj) const {
+    if (texelSplatPass == TexelSplatPass::None) return true;
+    return IsTexelSplatSpriteObject(obj) == (texelSplatPass == TexelSplatPass::Sprites);
+}
+
+void Renderer::renderSceneView(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox) {
+    const bool stereoActive = stereoState && stereoState->rendering;
+    if (camera.texelSplat.enabled && !camera.orthographic && !stereoActive && !reflectionCapturePass &&
+        renderTexelSplatScene(camera, sceneObjects, width, height, unbindFramebuffer, fovDeg, nearPlane, farPlane)) {
+        return;
+    }
+    renderSceneInternal(camera, sceneObjects, width, height, unbindFramebuffer, fovDeg, nearPlane, farPlane, drawMirrorObjects, drawSkybox);
 }
 
 void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox) {
@@ -8258,7 +8283,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
         drawItems.reserve(sceneObjects.size() + staticMergeBatches.size());
 
-        const bool cullingMaskAllowsAll = (camera.cullingMask == 0xFFFFFFFFu);
+        const bool cullingMaskAllowsAll = (camera.cullingMask == 0xFFFFFFFFu) &&
+                                          texelSplatPass == TexelSplatPass::None;
 
         auto gatherRenderItemsRange = [&](size_t beginIndex, size_t endIndex) {
             std::vector<RenderItem> localItems;
@@ -8269,6 +8295,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 if (!IsObjectEnabledInHierarchy(obj)) continue;
                 if (!cullingMaskAllowsAll &&
                     (camera.cullingMask & (1u << (static_cast<uint32_t>(obj.layer) & 31u))) == 0u) continue;
+                if (!texelSplatAllowsObject(obj)) continue;
                 if (!drawMirrorObjects && obj.hasRenderer && obj.renderType == RenderType::Mirror) continue;
                 if (!HasRendererComponent(obj)) continue;
                 if (cullingMaskAllowsAll &&
@@ -8503,6 +8530,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         for (const SceneObject& candidate : sceneObjects) {
             if (candidate.hasInstancer) { anyInstancerObject = true; break; }
         }
+        if (texelSplatPass == TexelSplatPass::Sprites) anyInstancerObject = false;
         if (anyInstancerObject) {
             MODU_PROFILE_SCOPE("Renderer::InstancerGather", ProfilerSampleCategory::RenderDetail);
             if (!instancerState) instancerState = std::make_unique<InstancerState>();
@@ -8522,6 +8550,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         for (const SceneObject& candidate : sceneObjects) {
             if (candidate.hasTerrain) { anyTerrainObject = true; break; }
         }
+        if (texelSplatPass == TexelSplatPass::Sprites) anyTerrainObject = false;
         if (anyTerrainObject) {
             MODU_PROFILE_SCOPE("Renderer::TerrainGather", ProfilerSampleCategory::RenderDetail);
             if (!terrainState) terrainState = std::make_unique<TerrainState>();
@@ -8668,7 +8697,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
     bool giActiveThisPass = false;
 #if !MODULARITY_OPENGL_ES
-    if (skybox && !reflectionCapturePass && giSupported()) {
+    if (skybox && !reflectionCapturePass && texelSplatPass != TexelSplatPass::Sprites && giSupported()) {
         const SkyboxSettings& giSky = skybox->getSettings();
         if (giSky.giEnabled && giSky.giIntensity > 0.0f) {
             uint64_t giSignature = 1469598103934665603ull;
@@ -10101,12 +10130,12 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
         glDepthFunc(previousDepthFunc);
     };
-    drawMaskedSprite25DUiLayer();
+    if (texelSplatPass != TexelSplatPass::Capture) drawMaskedSprite25DUiLayer();
 
     // Particles go last among the scene's blended surfaces, so they still land over 3D UI
     // canvases as they did when they were an overlay, but now inside the frame: depth-tested
     // against solid geometry, fogged, and through post FX. Reflection probes skip them.
-    if (!reflectionCapturePass) {
+    if (!reflectionCapturePass && texelSplatPass != TexelSplatPass::Capture) {
         renderParticleSystems(sceneObjects, view, proj);
     }
 
@@ -10790,7 +10819,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
 
-    if (!reflectionCapturePass) renderXRRayVisuals(camera,sceneObjects,view,proj);
+    if (!reflectionCapturePass && texelSplatPass == TexelSplatPass::None) renderXRRayVisuals(camera,sceneObjects,view,proj);
 
     if (stereoPass) {
         sunOnScreen = false;
@@ -12002,7 +12031,7 @@ void Renderer::renderScene(const Camera &camera,
     MODU_PROFILE_SCOPE("Scene Draw", ProfilerSampleCategory::RenderDetail);
     sceneDepthTextureForPass = sceneDepthTexture;
     sceneColorTextureForPass = viewportTexture;
-    renderSceneInternal(camera, sceneObjects, currentWidth, currentHeight, true,
+    renderSceneView(camera, sceneObjects, currentWidth, currentHeight, true,
                         fovDeg, nearPlane, farPlane, true, true);
     sceneDepthTextureForPass = 0;
     sceneColorTextureForPass = 0;
@@ -12449,7 +12478,7 @@ unsigned int Renderer::renderScenePreview(const Camera& camera, const std::vecto
         MODU_PROFILE_SCOPE("Scene Draw", ProfilerSampleCategory::RenderDetail);
         sceneDepthTextureForPass = target.depthTexture;
         sceneColorTextureForPass = target.texture;
-        renderSceneInternal(camera, sceneObjects, width, height, true, fovDeg, nearPlane, farPlane, true, !transparentBackground);
+        renderSceneView(camera, sceneObjects, width, height, true, fovDeg, nearPlane, farPlane, true, !transparentBackground);
         sceneDepthTextureForPass = 0;
         sceneColorTextureForPass = 0;
     }

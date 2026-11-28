@@ -1,5 +1,6 @@
 #pragma once
 #include "Common.h"
+#include "TexelSplatSettings.h"
 #include <cstdint>
 struct GLFWwindow;
 class Camera {
@@ -25,6 +26,7 @@ class Camera {
         bool solidBackground = false;
         glm::vec3 backgroundColor = glm::vec3(0.10f, 0.10f, 0.12f);
         uint32_t cullingMask = 0xFFFFFFFFu;
+        TexelSplatSettings texelSplat;
         void processMouse(double xpos, double ypos);
         void processMouseDelta(double deltaX, double deltaY);
         void processKeyboard(float deltaTime, GLFWwindow* window);

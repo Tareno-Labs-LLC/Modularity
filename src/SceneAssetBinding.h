@@ -51,10 +51,11 @@ inline bool ResolveMesh(SceneObject& obj, std::string* outError = nullptr) {
 // Resolve every model/mesh renderer in a freshly instantiated hierarchy. Returns
 // the number of meshes resolved; the first error is reported through firstError so
 // callers can log it without flooding the console once per submesh.
-inline int ResolveMeshes(std::vector<SceneObject>& objects, std::string* firstError = nullptr) {
+inline int ResolveMeshes(SceneObject* objects, size_t count, std::string* firstError = nullptr) {
     if (firstError) firstError->clear();
     int resolved = 0;
-    for (SceneObject& obj : objects) {
+    for (size_t i = 0; objects && i < count; ++i) {
+        SceneObject& obj = objects[i];
         if (!obj.hasRenderer) continue;
         if (obj.renderType != RenderType::OBJMesh && obj.renderType != RenderType::Model) continue;
         if (obj.meshPath.empty()) continue;
@@ -67,6 +68,10 @@ inline int ResolveMeshes(std::vector<SceneObject>& objects, std::string* firstEr
         }
     }
     return resolved;
+}
+
+inline int ResolveMeshes(std::vector<SceneObject>& objects, std::string* firstError = nullptr) {
+    return ResolveMeshes(objects.data(), objects.size(), firstError);
 }
 
 }  // namespace SceneAssetBinding

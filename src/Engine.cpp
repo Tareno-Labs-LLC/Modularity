@@ -5236,6 +5236,7 @@ Camera Engine::makeCameraFromObject(const SceneObject& obj) const {
     }
     cam.renderShadows = obj.camera.renderShadows;
     cam.cullingMask = obj.camera.cullingMask;
+    cam.texelSplat = obj.camera.texelSplat;
     cam.solidBackground = (obj.camera.background == SceneCameraBackground::SolidColor);
     cam.backgroundColor = obj.camera.backgroundColor;
     glm::quat q = EulerXYZDegreesToQuat(obj.rotation);
@@ -12616,7 +12617,7 @@ void Engine::updateSkeletalAnimations(float delta) {
 
             const ModelSceneData::AnimChannel* channel = nullptr;
             for (const auto& ch : clip.channels) {
-                if (ch.nodeName == boneObj->name) {
+                if (ImportedNodeNameMatches(boneObj->name, ch.nodeName)) {
                     channel = &ch;
                     break;
                 }
@@ -12695,6 +12696,8 @@ void Engine::updateSkinningMatrices() {
 #pragma endregion
 
 void Engine::rebuildSkeletalBindings() {
+    // Scene-wide exact-name fallback, kept for meshes whose model hierarchy cannot be
+    // located (bones re-parented outside the model, legacy scenes).
     std::unordered_map<std::string, int> nameToId;
     nameToId.reserve(sceneObjects.size());
     for (const auto& obj : sceneObjects) {
@@ -12702,6 +12705,29 @@ void Engine::rebuildSkeletalBindings() {
             nameToId[obj.name] = obj.id;
         }
     }
+
+    // Per-scope bone name maps (names with " (Copy)" stripped), shared by every
+    // submesh of the same model instance.
+    std::unordered_map<int, std::unordered_map<std::string, int>> scopedNames;
+    auto namesUnder = [&](int rootId) -> const std::unordered_map<std::string, int>& {
+        auto found = scopedNames.find(rootId);
+        if (found != scopedNames.end()) return found->second;
+        std::unordered_map<std::string, int>& names = scopedNames[rootId];
+        std::vector<int> stack{rootId};
+        while (!stack.empty()) {
+            const int currentId = stack.back();
+            stack.pop_back();
+            const SceneObject* node = findObjectById(currentId);
+            if (!node) continue;
+            if (!node->name.empty()) {
+                names.emplace(std::string(StripDuplicateNameSuffixes(node->name)), node->id);
+            }
+            for (int childId : node->childIds) {
+                if (childId >= 0) stack.push_back(childId);
+            }
+        }
+        return names;
+    };
 
     auto resolveChildPath = [&](int rootId, const std::string& path) -> int {
         if (rootId < 0) return -1;
@@ -12722,7 +12748,7 @@ void Engine::rebuildSkeletalBindings() {
             SceneObject* next = nullptr;
             for (int childId : current->childIds) {
                 SceneObject* child = findObjectById(childId);
-                if (child && child->name == segment) {
+                if (child && ImportedNodeNameMatches(child->name, segment)) {
                     next = child;
                     break;
                 }
@@ -12745,7 +12771,32 @@ void Engine::rebuildSkeletalBindings() {
             obj.skeletal.useAnimation = false;
             obj.hasSkeletalAnimation = true;
         }
-        obj.skeletal.skeletonRootId = obj.parentId;
+        // Bones are resolved inside the mesh's own model instance: the nearest ancestor
+        // the imported bone paths resolve from (the model root - bones are siblings of
+        // the mesh's parent, not children of it). A scene-wide name lookup would bind
+        // every copy of a model to whichever copy was found first, so a spawned avatar
+        // would skin to another player's bones, or to none once names gained " (Copy)".
+        int scopeRootId = -1;
+        const std::string* probePath = nullptr;
+        for (const std::string& path : meshInfo->boneNodePaths) {
+            if (!path.empty()) { probePath = &path; break; }
+        }
+        const std::string probeName = meshInfo->boneNames.empty() ? std::string() : meshInfo->boneNames.front();
+        constexpr int kMaxScopeDepth = 64;
+        int ancestorId = obj.parentId;
+        for (int depth = 0; depth < kMaxScopeDepth && ancestorId >= 0; ++depth) {
+            const bool pathHit = probePath && resolveChildPath(ancestorId, *probePath) >= 0;
+            const bool nameHit = !probePath && !probeName.empty() && namesUnder(ancestorId).count(probeName) > 0;
+            if (pathHit || nameHit) {
+                scopeRootId = ancestorId;
+                break;
+            }
+            const SceneObject* ancestor = findObjectById(ancestorId);
+            if (!ancestor) break;
+            ancestorId = ancestor->parentId;
+        }
+
+        obj.skeletal.skeletonRootId = scopeRootId >= 0 ? scopeRootId : obj.parentId;
         obj.skeletal.boneNames = meshInfo->boneNames;
         obj.skeletal.inverseBindMatrices = meshInfo->inverseBindMatrices;
         obj.skeletal.finalMatrices.assign(meshInfo->boneNames.size(), glm::mat4(1.0f));
@@ -12756,6 +12807,14 @@ void Engine::rebuildSkeletalBindings() {
                 int resolvedId = resolveChildPath(obj.skeletal.skeletonRootId, meshInfo->boneNodePaths[b]);
                 if (resolvedId >= 0) {
                     obj.skeletal.boneNodeIds[b] = resolvedId;
+                    continue;
+                }
+            }
+            if (scopeRootId >= 0) {
+                const auto& scoped = namesUnder(scopeRootId);
+                auto scopedIt = scoped.find(meshInfo->boneNames[b]);
+                if (scopedIt != scoped.end()) {
+                    obj.skeletal.boneNodeIds[b] = scopedIt->second;
                     continue;
                 }
             }

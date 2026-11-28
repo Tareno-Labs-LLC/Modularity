@@ -31,6 +31,18 @@ bool NetworkSession::start(const SessionConfig& cfg, const SceneBridge& bridge) 
 
     if (!startWithBackend(cfg, bridge, std::move(chosen))) return false;
     offline = wantOffline;
+    if (wantOffline && !cfg.offlineMode) {
+        if (!IsPhotonBackendAvailable()) {
+            log(LogLevel::Warning,
+                "[Network] This build has no Photon backend (no Photon SDK for this platform was "
+                "found at build time). Running OFFLINE: other instances will not see this one. "
+                "Install the photon.realtime-sdk package for this platform and rebuild.");
+        } else {
+            log(LogLevel::Warning,
+                "[Network] No Photon App ID configured. Running OFFLINE: other instances will "
+                "not see this one.");
+        }
+    }
     return true;
 }
 
@@ -730,8 +742,14 @@ void NetworkSession::applySpawn(const SpawnRequest& request, bool local) {
     // Instantiate copies the prefab's meshPath/meshSourceIndex but leaves meshId at
     // -1, so a spawned model would render nothing until the user pressed Reload in
     // the Inspector. Bind the assets here, the same way a deferred scene load does.
+    // SpawnIntoScene appends copies of result.objects to the end of the scene, so the
+    // binding has to land on that tail - resolving result.objects itself only updates
+    // the throwaway copies and leaves the spawned objects invisible.
     std::string meshError;
-    SceneAssetBinding::ResolveMeshes(result.objects, &meshError);
+    std::vector<SceneObject>& sceneObjects = *scene.sceneObjects;
+    const size_t spawnedCount = std::min(result.objects.size(), sceneObjects.size());
+    SceneAssetBinding::ResolveMeshes(sceneObjects.data() + (sceneObjects.size() - spawnedCount),
+                                     spawnedCount, &meshError);
     if (!meshError.empty()) {
         log(LogLevel::Warning,
             "[Network] Spawned object " + request.assetId +

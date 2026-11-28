@@ -695,6 +695,33 @@ private:
     unsigned int quadVBO = 0;
     // Particle System quads (RenderParticles.cpp): rebuilt each frame on the CPU and
     // streamed through one buffer; the index buffer only ever grows.
+    // 2.5D Camera (RenderTexelSplat.cpp). Layers 0-5 and 6-11 are the two grid probes (current
+    // and previous, swapped when the origin snaps), layers 12-17 the eye probe; each probe is
+    // six cubemap faces holding colour and depth.
+    struct TexelSplatState {
+        unsigned int colorArray = 0;
+        unsigned int depthArray = 0;
+        unsigned int fbo = 0;
+        unsigned int vao = 0;
+        int resolution = 0;
+        bool hdr = false;
+        int gridSlot = 0;
+        bool gridValid = false;
+        bool previousValid = false;
+        glm::vec3 gridOrigin = glm::vec3(0.0f);
+        glm::vec3 previousOrigin = glm::vec3(0.0f);
+        float gridSize = 0.0f;
+        float transition = 1.0f; // 0 = all previous probe, 1 = all current probe
+        double lastTime = -1.0;
+        uint32_t framesSinceGridRender = 0;
+    };
+    TexelSplatState texelSplatState;
+    // Which objects the current renderSceneInternal call draws while a 2.5D Camera isolates
+    // 2.5D objects: the cubemap capture leaves them out, the final pass draws only them.
+    enum class TexelSplatPass : uint8_t { None, Capture, Sprites };
+    TexelSplatPass texelSplatPass = TexelSplatPass::None;
+    bool texelSplatIsolating = false; // set for the whole 2.5D Camera frame; disables multi-draw batching
+    bool texelSplatAllowsObject(const SceneObject& obj) const;
     unsigned int particleVAO = 0;
     unsigned int particleVBO = 0;
     unsigned int particleEBO = 0;
@@ -860,6 +887,11 @@ private:
     void clearHistory();
     void clearTarget(RenderTarget& target);
     void renderSceneInternal(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox);
+    // renderSceneInternal, or the 2.5D Camera texel-splat path when the camera asks for it.
+    void renderSceneView(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox);
+    bool renderTexelSplatScene(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane);
+    bool ensureTexelSplatTargets(int resolution);
+    void releaseTexelSplat();
     void renderWireframeOverlay(const Camera& camera,
                                 const std::vector<SceneObject>& sceneObjects,
                                 float fovDeg, float nearPlane, float farPlane,
