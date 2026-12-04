@@ -4,6 +4,7 @@
 #include "ScriptSdkCommon.h"
 #include "Lighting2DTypes.h"
 #include "AudioFX.h"
+#include "ReverbEnvironment.h"
 #include "TexelSplatSettings.h"
 #include <algorithm>
 #include <atomic>
@@ -420,6 +421,8 @@ struct SkeletalAnimationComponent {
     std::vector<glm::mat4> finalMatrices;
 };
 
+enum class LightBakeMode { Mixed = 0, Baked = 1, Realtime = 2 };
+
 struct LightComponent {
     LightType type = LightType::Point;
     glm::vec3 color = glm::vec3(1.0f);
@@ -449,6 +452,8 @@ struct LightComponent {
     float shadowOpacityMaxDistance = 5.0f;
     float shadowOpacityFadeIn = 0.0f;
     float shadowOpacityFadeOut = 2.0f;
+    // Baked GI interaction: see LightBakeMode. Only matters while baked GI is in use.
+    LightBakeMode bakeMode = LightBakeMode::Mixed;
 };
 
 struct ReflectionCastComponent {
@@ -459,6 +464,7 @@ struct ReflectionCastComponent {
     float intensity = 1.0f;
     int resolution = 128;
     bool baked = false;
+    bool boxProjection = false;
 };
 
 // Instancer: one Empty object that draws (and optionally collides) thousands of copies of
@@ -1255,6 +1261,10 @@ struct AudioSourceComponent {
     float customMidDistance = 0.5f;
     float customMidGain = 0.6f;
     float customEndGain = 0.0f;
+    // Environmental Reverb Zones (non-legacy). Send level into the shared reverb bus of the
+    // zone(s) the source is in; 0 = dry only. Legacy Reverb Zones ignore both fields.
+    float reverbZoneMix = 1.0f;     // 0..1.1
+    bool bypassReverbZones = false; // never feed environmental reverb (music, UI, VO, ...)
 };
 
 struct AudioFXComponent {
@@ -1429,6 +1439,23 @@ struct ReverbZoneComponent {
     float roomRolloffFactor = 0.0f;
     float diffusion = 100.0f;       // 0..100
     float density = 100.0f;         // 0..100
+
+    // ---- Environmental reverb (shared auxiliary bus) ----------------------------------
+    // Serialized as "reverbFormat". Files written before the environmental reverb existed
+    // carry no such key; the scene loader treats that absence as version 0 and migrates the
+    // zone with legacyMode = true so old scenes keep their original sound. Components made
+    // in the editor start at the current version with legacyMode = false.
+    enum { kFormatLegacyOnly = 0, kFormatEnvironmental = 2, kCurrentFormatVersion = kFormatEnvironmental };
+    int formatVersion = kCurrentFormatVersion;
+    // true  = original per-listener EAX-style reverb (room/roomHF/reflections/... above).
+    // false = shared environmental reverb driven by `environment` below.
+    bool legacyMode = false;
+    ReverbEnvironmentPreset environmentPreset = ReverbEnvironmentPreset::MediumRoom;
+    ReverbEnvironmentSettings environment;   // defaults match the Medium Room preset
+    int priority = 0;                // higher wins where zones overlap; ties: smaller zone, then lower id
+    float transitionTime = 0.6f;     // s, listener cross-fade time when entering / leaving
+    float exteriorLevel = 0.0f;      // %, how much of the zone is heard / excited from outside it
+    float exteriorDistance = 4.0f;   // m, distance outside the zone over which that bleed fades out
 };
 
 struct GroundBakedTypeComponent {

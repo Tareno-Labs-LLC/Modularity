@@ -2771,12 +2771,13 @@ namespace {
                         "::ModuCPP::Net.$1");
         // Same for the ModuHttp / Parlex facade objects, only in scripts that import
         // them so a project's own `Http` or `Parlex` namespace keeps working. Json,
-        // ParlexResult and ParlexFriendState are real types and keep `::`.
+        // ParlexResult and the enums (ParlexFriendState, ParlexAppearance,
+        // ParlexStandingLevel) are real types and keep `::`.
         if (httpFacades) {
             replaceRegexAll(out, std::regex(R"(\b(Http|SharedValues)::([A-Za-z_][A-Za-z0-9_]*)\b)"),
                             "::ModuCPP::$1.$2");
             replaceRegexAll(out,
-                            std::regex(R"(\b(Parlex|ParlexBan|ParlexServerGate|ParlexFriends|ParlexSavedMutes|ParlexIntegrity|ParlexErrorReporter|ParlexServerAgent|ParlexNotify|ParlexModerator|ParlexAnnouncements)::([A-Za-z_][A-Za-z0-9_]*)\b)"),
+                            std::regex(R"(\b(Parlex|ParlexBan|ParlexServerGate|ParlexFriends|ParlexSavedMutes|ParlexIntegrity|ParlexErrorReporter|ParlexServerAgent|ParlexNotify|ParlexModerator|ParlexAnnouncements|ParlexCloud|ParlexWallet|ParlexModeration|ParlexGrant|ParlexAccount|ParlexStanding|ParlexDaily|ParlexEvents|ParlexMessages|ParlexParty|ParlexServerApi|ParlexPlayers|ParlexChat)::([A-Za-z_][A-Za-z0-9_]*)\b)"),
                             "::ModuCPP::$1.$2");
         }
         // Fully qualify 'time.' to avoid ambiguity with the C standard library ::time() function
@@ -5216,7 +5217,8 @@ namespace {
             "GetSpriteClipCount", "GetSpriteClipIndex", "SetSpriteClipIndex",
             "EnsureRigidbody", "EnsureCapsuleCollider",
             "SetRigidbodyVelocity", "AddRigidbodyForce", "SetRigidbodyRotation",
-            "GetProjectGravityScale", "SetProjectGravityScale"
+            "GetProjectGravityScale", "SetProjectGravityScale",
+            "GetGraphicsOption", "SetGraphicsOption", "ApplyGraphicsPreset", "GetPlayerPref", "GetPlayerPrefFloat", "SetPlayerPref", "SetPlayerPrefFloat", "HasPlayerPref"
         };
         return kNames.find(name) != kNames.end();
     }

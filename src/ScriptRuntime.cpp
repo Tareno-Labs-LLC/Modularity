@@ -3155,6 +3155,21 @@ bool ScriptContext::GetWeather(int& mode, float& intensity) const {
     return engine->getRuntimeWeather(mode, intensity);
 }
 
+float ScriptContext::GetGraphicsOption(const std::string& key) const {
+    if (!engine) return -1.0f;
+    return engine->getRuntimeGraphicsOption(key);
+}
+
+bool ScriptContext::SetGraphicsOption(const std::string& key, float value) {
+    if (!engine) return false;
+    return engine->setRuntimeGraphicsOption(key, value);
+}
+
+bool ScriptContext::ApplyGraphicsPreset(int preset) {
+    if (!engine) return false;
+    return engine->applyRuntimeGraphicsPreset(preset);
+}
+
 void ScriptContext::MarkDirty() {
     if (engine) {
         engine->markProjectDirty();

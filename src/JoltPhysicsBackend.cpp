@@ -371,6 +371,8 @@ bool JoltPhysicsBackend::init() {
     mContactEvents = std::make_unique<JoltContactEvents>(*this);
     mPhysicsSystem->SetContactListener(mContactEvents.get());
     mPhysicsSystem->SetGravity(SceneGravity(mProjectSettings));
+    // setProjectSettings can run before init (project load); apply what it stored.
+    applySimulationSettings();
 
     mReady = true;
     return true;
@@ -395,12 +397,42 @@ bool JoltPhysicsBackend::isReady() const {
 void JoltPhysicsBackend::setProjectSettings(const ProjectPhysicsSettings& settings) {
     mProjectSettings = settings;
     applySceneGravity();
-    if (mPhysicsSystem) {
-        JPH::PhysicsSettings sim = mPhysicsSystem->GetPhysicsSettings();
-        sim.mNumVelocitySteps = (JPH::uint)std::clamp(settings.solverIterations, 1, 64);
-        sim.mNumPositionSteps = std::max(1u, sim.mNumVelocitySteps / 4u);
-        mPhysicsSystem->SetPhysicsSettings(sim);
+    applySimulationSettings();
+}
+
+void JoltPhysicsBackend::applySimulationSettings() {
+    if (!mPhysicsSystem) return;
+    JPH::PhysicsSettings sim = mPhysicsSystem->GetPhysicsSettings();
+    sim.mNumVelocitySteps = (JPH::uint)std::clamp(mProjectSettings.solverIterations, 1, 64);
+    sim.mNumPositionSteps = std::max(1u, sim.mNumVelocitySteps / 4u);
+
+    // Start from Jolt's defaults so switching back to Standard restores them exactly.
+    const JPH::PhysicsSettings defaults;
+    sim.mPenetrationSlop = defaults.mPenetrationSlop;
+    sim.mSpeculativeContactDistance = defaults.mSpeculativeContactDistance;
+    sim.mLinearCastThreshold = defaults.mLinearCastThreshold;
+    sim.mLinearCastMaxPenetration = defaults.mLinearCastMaxPenetration;
+    switch (mProjectSettings.collisionAccuracy) {
+        case PhysicsCollisionAccuracy::High:
+            // The default 2 cm slop is deeper than a thin box's half-thickness, which lets a
+            // hand sink past the face of a one-sided mesh floor and then fall through it.
+            sim.mPenetrationSlop = 0.005f;
+            sim.mSpeculativeContactDistance = 0.03f;
+            sim.mLinearCastThreshold = 0.4f;
+            sim.mLinearCastMaxPenetration = 0.1f;
+            break;
+        case PhysicsCollisionAccuracy::Precise:
+            sim.mPenetrationSlop = 0.002f;
+            sim.mSpeculativeContactDistance = 0.05f;
+            sim.mLinearCastThreshold = 0.2f;
+            sim.mLinearCastMaxPenetration = 0.05f;
+            sim.mNumPositionSteps = std::max(2u, sim.mNumVelocitySteps / 2u);
+            break;
+        case PhysicsCollisionAccuracy::Standard:
+        default:
+            break;
     }
+    mPhysicsSystem->SetPhysicsSettings(sim);
 }
 
 void JoltPhysicsBackend::applySceneGravity() {
@@ -856,6 +888,9 @@ bool JoltPhysicsBackend::setActorPose(int id, const glm::vec3& position, const g
     rec.currPos = joltPosition;
     rec.prevRot = joltRotation;
     rec.currRot = joltRotation;
+    // The last step's velocity belongs to the old pose; do not extrapolate from it.
+    rec.currLinVel = JPH::Vec3::sZero();
+    rec.currAngVel = JPH::Vec3::sZero();
     rec.hasAuthoringPose = true;
     rec.lastAuthoringPosition = position;
     rec.lastAuthoringRotation = rotationDeg;
@@ -1323,6 +1358,8 @@ void JoltPhysicsBackend::simulate(float deltaTime, std::vector<SceneObject>& obj
             if (rec.bodyId.IsInvalid() || !rec.isDynamic || rec.isKinematic) continue;
             rec.currPos = bi.GetPosition(rec.bodyId);
             rec.currRot = bi.GetRotation(rec.bodyId);
+            rec.currLinVel = bi.GetLinearVelocity(rec.bodyId);
+            rec.currAngVel = bi.GetAngularVelocity(rec.bodyId);
         }
     }
 
@@ -1344,8 +1381,8 @@ void JoltPhysicsBackend::simulate(float deltaTime, std::vector<SceneObject>& obj
             const float predictionTime = std::min(
                 alpha * fixedDt,
                 std::max(0.0f, obj.rigidbody.maxExtrapolationTime));
-            renderPos += bi.GetLinearVelocity(rec.bodyId) * predictionTime;
-            const JPH::Vec3 angularVelocity = bi.GetAngularVelocity(rec.bodyId);
+            renderPos += rec.currLinVel * predictionTime;
+            const JPH::Vec3 angularVelocity = rec.currAngVel;
             const float angularSpeed = angularVelocity.Length();
             if (angularSpeed > 1.0e-5f && predictionTime > 0.0f) {
                 const JPH::Quat deltaRotation = JPH::Quat::sRotation(

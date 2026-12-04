@@ -4494,6 +4494,8 @@ bool RemapSkyboxSettingsForRuntime(SkyboxSettings& settings,
     if (!stager.stageFileReference(settings.moonTexturePath, "Textures", error)) return false;
     stager.setReferenceLabel("scrolling texture");
     if (!stager.stageFileReference(settings.scrollingTexturePath, "Textures", error)) return false;
+    stager.setReferenceLabel("baked GI");
+    if (!stager.stageFileReference(settings.giBakePath, "Baked", error)) return false;
     return true;
 }
 
@@ -5705,6 +5707,9 @@ void Engine::restoreSceneSnapshot(SceneSnapshot snap) {
         if (live.hasTerrain) liveTerrainBuffers[live.id] = {live.terrain.heights.get(), live.terrain.splat.get()};
     }
     sceneObjects = std::move(snap.objects);
+#if !MODULARITY_RUNTIME_ONLY
+    ++sceneRestoreCounter;
+#endif
     for (SceneObject& restored : sceneObjects) {
         if (!restored.hasTerrain) continue;
         const auto live = liveTerrainBuffers.find(restored.id);
@@ -5779,6 +5784,9 @@ void Engine::restoreSceneSnapshot(SceneSnapshot snap) {
 }
 
 void Engine::pushUndoSnapshot(SceneSnapshot snap, const char* /*reason*/) {
+#if !MODULARITY_RUNTIME_ONLY
+    ++undoPushCounter;
+#endif
     undoStack.push_back(std::move(snap));
     if (undoStack.size() > 64) {
         undoStack.erase(undoStack.begin());
@@ -6065,6 +6073,133 @@ bool Engine::getRuntimeWeather(int& mode, float& intensity) const {
     return true;
 }
 
+void Engine::beginRuntimeGraphicsChange() {
+#if !MODULARITY_RUNTIME_ONLY
+    if (runtimeGraphicsSnapshot.valid) return;
+    runtimeGraphicsSnapshot.graphics = projectManager.currentProject.graphicsSettings;
+    runtimeGraphicsSnapshot.skybox = sceneSkyboxSettings;
+    runtimeGraphicsSnapshot.masterVolume = audio.getMasterVolume();
+    runtimeGraphicsSnapshot.valid = true;
+#endif
+}
+
+void Engine::restoreRuntimeGraphicsSnapshot() {
+#if !MODULARITY_RUNTIME_ONLY
+    if (!runtimeGraphicsSnapshot.valid) return;
+    projectManager.currentProject.graphicsSettings = runtimeGraphicsSnapshot.graphics;
+    applySceneSkyboxSettings(runtimeGraphicsSnapshot.skybox);
+    applyProjectGraphicsToRenderer();
+    audio.setMasterVolume(runtimeGraphicsSnapshot.masterVolume);
+    runtimeGraphicsSnapshot.valid = false;
+    // postFx bloom edits live on scene objects and are reverted by restorePlayModeSnapshot().
+#endif
+}
+
+float Engine::getRuntimeGraphicsOption(const std::string& key) const {
+    if (!projectManager.currentProject.isLoaded) return -1.0f;
+    const ProjectGraphicsSettings& g = projectManager.currentProject.graphicsSettings;
+    if (key == "renderScale") return g.renderResolutionScale;
+    if (key == "vsync") return g.vsync ? 1.0f : 0.0f;
+    if (key == "targetFps") return static_cast<float>(g.targetFps);
+    if (key == "shadows") {
+        if (!g.mainLightCastShadows && !g.additionalLightsCastShadows) return 0.0f;
+        if (g.softShadows && g.additionalLightsCastShadows) return 3.0f;
+        if (!g.additionalLightsCastShadows && !g.softShadows) return 1.0f;
+        return 2.0f;
+    }
+    if (key == "shadowDistance") return g.shadowMaxDistance;
+    if (key == "volumetrics") return sceneSkyboxSettings.volumetricEnabled ? 1.0f : 0.0f;
+    if (key == "gi") return sceneSkyboxSettings.giEnabled ? 1.0f : 0.0f;
+    if (key == "bloom") {
+        for (const SceneObject& obj : sceneObjects) {
+            if (obj.type == ObjectType::PostFXNode && obj.postFx.bloomEnabled) return 1.0f;
+        }
+        return 0.0f;
+    }
+    if (key == "lod") return g.optLod ? 1.0f : 0.0f;
+    if (key == "additionalLights") return g.additionalLightsEnabled ? 1.0f : 0.0f;
+    if (key == "masterVolume") return const_cast<AudioSystem&>(audio).getMasterVolume();
+    return -1.0f;
+}
+
+bool Engine::setRuntimeGraphicsOption(const std::string& key, float value) {
+    if (!projectManager.currentProject.isLoaded || !std::isfinite(value)) return false;
+    static const char* const kKeys[] = {"renderScale", "vsync", "targetFps", "shadows", "shadowDistance",
+                                        "volumetrics", "gi", "bloom", "lod", "additionalLights"};
+    bool known = false;
+    for (const char* k : kKeys) { if (key == k) { known = true; break; } }
+    if (key == "masterVolume") {
+        if (!audio.isReady()) return false;
+        beginRuntimeGraphicsChange();
+        audio.setMasterVolume(value);
+        return true;
+    }
+    if (!known) return false;
+
+    beginRuntimeGraphicsChange();
+    ProjectGraphicsSettings& g = projectManager.currentProject.graphicsSettings;
+    const bool on = value >= 0.5f;
+    bool graphicsChanged = true;
+    if (key == "renderScale") {
+        g.renderResolutionScale = std::clamp(value, 0.25f, 2.0f);
+    } else if (key == "vsync") {
+        g.vsync = on;
+    } else if (key == "targetFps") {
+        g.targetFps = std::max(0, static_cast<int>(std::lround(value)));
+    } else if (key == "shadows") {
+        const int q = std::clamp(static_cast<int>(std::lround(value)), 0, 3);
+        g.shadowQuality = q;
+        g.mainLightCastShadows = q >= 1;
+        g.additionalLightsCastShadows = q >= 2;
+        g.softShadows = q >= 3;
+        g.shadowFilterQuality = q == 1 ? 1 : 2;
+    } else if (key == "shadowDistance") {
+        g.shadowMaxDistance = std::max(0.0f, value);
+    } else if (key == "lod") {
+        g.optLod = on;
+    } else if (key == "additionalLights") {
+        g.additionalLightsEnabled = on;
+    } else {
+        graphicsChanged = false;
+    }
+    if (graphicsChanged) {
+        g.qualityPreset = ProjectQualityPreset::Custom;
+        applyProjectGraphicsToRenderer();
+        return true;
+    }
+    if (key == "volumetrics" || key == "gi") {
+        SkyboxSettings settings = sceneSkyboxSettings;
+        if (key == "volumetrics") settings.volumetricEnabled = on; else settings.giEnabled = on;
+        applySceneSkyboxSettings(settings);
+        return true;
+    }
+    // bloom: PostFX volumes are resolved every frame in Rendering.cpp, so toggling the
+    // scene's PostFX nodes takes effect next frame. Editor play restores them via the scene snapshot.
+    for (SceneObject& obj : sceneObjects) {
+        if (obj.type == ObjectType::PostFXNode) obj.postFx.bloomEnabled = on;
+    }
+    return true;
+}
+
+bool Engine::applyRuntimeGraphicsPreset(int preset) {
+    if (!projectManager.currentProject.isLoaded || preset < 0 || preset > 2) return false;
+    beginRuntimeGraphicsChange();
+    ProjectGraphicsSettings& g = projectManager.currentProject.graphicsSettings;
+    const ProjectQualityPreset p = preset == 0 ? ProjectQualityPreset::Low
+                                 : preset == 1 ? ProjectQualityPreset::Balanced
+                                               : ProjectQualityPreset::High;
+    ApplyProjectQualityPreset(g, p);
+    g.shadowFilterQuality = preset == 0 ? 0 : (preset == 1 ? 1 : 2);
+    g.optLod = preset < 2;
+    applyProjectGraphicsToRenderer();
+
+    SkyboxSettings settings = sceneSkyboxSettings;
+    settings.volumetricEnabled = preset == 2;
+    settings.giEnabled = preset == 2;
+    applySceneSkyboxSettings(settings);
+    return true;
+}
+
 SkyboxSettings Engine::getSceneSkyboxSettings() const {
     return sceneSkyboxSettings;
 }
@@ -6186,6 +6321,7 @@ void Engine::applyProjectGraphicsToRenderer() {
     renderer.setAdditionalLightsEnabled(graphics.additionalLightsEnabled);
     renderer.setAdditionalLightsShadows(graphics.additionalLightsCastShadows);
     renderer.setSpecularEnabled(graphics.specularEnabled);
+    renderer.setMissingMaterialPlaceholder(graphics.missingMaterialPlaceholder);
     renderer.setSoftShadowsAllowed(graphics.softShadows);
     renderer.setShadowMaxDistance(graphics.shadowMaxDistance);
 
@@ -6874,6 +7010,7 @@ void Engine::run() {
             continue;
         }
 #endif
+        sampleCapturedMouse();
         pollProjectLoad();
         pollSceneLoad();
 
@@ -6889,10 +7026,10 @@ void Engine::run() {
             autoPlayOnLoad_ = false;
             applyAutoStartMode();
             gameViewCursorLocked = false;
-            if (editorWindow) {
-                glfwSetInputMode(editorWindow, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-            }
         }
+#if !MODULARITY_RUNTIME_ONLY
+        if (!playerMode) updateGIBake();
+#endif
 
 #if MODULARITY_RUNTIME_ONLY
         const bool termsPending = false;
@@ -6914,20 +7051,21 @@ void Engine::run() {
             cursorLocked = false;
             viewportController.setFocused(false);
         }
-        viewportController.update(editorWindow, cursorLocked);
+        GLFWwindow* sceneInputWindow =
+            cursorLocked && cursorCaptureWindow ? cursorCaptureWindow : editorWindow;
+        viewportController.update(sceneInputWindow, cursorLocked);
         if (!isPlaying) {
             gameViewCursorLocked = false;
         }
 
         if (viewportController.isViewportFocused() && cursorLocked) {
-            ImGuiIO& io = ImGui::GetIO();
-            if (std::abs(io.MouseDelta.x) > 0.0001f || std::abs(io.MouseDelta.y) > 0.0001f) {
-                camera.processMouseDelta(io.MouseDelta.x, -io.MouseDelta.y);
+            if (glm::dot(cursorCaptureDelta, cursorCaptureDelta) > 1e-8f) {
+                camera.processMouseDelta(cursorCaptureDelta.x, -cursorCaptureDelta.y);
             }
         }
 
         if (viewportController.isViewportFocused() && cursorLocked) {
-            camera.processKeyboard(deltaTime, editorWindow);
+            camera.processKeyboard(deltaTime, sceneInputWindow);
         } else {
             camera.velocity = glm::vec3(0.0f);
         }
@@ -6977,6 +7115,7 @@ void Engine::run() {
                 // and callbacks for requests still in flight must not reach the instances
                 // that are about to be destroyed.
                 scriptServicesLastRunning = runScripts;
+                if (!runScripts) restoreRuntimeGraphicsSnapshot();
                 Net::Http::CancelCallbacks();
                 ScriptSharedValues::Clear();
             }
@@ -7321,7 +7460,17 @@ void Engine::run() {
             } else {
                 ImGui_ImplOpenGL3_NewFrame();
             }
+            ImGuiIO& frameIo = ImGui::GetIO();
+            const bool suppressPointer = cursorCaptureWindow != nullptr;
+            const bool restoreCursorChange = suppressPointer &&
+                !(frameIo.ConfigFlags & ImGuiConfigFlags_NoMouseCursorChange);
+            if (restoreCursorChange) {
+                frameIo.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+            }
             ImGui_ImplGlfw_NewFrame();
+            if (restoreCursorChange) {
+                frameIo.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+            }
 #ifdef __ANDROID__
             {
                 int eglW = 0, eglH = 0;
@@ -7378,7 +7527,28 @@ void Engine::run() {
                 Modularity::AndroidRuntime::SetSoftKeyboardVisible(__io.WantTextInput);
             }
 #endif
+            const bool restoreMouse = suppressPointer &&
+                !(frameIo.ConfigFlags & ImGuiConfigFlags_NoMouse);
+            if (suppressPointer) {
+                frameIo.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+                // GLFW's disabled cursor exposes an unbounded position for relative look.
+                // Keep button releases and wheel input, but keep that position out of UI hit tests.
+                auto& events = ImGui::GetCurrentContext()->InputEventsQueue;
+                if (!events.empty()) {
+                    const auto end = std::remove_if(events.begin(), events.end(), [](const ImGuiInputEvent& event) {
+                        return event.Type == ImGuiInputEventType_MousePos;
+                    });
+                    events.resize(static_cast<int>(end - events.begin()));
+                }
+                frameIo.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
+                if (ImGui::GetCurrentContext()->ActiveIdSource == ImGuiInputSource_Mouse) {
+                    ImGui::ClearActiveID();
+                }
+            }
             ImGui::NewFrame();
+            if (restoreMouse) {
+                frameIo.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+            }
             overlayPostFxRequests.clear();
             const double __preMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - __preStart).count();
@@ -7388,6 +7558,7 @@ void Engine::run() {
 #if !MODULARITY_RUNTIME_ONLY
             // Runs on the launcher too, so Clone from Git can finish there.
             if (!playerMode) updateVersionControl();
+            if (!playerMode) updateModuNet();
 #endif
 
 #if !MODULARITY_RUNTIME_ONLY
@@ -7450,6 +7621,8 @@ void Engine::run() {
                     if (showModularityDoctorWindow) MODU_TIME_PANEL("Doctor", renderModularityDoctorWindow());
 #if !MODULARITY_RUNTIME_ONLY
                     if (showVersionControlWindow) MODU_TIME_PANEL("VersionControl", renderVersionControlWindow());
+                    if (showParlexWindow) MODU_TIME_PANEL("Parlex", renderParlexWindow());
+                    if (showModuNetWindow) MODU_TIME_PANEL("ModuNet", renderModuNetWindow());
 #endif
                     if (showRegistryPackagesWindow) MODU_TIME_PANEL("Registry", renderRegistryPackagesWindow());
                 }
@@ -7462,6 +7635,9 @@ void Engine::run() {
                     if (showConsole) MODU_TIME_PANEL("Console", renderConsolePanel());
                 }
 #undef MODU_TIME_PANEL
+#if !MODULARITY_RUNTIME_ONLY
+                drawModuNetCursors();  // after every window, so pointers sit on top
+#endif
                 updateLightmapBake();
                 renderLatestErrorBar();
                 renderEditorToast();
@@ -7660,16 +7836,7 @@ void Engine::run() {
 
         // Enforce cursor lock state at the end of the frame based on latest flags.
         updateRuntimeMouseCapture();
-        bool anyLock = cursorLocked || gameViewCursorLocked;
-        int desiredMode = anyLock ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL;
-        if (glfwGetInputMode(editorWindow, GLFW_CURSOR) != desiredMode) {
-            glfwSetInputMode(editorWindow, GLFW_CURSOR, desiredMode);
-            if (anyLock && glfwRawMouseMotionSupported()) {
-                glfwSetInputMode(editorWindow, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
-            } else if (!anyLock && glfwRawMouseMotionSupported()) {
-                glfwSetInputMode(editorWindow, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
-            }
-        }
+        applyMouseCapture();
         updateRuntimeCursorImage();
 
         if (!usingVulkan()) {
@@ -10955,12 +11122,14 @@ void Engine::updatePlayerController(float delta) {
     const PlayerControlFeelSettings& feel = player->playerControlFeel;
     glm::vec2 lookAngleDelta(0.0f);
     if (gameViewportFocused || gameViewCursorLocked) {
-        ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 pointerDelta = ImGui::GetIO().MouseDelta;
+        const glm::vec2 lookDelta = gameViewCursorLocked
+            ? cursorCaptureDelta : glm::vec2(pointerDelta.x, pointerDelta.y);
         const float yawBeforeLook = pc.yaw;
         const float pitchBeforeLook = pc.pitch;
 
-        runtime.pendingLook += glm::vec2(-io.MouseDelta.y * 50.0f * pc.lookSensitivity * delta,
-                                         -io.MouseDelta.x * 50.0f * pc.lookSensitivity * delta);
+        runtime.pendingLook += glm::vec2(-lookDelta.y * 50.0f * pc.lookSensitivity * delta,
+                                         -lookDelta.x * 50.0f * pc.lookSensitivity * delta);
         glm::vec2 appliedLook = runtime.pendingLook;
         const float lookSmoothing = std::clamp(feel.lookSmoothing, 0.0f, 1.0f);
         if (lookSmoothing > 0.0f && delta > 0.0f) {
@@ -13959,6 +14128,35 @@ void Engine::beginDeferredSceneLoad(const std::string& sceneName) {
     }
 }
 
+// Resolves the mesh a deferred scene load left unloaded (meshId -1): OBJ files through the OBJ
+// loader, everything else through the model loader. Shared by the scene loader and ModuNet.
+void Engine::loadSceneObjectMesh(SceneObject& obj) {
+    if (obj.renderType == RenderType::OBJMesh) {
+        std::string err;
+        obj.meshId = g_objLoader.loadOBJ(obj.meshPath, err);
+        if (obj.meshId < 0 && !err.empty()) {
+            std::cerr << "Failed to load OBJ: " << err << std::endl;
+        }
+    } else if (obj.renderType == RenderType::Model) {
+        ModelSceneData sceneData;
+        std::string err;
+        if (getModelLoader().loadModelScene(obj.meshPath, sceneData, err)) {
+            int sourceIndex = obj.meshSourceIndex;
+            if (sourceIndex < 0 || sourceIndex >= (int)sceneData.meshIndices.size()) {
+                sourceIndex = 0;
+            }
+            if (!sceneData.meshIndices.empty() &&
+                sourceIndex >= 0 && sourceIndex < (int)sceneData.meshIndices.size()) {
+                obj.meshId = sceneData.meshIndices[sourceIndex];
+            }
+            ApplyModelRootTransform(obj, sceneData);
+        } else {
+            std::cerr << "Failed to load model from scene: " << err << std::endl;
+            obj.meshId = -1;
+        }
+    }
+}
+
 void Engine::pollSceneLoad() {
     if (!sceneLoadInProgress) return;
 
@@ -13977,30 +14175,7 @@ void Engine::pollSceneLoad() {
         SceneObject& obj = sceneLoadObjects[objIndex];
         const auto __aT0 = std::chrono::steady_clock::now();
 
-        if (obj.renderType == RenderType::OBJMesh) {
-            std::string err;
-            obj.meshId = g_objLoader.loadOBJ(obj.meshPath, err);
-            if (obj.meshId < 0 && !err.empty()) {
-                std::cerr << "Failed to load OBJ: " << err << std::endl;
-            }
-        } else if (obj.renderType == RenderType::Model) {
-            ModelSceneData sceneData;
-            std::string err;
-            if (getModelLoader().loadModelScene(obj.meshPath, sceneData, err)) {
-                int sourceIndex = obj.meshSourceIndex;
-                if (sourceIndex < 0 || sourceIndex >= (int)sceneData.meshIndices.size()) {
-                    sourceIndex = 0;
-                }
-                if (!sceneData.meshIndices.empty() &&
-                    sourceIndex >= 0 && sourceIndex < (int)sceneData.meshIndices.size()) {
-                    obj.meshId = sceneData.meshIndices[sourceIndex];
-                }
-                ApplyModelRootTransform(obj, sceneData);
-            } else {
-                std::cerr << "Failed to load model from scene: " << err << std::endl;
-                obj.meshId = -1;
-            }
-        }
+        loadSceneObjectMesh(obj);
 
         const double __aMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - __aT0).count();
@@ -14041,6 +14216,9 @@ void Engine::finalizeDeferredSceneLoad() {
         : LegacySceneSaveChoice::SaveModular;
 
     projectManager.currentProject.currentSceneName = sceneLoadSceneName;
+#if !MODULARITY_RUNTIME_ONLY
+    ++sceneSwitchCounter;
+#endif
     projectManager.currentProject.hasUnsavedChanges = false;
 #if !MODULARITY_RUNTIME_ONLY
     // An --autoshot run must leave the project untouched (its --autoshot-scene is not the new lastScene).
@@ -14144,7 +14322,7 @@ void Engine::finishProjectLoad(ProjectLoadResult& result) {
                   consoleSettings.alwaysOpenOnLaunch;
     if (physics) physics->shutdown();
     physics = CreatePhysicsBackend(projectManager.currentProject.physicsSettings.backend);
-    physics->setProjectSettings(projectManager.currentProject.physicsSettings);
+    if (physics) physics->setProjectSettings(projectManager.currentProject.physicsSettings);
     traceProjectLoad("  physics backend created");
     projectManager.addToRecentProjects(projectManager.currentProject.name, result.path);
     traceProjectLoad("  addToRecentProjects");
@@ -15132,7 +15310,7 @@ Engine::BuildModuleProjectScan Engine::scanProjectForBuildModules() const {
 std::vector<Engine::BuildModuleDecision> Engine::resolveBuildModules(const BuildModuleProjectScan& scan) {
     const auto& project = projectManager.currentProject;
     const bool android = buildSettings.platform == BuildPlatform::Android;
-    const bool usesPhysX = project.physicsSettings.backend == PhysicsBackendType::PhysX;
+    const bool usesPhysX = project.physicsSettings.backend == "PhysX";
     const bool usesVulkan = project.rendererBackend == Modularity::GraphicsBackend::Vulkan;
 
     std::vector<BuildModuleDecision> decisions;
@@ -17877,6 +18055,9 @@ void Engine::performLoadScene(const std::string& sceneName) {
             ? LegacySceneSaveChoice::Ask
             : LegacySceneSaveChoice::SaveModular;
         projectManager.currentProject.currentSceneName = sceneName;
+#if !MODULARITY_RUNTIME_ONLY
+    ++sceneSwitchCounter;
+#endif
         projectManager.currentProject.hasUnsavedChanges = false;
         projectManager.currentProject.saveProjectFile();
         clearSelection();
@@ -17916,6 +18097,9 @@ void Engine::performCreateNewScene(const std::string& sceneName) {
     redoStack.clear();
 
     projectManager.currentProject.currentSceneName = sceneName;
+#if !MODULARITY_RUNTIME_ONLY
+    ++sceneSwitchCounter;
+#endif
     projectManager.currentProject.hasUnsavedChanges = true;
     applySceneSkyboxSettings(SkyboxSettings{});
     applySceneTimeOfDay(0.5f);
@@ -18508,10 +18692,14 @@ bool Engine::isRuntimeKeyDown(int key) const {
 }
 
 bool Engine::isRuntimeMouseDown(int button) const {
-    return editorWindow && glfwGetMouseButton(editorWindow, button) == GLFW_PRESS;
+    GLFWwindow* window = cursorCaptureWindow ? cursorCaptureWindow : editorWindow;
+    return window && glfwGetMouseButton(window, button) == GLFW_PRESS;
 }
 
 glm::vec2 Engine::getRuntimeMouseDelta() const {
+    if (cursorCaptureWindow) {
+        return cursorCaptureDelta;
+    }
     ImGuiIO& io = ImGui::GetIO();
     glm::vec2 delta(io.MouseDelta.x, io.MouseDelta.y);
     if (glm::dot(delta, delta) > 1e-8f) {
@@ -18541,7 +18729,7 @@ glm::vec2 Engine::getRuntimeMouseDelta() const {
     glfwGetCursorPos(editorWindow, &x, &y);
 
     glm::vec2 computed(0.0f);
-    if (cache.hasPos) {
+    if (cache.hasPos && cache.frame == frame - 1) {
         computed.x = static_cast<float>(x - cache.lastX);
         computed.y = static_cast<float>(y - cache.lastY);
     }
@@ -18556,6 +18744,73 @@ glm::vec2 Engine::getRuntimeMouseDelta() const {
 #pragma endregion
 
 #pragma region Runtime Mouse Capture + Cursor
+bool Engine::isCursorWindowAlive(GLFWwindow* window) const {
+    if (!window) return false;
+    if (window == editorWindow) return true;
+    for (const ImGuiViewport* viewport : ImGui::GetPlatformIO().Viewports) {
+        if (viewport->PlatformHandle == window) return true;
+    }
+    return false;
+}
+
+void Engine::sampleCapturedMouse() {
+    cursorCaptureDelta = glm::vec2(0.0f);
+    if (!cursorCaptureWindow) return;
+    if (!isCursorWindowAlive(cursorCaptureWindow)) {
+        cursorCaptureWindow = nullptr;
+        cursorLocked = false;
+        gameViewCursorLocked = false;
+        return;
+    }
+    if (!glfwGetWindowAttrib(cursorCaptureWindow, GLFW_FOCUSED)) {
+        cursorLocked = false;
+        gameViewCursorLocked = false;
+        return;
+    }
+    if (cursorLocked &&
+        glfwGetMouseButton(cursorCaptureWindow, GLFW_MOUSE_BUTTON_RIGHT) != GLFW_PRESS) {
+        cursorLocked = false;
+        camera.firstMouse = true;
+    }
+    glm::dvec2 position;
+    glfwGetCursorPos(cursorCaptureWindow, &position.x, &position.y);
+    cursorCaptureDelta = glm::vec2(position - cursorCapturePosition);
+    cursorCapturePosition = position;
+}
+
+void Engine::applyMouseCapture() {
+    GLFWwindow* wanted = nullptr;
+    if (gameViewCursorLocked) {
+        wanted = playerMode ? editorWindow : runtimeCursorGameWindow;
+    } else if (cursorLocked) {
+        wanted = sceneViewportCursorWindow;
+    }
+    sceneViewportCursorWindow = nullptr;
+    if (!isCursorWindowAlive(wanted) || !glfwGetWindowAttrib(wanted, GLFW_FOCUSED)) {
+        wanted = nullptr;
+        cursorLocked = false;
+        gameViewCursorLocked = false;
+    }
+
+    if (wanted == cursorCaptureWindow) return;
+    const bool rawMotionSupported = glfwRawMouseMotionSupported();
+    if (isCursorWindowAlive(cursorCaptureWindow)) {
+        if (rawMotionSupported) {
+            glfwSetInputMode(cursorCaptureWindow, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
+        }
+        glfwSetInputMode(cursorCaptureWindow, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+    }
+    cursorCaptureWindow = wanted;
+    cursorCaptureDelta = glm::vec2(0.0f);
+    if (wanted) {
+        glfwSetInputMode(wanted, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        if (rawMotionSupported) {
+            glfwSetInputMode(wanted, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+        }
+        glfwGetCursorPos(wanted, &cursorCapturePosition.x, &cursorCapturePosition.y);
+    }
+}
+
 void Engine::requestRuntimeMouseCapture() {
     runtimeMouseCaptureRequestFrame = ImGui::GetFrameCount();
     runtimeMouseCaptureRequestTime = glfwGetTime();
@@ -18617,9 +18872,9 @@ void Engine::updateRuntimeMouseCapture() {
         canGrab = editorWindow && glfwGetWindowAttrib(editorWindow, GLFW_FOCUSED) &&
                   !splashShowing;
     } else {
-        GLFWwindow* gameWindow = runtimeCursorGameWindow ? runtimeCursorGameWindow : editorWindow;
-        canGrab = showGameViewport && gameViewportFocused && !cursorLocked && gameWindow &&
-                  glfwGetWindowAttrib(gameWindow, GLFW_FOCUSED);
+        canGrab = showGameViewport && gameViewportFocused && !cursorLocked &&
+                  isCursorWindowAlive(runtimeCursorGameWindow) &&
+                  glfwGetWindowAttrib(runtimeCursorGameWindow, GLFW_FOCUSED);
     }
     if (canGrab) {
         gameViewCursorLocked = true;
@@ -18772,21 +19027,9 @@ void Engine::updateRuntimeCursorImage() {
     }
 
 #if !defined(__ANDROID__)
-    // A floating game view lives in its own OS window, which ImGui destroys when it docks
-    // back - never hand GLFW a window that is no longer one of ImGui's viewports.
-    auto windowAlive = [&](GLFWwindow* window) {
-        if (!window) return false;
-        if (window == editorWindow) return true;
-        const ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
-        for (int i = 0; i < platformIo.Viewports.Size; ++i) {
-            if (platformIo.Viewports[i]->PlatformHandle == window) return true;
-        }
-        return false;
-    };
-
     GLFWcursor* wanted = nullptr;
     if (isPlaying && !gameViewCursorLocked && !runtimeCursorImagePath.empty() && overGame &&
-        windowAlive(gameWindow)) {
+        isCursorWindowAlive(gameWindow)) {
         float scaleX = 1.0f;
         float scaleY = 1.0f;
         glfwGetWindowContentScale(gameWindow, &scaleX, &scaleY);
@@ -18803,7 +19046,7 @@ void Engine::updateRuntimeCursorImage() {
         }
         if (runtimeCursorApplied != wanted || runtimeCursorAppliedWindow != gameWindow) {
             if (runtimeCursorAppliedWindow && runtimeCursorAppliedWindow != gameWindow &&
-                windowAlive(runtimeCursorAppliedWindow)) {
+                isCursorWindowAlive(runtimeCursorAppliedWindow)) {
                 glfwSetCursor(runtimeCursorAppliedWindow, nullptr);
             }
             glfwSetCursor(gameWindow, wanted);
@@ -18814,7 +19057,7 @@ void Engine::updateRuntimeCursorImage() {
     }
 
     if (runtimeCursorApplied) {
-        if (windowAlive(runtimeCursorAppliedWindow)) {
+        if (isCursorWindowAlive(runtimeCursorAppliedWindow)) {
             glfwSetCursor(runtimeCursorAppliedWindow, nullptr);
         }
         runtimeCursorApplied = nullptr;
@@ -22751,6 +22994,7 @@ void Engine::autosaveWorkspaceLayout() {
 }
 
 void Engine::loadEditorUserSettings() {
+    sceneViewportToolbarVertical = false;
 #if !MODULARITY_RUNTIME_ONLY
     editorMatugen.restore(ImGui::GetStyle());
     editorMatugen = Modularity::EditorMatugenTheme{};
@@ -22963,6 +23207,10 @@ void Engine::loadEditorUserSettings() {
             showXRPreviewWindow = (value == "1" || value == "true" || value == "yes");
         } else if (key == "showVersionControlWindow") {
             showVersionControlWindow = (value == "1" || value == "true" || value == "yes");
+        } else if (key == "showParlexWindow") {
+            showParlexWindow = (value == "1" || value == "true" || value == "yes");
+        } else if (key == "showModuNetWindow") {
+            showModuNetWindow = (value == "1" || value == "true" || value == "yes");
         } else if (key == "xrPreviewPreset") {
             xrPreview.presetIndex = std::clamp(std::atoi(value.c_str()), 0, 5);
         } else if (key == "xrPreviewRenderScale") {
@@ -23209,6 +23457,8 @@ void Engine::loadEditorUserSettings() {
             } else {
                 sceneViewportToolbarCorner = ViewportToolbarCorner::BottomLeft;
             }
+        } else if (key == "sceneViewportToolbarVertical") {
+            sceneViewportToolbarVertical = (value == "1");
         } else if (key == "gameViewportDisplayMode") {
             if (value == "Stretch") {
                 gameViewportDisplayMode = ViewportDisplayMode::Stretch;
@@ -23520,6 +23770,8 @@ void Engine::saveEditorUserSettings() const {
     file << "showGameViewport=" << (showGameViewport ? "1" : "0") << "\n";
     file << "showXRPreviewWindow=" << (showXRPreviewWindow ? "1" : "0") << "\n";
     file << "showVersionControlWindow=" << (showVersionControlWindow ? "1" : "0") << "\n";
+    file << "showParlexWindow=" << (showParlexWindow ? "1" : "0") << "\n";
+    file << "showModuNetWindow=" << (showModuNetWindow ? "1" : "0") << "\n";
     file << "xrPreviewPreset=" << xrPreview.presetIndex << "\n";
     file << "xrPreviewRenderScale=" << xrPreview.renderScale << "\n";
     file << "xrPreviewTargetHz=" << xrPreview.targetHz << "\n";
@@ -23638,6 +23890,7 @@ void Engine::saveEditorUserSettings() const {
             break;
     }
     file << "sceneViewportToolbarCorner=" << toolbarCornerName << "\n";
+    file << "sceneViewportToolbarVertical=" << (sceneViewportToolbarVertical ? "1" : "0") << "\n";
     file << "scriptAutoCompileInterval=" << scriptAutoCompileInterval << "\n";
     file << "scriptAutoCompileOnSave=" << (scriptEditorAutoCompileOnSave ? "1" : "0") << "\n";
     file << "audioPreviewVolume=" << std::clamp(audioPreviewVolume, 0.0f, 2.0f) << "\n";
@@ -24018,3 +24271,71 @@ void Engine::exportEditorThemeLayout() {
     ImGui::SaveIniSettingsToDisk(layoutPath.string().c_str());
     addConsoleMessage("Exported UI layout to: " + layoutPath.string(), ConsoleMessageType::Success);
 }
+
+#if !MODULARITY_RUNTIME_ONLY
+void Engine::updateGIBake() {
+    static const bool bakeOnLoad = std::getenv("MODU_GI_BAKE_ON_LOAD") != nullptr;
+    static const bool exitAfterBake = std::getenv("MODU_GI_EXIT_AFTER_BAKE") != nullptr;
+    static int loadedFrames = 0;
+    static bool autoRequested = false;
+    if (bakeOnLoad && !autoRequested && !showLauncher && projectManager.currentProject.isLoaded &&
+        !sceneLoadInProgress && !sceneObjects.empty()) {
+        // A few frames in, so meshes and textures the first frames load are resident.
+        if (++loadedFrames > 30) {
+            renderer.requestGIBake();
+            autoRequested = true;
+        }
+    }
+    if (!renderer.giBakeRequested) return;
+    renderer.giBakeRequested = false;
+
+    auto finish = [&](const std::string& message, bool success) {
+        renderer.giBakeStatusText = message;
+        std::cerr << "[GIBake] " << message << "\n";
+        addConsoleMessage("GI bake: " + message, success ? ConsoleMessageType::Success : ConsoleMessageType::Error);
+        if (exitAfterBake && autoRequested) {
+            if (success) saveCurrentScene(false);
+            glfwSetWindowShouldClose(editorWindow, GLFW_TRUE);
+        }
+    };
+
+    Skybox* sky = renderer.getSkybox();
+    if (!sky || !projectManager.currentProject.isLoaded) {
+        finish("no project/scene is open", false);
+        return;
+    }
+    SkyboxSettings settings = sky->getSettings();
+    GIBakeData data;
+    std::string status;
+    if (!renderer.bakeGI(sceneObjects, settings, data, status)) {
+        finish(status, false);
+        return;
+    }
+
+    std::string sceneName = projectManager.currentProject.currentSceneName;
+    if (sceneName.empty()) sceneName = "Scene";
+    for (char& c : sceneName) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (!std::isalnum(u) && c != '-' && c != '_') c = '_';
+    }
+    const std::string relativePath = "Assets/Baked/GI/" + sceneName + ".modugi";
+
+    // Make the grid live first so the reflection probes are captured with it.
+    settings.giBakedEnabled = true;
+    settings.giBakePath = relativePath;
+    applySceneSkyboxSettings(settings);
+    renderer.installBakedGI(data, relativePath);
+    std::string reflectionStatus;
+    renderer.bakeGIReflections(sceneObjects, 0.1f, 1000.0f, data.reflections, reflectionStatus);
+    renderer.installBakedGI(data, relativePath);
+
+    const fs::path absolute = projectManager.currentProject.projectPath / fs::path(relativePath);
+    std::string saveError;
+    if (!SaveGIBake(absolute.string(), data, &saveError)) {
+        finish(status + "; could not save " + relativePath + ": " + saveError, false);
+        return;
+    }
+    projectManager.currentProject.hasUnsavedChanges = true;
+    finish(status + "; " + reflectionStatus + "; saved " + relativePath, true);
+}
+#endif

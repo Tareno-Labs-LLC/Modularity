@@ -11,17 +11,21 @@ On Linux editors with automatic setup, choose **Unpack and Open**, or **Open Cod
 From the project root, install the pinned Codex SDK into a project-local Python environment. Use Python 3.10 or newer.
 
 ```bash
-plugin="Library/InstalledPackages/moduengine.codex-plugin-1.0.0/Editor/Codex Plugin"
+plugin="Library/InstalledPackages/moduengine.codex-plugin-1.1.0/Editor/Codex Plugin"
 python3 -m venv Library/CodexPlugin/venv
 Library/CodexPlugin/venv/bin/python -m pip install -r "$plugin/requirements.txt"
 Library/CodexPlugin/venv/bin/python "$plugin/codex_plugin.py"
 ```
 
-If your project uses the `Packages` directory, set `plugin` to `Packages/moduengine.codex-plugin-1.0.0/Editor/Codex Plugin`. If you installed the standalone archive via **Import ModuPAK**, set it to `Editor/Codex Plugin`.
+If your project uses the `Packages` directory, set `plugin` to `Packages/moduengine.codex-plugin-1.1.0/Editor/Codex Plugin`. If you installed the standalone archive via **Import ModuPAK**, set it to `Editor/Codex Plugin`.
 
 On Windows, use `py -3` to create the environment and `Library\CodexPlugin\venv\Scripts\python.exe` for the final two commands. In PowerShell, assign the path with `$plugin = "..."`.
 
-Choose **Sign in with ChatGPT** in the companion. Codex manages its own sign-in. Codex applies the signed-in account's plan limits, and the sidebar refreshes the usage windows reported by Codex every 30 seconds and after each turn. A plan or workspace policy can restrict tool availability.
+Choose **Sign in with ChatGPT** in the companion. Codex manages its own sign-in. Codex applies the signed-in account's plan limits, and the account menu refreshes the usage windows reported by Codex every 30 seconds and after each turn. A plan or workspace policy can restrict tool availability.
+
+Choose the model pill next to **Send** to set the reasoning effort with the slider, or turn on **Fast** (⚡) when the model supports it. To switch models, choose **›** beside the model name. The list comes from your account's Codex model catalog. Your choice is saved in `Library/CodexPlugin/settings.json` and applies from the next turn.
+
+The interface is built on the Phasewear UI kit in `phasewear/`, which supplies the shared tokens, controls, popovers, toasts, and icons.
 
 The companion uses saved files from the selected project. Pass `--project /path/to/project.modu` to select a different project. Follow-up prompts share the active thread. **New conversation** starts a fresh thread. The conversation shows streamed responses and activity for commands, file changes, search, and configured Codex tools such as MCP tools.
 

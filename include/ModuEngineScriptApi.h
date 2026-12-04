@@ -5,6 +5,12 @@
 #include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <system_error>
 #include <cstdio>
 #include <vector>
 
@@ -191,6 +197,119 @@ inline void SetProjectGravityScale(float scale) {
     if (ScriptContext* scriptCtx = ctxPtr()) {
         scriptCtx->SetProjectGravityScale(scale);
     }
+}
+
+// Runtime graphics options (runtime only, never saved). Keys: renderScale (0.25..2), vsync, targetFps
+// (0 = unlimited), shadows (0 off..3 high), shadowDistance, volumetrics, gi, bloom, lod, additionalLights, masterVolume (0..1, whole audio mix).
+inline float GetGraphicsOption(const std::string& key) {
+    if (ScriptContext* c = ctxPtr()) return c->GetGraphicsOption(key);
+    return -1.0f;
+}
+inline bool SetGraphicsOption(const std::string& key, float value) {
+    if (ScriptContext* c = ctxPtr()) return c->SetGraphicsOption(key, value);
+    return false;
+}
+inline bool ApplyGraphicsPreset(int preset) { // 0 Low, 1 Balanced, 2 High
+    if (ScriptContext* c = ctxPtr()) return c->ApplyGraphicsPreset(preset);
+    return false;
+}
+
+// Player prefs: key=value lines in <PersistentDataPath>/playerprefs.ini, written through on every set.
+namespace detail {
+inline std::map<std::string, std::string>& playerPrefMap() {
+    static std::map<std::string, std::string> prefs;
+    return prefs;
+}
+inline bool& playerPrefLoaded() { static bool loaded = false; return loaded; }
+inline std::string playerPrefFile() {
+    ScriptContext* c = ctxPtr();
+    if (!c) return {};
+    const std::string dir = c->GetPersistentDataPath();
+    if (dir.empty()) return {};
+    return (std::filesystem::path(dir) / "playerprefs.ini").string();
+}
+inline std::string playerPrefEscape(const std::string& v) {
+    std::string out;
+    for (char ch : v) {
+        if (ch == '\\') out += "\\\\";
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else out += ch;
+    }
+    return out;
+}
+inline std::string playerPrefUnescape(const std::string& v) {
+    std::string out;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '\\' && i + 1 < v.size()) {
+            const char n = v[++i];
+            out += (n == 'n') ? '\n' : (n == 'r') ? '\r' : n;
+        } else out += v[i];
+    }
+    return out;
+}
+// Each script .so has its own copy of the cache, so re-read the file whenever another one changed it.
+inline std::filesystem::file_time_type& playerPrefStamp() { static std::filesystem::file_time_type t{}; return t; }
+inline void playerPrefEnsureLoaded() {
+    const std::string file = playerPrefFile();
+    if (file.empty()) return; // retry later once a context/path exists
+    std::error_code ec;
+    const auto stamp = std::filesystem::last_write_time(file, ec);
+    if (playerPrefLoaded() && (ec || stamp == playerPrefStamp())) return;
+    playerPrefLoaded() = true;
+    if (!ec) playerPrefStamp() = stamp;
+    std::ifstream in(file);
+    if (!in) return;
+    playerPrefMap().clear();
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        playerPrefMap()[line.substr(0, eq)] = playerPrefUnescape(line.substr(eq + 1));
+    }
+}
+inline void playerPrefSave() {
+    const std::string file = playerPrefFile();
+    if (file.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);
+    std::ofstream out(file, std::ios::trunc);
+    if (!out) return;
+    for (const auto& kv : playerPrefMap()) out << kv.first << '=' << playerPrefEscape(kv.second) << '\n';
+    out.close();
+    std::error_code ec2;
+    const auto stamp = std::filesystem::last_write_time(file, ec2);
+    if (!ec2) playerPrefStamp() = stamp;
+}
+} // namespace detail
+
+inline bool HasPlayerPref(const std::string& key) {
+    detail::playerPrefEnsureLoaded();
+    return detail::playerPrefMap().count(key) != 0;
+}
+inline std::string GetPlayerPref(const std::string& key, const std::string& fallback = "") {
+    detail::playerPrefEnsureLoaded();
+    auto it = detail::playerPrefMap().find(key);
+    return it == detail::playerPrefMap().end() ? fallback : it->second;
+}
+inline float GetPlayerPrefFloat(const std::string& key, float fallback = 0.0f) {
+    detail::playerPrefEnsureLoaded();
+    auto it = detail::playerPrefMap().find(key);
+    if (it == detail::playerPrefMap().end() || it->second.empty()) return fallback;
+    char* end = nullptr;
+    const float v = std::strtof(it->second.c_str(), &end);
+    return end == it->second.c_str() ? fallback : v;
+}
+inline void SetPlayerPref(const std::string& key, const std::string& value) {
+    if (key.empty() || key.find('=') != std::string::npos || key.find('\n') != std::string::npos || key.find('\r') != std::string::npos) return;
+    detail::playerPrefEnsureLoaded();
+    detail::playerPrefMap()[key] = value;
+    detail::playerPrefSave();
+}
+inline void SetPlayerPrefFloat(const std::string& key, float value) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.9g", value);
+    SetPlayerPref(key, buf);
 }
 
 inline bool EditFloat(const char* label, float& value, float speed = 0.1f,

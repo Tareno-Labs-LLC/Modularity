@@ -294,14 +294,19 @@ struct SkyboxSettings {
 
     // -- Voxel cone traced global illumination --
     //
-    // The scene's opaque geometry is rasterized into a 3D radiance volume once,
-    // then every lit fragment gathers bounced light from it by tracing a handful
-    // of cones through that volume's mip chain.
+    // After jose-villegas/VCTRenderer. The scene's opaque geometry is voxelized
+    // into albedo / normal / emission grids, a compute pass lights those voxels
+    // (shadow maps, or a voxel march for lights without one), the result is
+    // filtered into six-direction anisotropic mips, extra bounces are gathered
+    // inside the volume, and every lit fragment traces six cones through it for
+    // indirect light and ambient occlusion.
     //
-    // Requires a GL 4.3 context (image load/store into a 3D texture, and a
-    // framebuffer with no attachments) and a seventeenth fragment texture unit,
-    // because the standard shader already uses all sixteen the 3.3 spec
-    // guarantees. The renderer refuses to enable it otherwise and says why.
+    // Static geometry is voxelized only when it changes; moving, skinned and
+    // physics objects are re-stamped on their own each update, so a walking
+    // player costs a small dynamic pass, not a rebuild of the level.
+    //
+    // Requires a GL 4.3 context (compute, image load/store). The anisotropic
+    // mips need 24 fragment texture units and fall back to plain mips below that.
     //
     // The Nebula lightmap baker stays useful alongside this rather than being
     // replaced: bakes are assigned as ordinary textures and nothing samples them
@@ -310,26 +315,56 @@ struct SkyboxSettings {
     // for everything the bake could not see.
     bool giEnabled = false;
     float giIntensity = 1.0f;
-    // Voxels per axis. The volume is RGBA16F so a voxel is 8 bytes; with the mip
-    // chain that is roughly 21 MB at 128 and 150 MB at 256.
+    // Voxels per axis, a multiple of 32 up to 512. Higher means smaller voxels and
+    // less light leaking through thin walls; memory grows with the cube (the
+    // Environment panel shows the estimate for each option).
     int giResolution = 128;
-    // Cap on the auto-fitted volume size. The volume is centred on the scene and
-    // sized to it, up to this; past it the scene simply outgrows the volume and
-    // GI covers the middle.
+    // Size of the volume. Fit Scene sizes it to the static scene up to this and
+    // follows the camera once the scene is larger; Follow Camera always keeps a
+    // volume this size centred on the camera.
     float giMaxExtent = 60.0f;
     int giConeSteps = 24;
-    // Bounces resolved per bake. Each pass rasterizes the scene again, gathering
-    // from the previous pass's volume, so light that reached a wall on bounce 1
-    // becomes a light source for bounce 2.
-    //
-    // Iterated inside the bake rather than converged across frames, because the
-    // bake is already event-driven - a scene that has not changed would never
-    // get a second frame to converge in. Cost is linear in this and it is paid
-    // only when the volume is rebuilt.
-    //
-    // Above 1 this allocates a second volume to ping-pong through, so the memory
-    // in giResolution's note doubles.
+    // Light bounces. 1 is direct light in the volume, gathered once by surfaces;
+    // each extra bounce is one compute pass inside the volume.
     int giBounces = 2;
+    // 0 Fit Scene, 1 Follow Camera.
+    int giVolumeMode = 0;
+    // Strength of the cone-traced ambient occlusion on ambient and sky light.
+    float giAoStrength = 1.0f;
+    // Baked GI: probe grid (.modugi) baked from IsInvariable objects. When enabled and
+    // the file loads, it replaces the live voxel GI at runtime (also on GLES / Quest).
+    bool giBakedEnabled = false;
+    std::string giBakePath;            // project-relative path of the .modugi file
+    float giBakeProbeSpacing = 0.5f;   // metres, 0.1..4
+    int giBakeResolution = 256;        // voxel resolution used while baking, 64..512 (multiple of 32)
+    float giBakeNormalOffset = 0.35f;  // runtime sample offset along N, fraction of spacing
+    float giBakedIntensity = 1.0f;
+    float giBakedAoStrength = 1.0f;
+    // Traced reflection cone of nearby lit geometry. 0 disables it (no cost).
+    float giSpecular = 0.0f;
+    // How often moving objects and lights refresh the volume, per second.
+    // 0 refreshes every frame. Static changes always apply at once.
+    float giUpdateRate = 30.0f;
+    // Moving / skinned / physics objects contribute to the volume.
+    bool giDynamicObjects = true;
+    // Lights without a shadow map are occluded by marching the voxel grid.
+    bool giVoxelShadows = true;
+    // 0 direct + indirect + AO, 1 direct + indirect, 2 direct only,
+    // 3 indirect only, 4 ambient occlusion only, 5 upsample fallback (debug).
+    int giViewMode = 0;
+    // Cones per pixel for indirect diffuse: 4 is about a third cheaper, 6 smoother.
+    int giDiffuseCones = 6;
+    // Screen-space gather: trace the cones once per pixel of a depth/normal pre-pass
+    // at giScreenScale of the view, then upsample with depth/normal-aware weights.
+    // Only visible surfaces are traced, and overdraw no longer multiplies the cost.
+    bool giScreenSpace = true;
+    float giScreenScale = 0.5f;          // 0.25 .. 1.0 of the view resolution
+    float giUpsampleSharpness = 1.0f;    // higher keeps GI off neighbouring surfaces
+    // Moving objects and changing lights outside the view (plus this margin, metres)
+    // do not trigger volume updates. They stay in the volume; the next update
+    // picks them up.
+    bool giCullOffscreen = true;
+    float giCullMargin = 10.0f;
 };
 
 class Skybox {

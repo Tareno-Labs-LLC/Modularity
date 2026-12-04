@@ -1,0 +1,163 @@
+add ModuCPP;
+add ModuNetwork;
+add Parlex;
+
+// ParlexPartyPanel - friends list + parties on simple UI objects.
+//
+//   Friends Text        - one line per friend: name, online / room
+//   Requests Text       - waiting friend requests (accept the first with Accept Friend)
+//   Player Id Field     - a player id to invite, add as a friend, or join
+//   Add Friend / Accept Friend / Join Friend buttons
+//   Create Party / Invite / Leave Party buttons
+//   Accept Invite / Decline Invite buttons - the oldest waiting party invite
+//   Party Text          - members, leader and the party's room
+//   Status Text         - progress and errors
+//
+// Parties start from anywhere, a lobby included: the leader's room becomes the party
+// room as soon as they join one through ParlexParty.JoinRoom (or ParlexParty.TrackRoom
+// for rooms your own lobby joins), and members follow it when Auto Follow is on in
+// ParlexManager. Needs ParlexManager in the scene.
+public class ParlexPartyPanel : ModuNode
+{
+    [Header("Friends")]
+    [ObjectRef] public SceneObj friendsText;
+    [ObjectRef] public SceneObj requestsText;
+    [ObjectRef] public SceneObj playerIdField;
+    [ObjectRef] public SceneObj addFriendButton;
+    [ObjectRef] public SceneObj acceptFriendButton;
+    [ObjectRef] public SceneObj joinFriendButton;
+
+    [Header("Party")]
+    [ObjectRef] public SceneObj partyText;
+    [ObjectRef] public SceneObj createPartyButton;
+    [ObjectRef] public SceneObj inviteButton;
+    [ObjectRef] public SceneObj leavePartyButton;
+    [ObjectRef] public SceneObj acceptInviteButton;
+    [ObjectRef] public SceneObj declineInviteButton;
+    [ObjectRef] public SceneObj statusText;
+
+    private int friendsHandle = 0;
+    private bool friendsDirty = true;
+    private int partyRevision = -1;
+
+    void Begin()
+    {
+        friendsDirty = true;
+        partyRevision = -1;
+        friendsHandle = ParlexFriends.OnChanged(() => { MarkFriendsDirty(); });
+    }
+
+    void MarkFriendsDirty()
+    {
+        friendsDirty = true;
+    }
+
+    void TickUpdate()
+    {
+        if (!Parlex.LoggedIn()) return;
+        if (friendsDirty) { friendsDirty = false; DrawFriends(); }
+        if ((int)ParlexParty.Revision() != partyRevision) { partyRevision = (int)ParlexParty.Revision(); DrawParty(); }
+
+        string target = Input();
+        if (Pressed(addFriendButton) && target.length() > 0)
+        {
+            ParlexFriends.Request(target, "");
+            SetLabel(statusText, "Friend request sent.");
+        }
+        else if (Pressed(acceptFriendButton))
+        {
+            auto incoming = ParlexFriends.Incoming();
+            if (incoming.size() > 0) { ParlexFriends.Accept(incoming[0].first); SetLabel(statusText, "Accepted " + Shown(incoming[0].second)); }
+        }
+        else if (Pressed(joinFriendButton) && target.length() > 0)
+        {
+            SetLabel(statusText, "Joining...");
+            ParlexFriends.Join(target, (const ParlexResult& r) => { Done(r, "Joined your friend."); });
+        }
+        else if (Pressed(createPartyButton))
+        {
+            ParlexParty.Create((const ParlexResult& r) => { Done(r, "Party made. Invite your friends."); });
+        }
+        else if (Pressed(inviteButton) && target.length() > 0)
+        {
+            ParlexParty.Invite(target, (const ParlexResult& r) => { Done(r, "Invite sent."); });
+        }
+        else if (Pressed(leavePartyButton))
+        {
+            ParlexParty.Leave((const ParlexResult& r) => { Done(r, "Left the party."); });
+        }
+        else if (Pressed(acceptInviteButton))
+        {
+            auto invites = ParlexParty.Invites();
+            if (invites.size() > 0) ParlexParty.Accept(invites[0].first, (const ParlexResult& r) => { Done(r, "Joined the party."); });
+        }
+        else if (Pressed(declineInviteButton))
+        {
+            auto invites = ParlexParty.Invites();
+            if (invites.size() > 0) ParlexParty.Decline(invites[0].first);
+        }
+    }
+
+    void Done(const ParlexResult& r, const string& ok)
+    {
+        SetLabel(statusText, r.Ok ? ok : r.Error);
+        if (r.Ok) ParlexFriends.Refresh();
+    }
+
+    void DrawFriends()
+    {
+        string lines = "";
+        for (const auto& f : ParlexFriends.Friends())
+        {
+            string line = Shown(f.second);
+            if (ParlexFriends.IsOnline(f.first))
+            {
+                string room = ParlexFriends.RoomOf(f.first);
+                line += room.length() > 0 ? "  - in " + room + (ParlexFriends.IsJoinable(f.first) ? " (joinable)" : "") : "  - online";
+            }
+            else line += "  - offline";
+            lines += (lines.length() > 0 ? "\n" : "") + line;
+        }
+        SetLabel(friendsText, lines.length() > 0 ? lines : "No friends yet.");
+        string requests = "";
+        for (const auto& q : ParlexFriends.Incoming()) requests += (requests.length() > 0 ? "\n" : "") + Shown(q.second) + " wants to be friends";
+        SetLabel(requestsText, requests);
+    }
+
+    void DrawParty()
+    {
+        if (!ParlexParty.InParty())
+        {
+            auto invites = ParlexParty.Invites();
+            SetLabel(partyText, invites.size() > 0 ? Shown(invites[0].second) + " invited you to a party." : "Not in a party.");
+            return;
+        }
+        string lines = "Party" + string(ParlexParty.IsLeader() ? " (you lead)" : "") + (ParlexParty.Room().length() > 0 ? " - room " + ParlexParty.Room() : "");
+        for (const auto& m : ParlexParty.Members())
+            lines += "\n" + Shown(m.Name) + (m.Leader ? " *" : "") + (m.Online ? "" : " (offline)");
+        SetLabel(partyText, lines);
+    }
+
+    string Shown(const string& name)
+    {
+        return name.length() > 0 ? name : "Player";
+    }
+
+    string Input()
+    {
+        SceneObject* f = SmartResolveRef(playerIdField);
+        return f ? f->ui.inputText : "";
+    }
+
+    bool Pressed(const string& button)
+    {
+        SceneObject* b = SmartResolveRef(button);
+        return b && b->ui.buttonPressed;
+    }
+
+    void SetLabel(const string& label, const string& value)
+    {
+        SceneObject* l = SmartResolveRef(label);
+        if (l && l->ui.label != value) l->ui.label = value;
+    }
+}

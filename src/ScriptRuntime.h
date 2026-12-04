@@ -27,7 +27,8 @@ class Engine;
     #define MODULARITY_SCRIPT_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 83
+// ABI 86: runtime graphics options (Get/SetGraphicsOption, ApplyGraphicsPreset) and player prefs.
+#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 86
 
 #define MODULARITY_SCRIPT_LAYOUT_SIGNATURE() \
     ((static_cast<unsigned long long>(sizeof(SceneObject)) << 40) ^ \
@@ -506,6 +507,11 @@ struct MODULARITY_SCRIPT_API ScriptContext {
     // scene's weather is disabled.
     bool SetWeather(int mode, float intensity);
     bool GetWeather(int& mode, float& intensity) const;
+    // Graphics (ABI 86): runtime-only, never saved. Keys: renderScale, vsync, targetFps, shadows (0-3),
+    // shadowDistance, volumetrics, gi, bloom, lod, additionalLights. Get returns -1 for unknown key.
+    float GetGraphicsOption(const std::string& key) const;
+    bool SetGraphicsOption(const std::string& key, float value);
+    bool ApplyGraphicsPreset(int preset); // 0 Low, 1 Balanced, 2 High
 };
 
 enum class ScriptLoadFailure {

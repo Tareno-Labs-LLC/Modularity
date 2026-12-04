@@ -114,26 +114,25 @@ inline const char* ProjectMassUnitSuffix(ProjectMassUnit unit) {
     }
 }
 
-enum class PhysicsBackendType {
-    Jolt = 0,
-    PhysX = 1
+// Physics backends are identified by string id ("Jolt", "PhysX", ...); see
+// PhysicsBackendFactory.h for the registry and loadable-module mechanism.
+
+// How tightly the 3D backend resolves contacts. Standard keeps the backend defaults; the
+// higher levels shrink the allowed penetration and widen speculative/CCD coverage so small,
+// fast, script-driven bodies (VR hands, thin props) cannot sink through thin or mesh geometry.
+enum class PhysicsCollisionAccuracy {
+    Standard = 0,
+    High = 1,
+    Precise = 2
 };
 
-inline const char* PhysicsBackendLabel(PhysicsBackendType t) {
-    switch (t) {
-        case PhysicsBackendType::PhysX: return "PhysX";
-        case PhysicsBackendType::Jolt:
-        default:
-            return "Jolt";
-    }
-}
-
 struct ProjectPhysicsSettings {
-    PhysicsBackendType backend = PhysicsBackendType::Jolt;
+    std::string backend = "Jolt"; // backend id; falls back to Jolt if not installed
     ProjectMassUnit massUnit = ProjectMassUnit::Kilograms;
     float globalGravityScale = 1.0f;
     float fixedTimestep = 1.0f / 60.0f;
     int solverIterations = 8;
+    PhysicsCollisionAccuracy collisionAccuracy = PhysicsCollisionAccuracy::Standard;
     bool enable3DPhysics = true;
     bool enable2DPhysics = true;
     float defaultRaycastDistance = 1000.0f;
@@ -264,6 +263,9 @@ struct ProjectGraphicsSettings {
     ProjectColorResolution colorResolution = ProjectColorResolution::Auto;
     std::string defaultTextureFormat = "Auto";
     int maxTextureSize = 2048;
+    // Objects with no material asset, shader or texture: off draws them lit in their material
+    // colour; on shows the unlit purple "missing material" placeholder.
+    bool missingMaterialPlaceholder = false;
     int shadowFilterQuality = 2;
     float shadowLodDistance = 30.0f;
     bool shadowContactHardening = true;
@@ -600,4 +602,22 @@ public:
                          float* outTimeOfDay = nullptr,
                          SkyboxSettings* outSkyboxSettings = nullptr,
                          Metadata* outMetadata = nullptr);
+
+    // In-memory scene text for live collaboration (ModuNet): the flat format every scene
+    // save is built from, with project paths made portable so the text reads the same in
+    // another person's clone. Round-trips exactly; no file I/O. `objects` may be any
+    // subset of a scene, including a single object.
+    static bool writeSceneText(std::string& out,
+                         const std::vector<SceneObject>& objects,
+                         int nextId,
+                         float timeOfDay,
+                         const SkyboxSettings& skyboxSettings);
+
+    // deferAssetLoading leaves meshes unresolved (meshId -1), as loadSceneDeferred does.
+    static bool readSceneText(const std::string& text,
+                         std::vector<SceneObject>& objects,
+                         int& nextId,
+                         float* outTimeOfDay,
+                         SkyboxSettings* outSkyboxSettings,
+                         bool deferAssetLoading);
 };

@@ -4188,6 +4188,9 @@ void Engine::renderInspectorPanel() {
 
     SceneObject& obj = *it;
     ImGui::PushID(obj.id); // Scope per-object widgets to avoid ID collisions
+#if !MODULARITY_RUNTIME_ONLY
+    drawModuNetInspectorNotice(obj.id);  // "<collaborator> is editing this"
+#endif
     auto isUIObject = [](const SceneObject& target) {
         return target.hasUI && target.ui.type != UIElementType::None;
     };
@@ -5612,10 +5615,10 @@ void Engine::renderInspectorPanel() {
             }
         };
 
-        if (obj.IsInvariable) {
-            ImGui::TextDisabled("Transform locked by Invariable");
+        if (isTransformLocked(obj)) {
+            ImGui::TextDisabled("Transform locked by Invariable while playing");
         }
-        ImGui::BeginDisabled(obj.IsInvariable);
+        ImGui::BeginDisabled(isTransformLocked(obj));
 
         if (ImGui::BeginTable("##TransformTable", 2, ImGuiTableFlags_SizingStretchProp))
         {
@@ -5793,12 +5796,12 @@ void Engine::renderInspectorPanel() {
             uiHooks.objectSlot = [&](const char* id, const char* label, int& objectId, const char* typeName) {
                 return drawObjectReferenceSlot(id, label, objectId, obj.id, typeName);
             };
-            changed |= UIControls::Inspector(obj.ui, obj.IsInvariable, uiHooks);
+            changed |= UIControls::Inspector(obj.ui, isTransformLocked(obj), uiHooks);
 
-            if (obj.IsInvariable) {
-                ImGui::TextDisabled("UI transform locked by Invariable");
+            if (isTransformLocked(obj)) {
+                ImGui::TextDisabled("UI transform locked by Invariable while playing");
             }
-            ImGui::BeginDisabled(obj.IsInvariable);
+            ImGui::BeginDisabled(isTransformLocked(obj));
 
             if (obj.type != ObjectType::Sprite25D) {
                 const char* anchors[] = { "Center", "Top Left", "Top Right", "Bottom Left", "Bottom Right" };
@@ -7802,6 +7805,14 @@ void Engine::renderInspectorPanel() {
                 } else {
                     noteRow("2D projects use planar left/right placement with the blend slider.");
                 }
+                fieldRow(Loc::T("COMPONENT_AUDIO_SOURCE_REVERB_ZONE_MIX", "Reverb Zone Mix"));
+                if (ImGui::SliderFloat("##ReverbZoneMix", &src.reverbZoneMix, 0.0f, 1.1f, "%.2f")) {
+                    src.reverbZoneMix = std::clamp(src.reverbZoneMix, 0.0f, 1.1f);
+                    changed = true;
+                }
+                ImGui::SetItemTooltip("Send level into environmental Reverb Zones (0 = dry only). Legacy Reverb Zones ignore this. Fully 2D sources (Spatial Blend 0) never feed environmental reverb.");
+                if (boolRow(Loc::T("COMPONENT_AUDIO_SOURCE_BYPASS_REVERB_ZONES", "Bypass Reverb Zones"), &src.bypassReverbZones)) { changed = true; }
+                ImGui::SetItemTooltip("Keep this source out of environmental reverb (music, UI, voice-over).");
                 ImGui::EndDisabled();
                 endCompFields();
             }
@@ -10044,15 +10055,8 @@ void Engine::renderInspectorPanel() {
             ImGui::PushID("ReverbZone");
             auto& zone = obj.reverbZone;
 
-            if (beginCompFields("##Fields_ReverbZone")) {
-                const char* presets[] = { "Room", "Living Room", "Hall", "Forest", "Custom" };
-                int presetIndex = static_cast<int>(zone.preset);
-                fieldRow(Loc::T("COMPONENT_REVERB_ZONE_PRESET", "Preset"));
-                if (ImGui::Combo("##Preset", &presetIndex, presets, IM_ARRAYSIZE(presets))) {
-                    ApplyReverbPreset(zone, static_cast<ReverbPreset>(presetIndex));
-                    changed = true;
-                }
-
+            using namespace ReverbEnvironmentLimits;
+            auto drawZoneShapeFields = [&]() {
                 const char* shapes[] = { "Box", "Sphere" };
                 int shapeIndex = static_cast<int>(zone.shape);
                 fieldRow(Loc::T("COMPONENT_REVERB_ZONE_SHAPE", "Shape"));
@@ -10060,7 +10064,6 @@ void Engine::renderInspectorPanel() {
                     zone.shape = static_cast<ReverbZoneShape>(shapeIndex);
                     changed = true;
                 }
-
                 if (zone.shape == ReverbZoneShape::Sphere) {
                     fieldRow(Loc::T("COMPONENT_REVERB_ZONE_RADIUS", "Radius"));
                     if (ImGui::DragFloat("##Radius", &zone.radius, 0.1f, 0.1f, 500.0f, "%.2f")) {
@@ -10089,7 +10092,143 @@ void Engine::renderInspectorPanel() {
                         changed = true;
                     }
                 }
+            };
+            // Modern slider: marks preset Custom, clamps (ctrl+click can exceed range), shows tooltip.
+            auto envSlider = [&](const char* label, const char* id, float* v, float lo, float hi,
+                                 const char* fmt, bool logarithmic, const char* tip) {
+                fieldRow(label);
+                ImGuiSliderFlags flags = ImGuiSliderFlags_AlwaysClamp;
+                if (logarithmic) flags |= ImGuiSliderFlags_Logarithmic;
+                if (ImGui::SliderFloat(id, v, lo, hi, fmt, flags)) {
+                    *v = std::clamp(*v, lo, hi);
+                    zone.environmentPreset = ReverbEnvironmentPreset::Custom;
+                    changed = true;
+                }
+                ImGui::SetItemTooltip("%s", tip);
+            };
+            auto drawLegacyToggle = [&]() {
+                ImGui::SeparatorText("Compatibility");
+                if (beginCompFields("##Fields_ReverbZone_Compat")) {
+                    if (boolRow(Loc::T("COMPONENT_REVERB_ZONE_LEGACY", "Legacy Reverb Zone"), &zone.legacyMode)) { changed = true; }
+                    ImGui::SetItemTooltip("Off: environmental reverb. Sources inside the zone feed one shared reverb bus per acoustic space; the dry sound keeps its own position and the diffuse reverb surrounds the listener, with tails that outlive the source. On: the original Reverb Zone - one reverb chosen from the listener's position and applied to the mixed output, using the original Room/Reflections/Reverb parameters. Old scenes load with this on so they sound unchanged. Switching never changes the other mode's settings.");
+                    endCompFields();
+                }
+            };
 
+            ImGui::SeparatorText("Zone Properties");
+            if (beginCompFields("##Fields_ReverbZone_Zone")) {
+                drawZoneShapeFields();
+                if (!zone.legacyMode) {
+                    fieldRow(Loc::T("COMPONENT_REVERB_ZONE_PRIORITY", "Priority"));
+                    if (ImGui::DragInt("##Priority", &zone.priority, 0.2f, -100, 100)) {
+                        zone.priority = std::clamp(zone.priority, -100, 100);
+                        changed = true;
+                    }
+                    ImGui::SetItemTooltip("Higher priority wins where zones overlap. Ties go to the smaller zone, then the lower object id. Weights are composited so overlapping zones never add up louder.");
+                }
+                endCompFields();
+            }
+
+            if (!zone.legacyMode) {
+                ImGui::SeparatorText("Room Acoustics");
+                if (beginCompFields("##Fields_ReverbZone_Room")) {
+                    int envPresetIndex = static_cast<int>(zone.environmentPreset);
+                    fieldRow(Loc::T("COMPONENT_REVERB_ZONE_PRESET", "Preset"));
+                    const int envPresetCount = static_cast<int>(ReverbEnvironmentPreset::Count);
+                    envPresetIndex = std::clamp(envPresetIndex, 0, envPresetCount - 1);
+                    if (ImGui::BeginCombo("##EnvPreset", ReverbEnvironmentPresetName(static_cast<ReverbEnvironmentPreset>(envPresetIndex)))) {
+                        for (int i = 0; i < envPresetCount; ++i) {
+                            const ReverbEnvironmentPreset p = static_cast<ReverbEnvironmentPreset>(i);
+                            if (ImGui::Selectable(ReverbEnvironmentPresetName(p), i == envPresetIndex)) {
+                                zone.environmentPreset = p;
+                                GetReverbEnvironmentPreset(p, zone.environment); // false for Custom: values untouched
+                                changed = true;
+                            }
+                            if (i == envPresetIndex) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SetItemTooltip("Starting point for the room settings. Editing any value switches to Custom; choosing Custom keeps the current values.");
+                    auto& env = zone.environment;
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_ROOM_SIZE", "Room Size"), "##RoomSize", &env.roomSize, kRoomSizeMin, kRoomSizeMax, "%.1f m", true,
+                        "Approximate size of the space. Spaces reflections and the reverb's delay network; does not change decay time or level.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_DECAY_TIME", "Decay Time"), "##EnvDecay", &env.decayTime, kDecayMin, kDecayMax, "%.2f s", true,
+                        "RT60 - time for the reverb to fall by 60 dB at mid frequencies.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_PRE_DELAY", "Pre-Delay"), "##PreDelay", &env.preDelayMs, kPreDelayMin, kPreDelayMax, "%.0f ms", true,
+                        "Gap between the direct sound and the first reflection. Larger halls have longer pre-delay.");
+                    endCompFields();
+                }
+
+                ImGui::SeparatorText("Reflections");
+                if (beginCompFields("##Fields_ReverbZone_Reflections")) {
+                    auto& env = zone.environment;
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_REFLECTIONS_LEVEL", "Reflections Level"), "##ReflLevel", &env.reflectionsLevelDb, kLevelDbMin, kLevelDbMax, "%.1f dB", false,
+                        "Level of the early reflections in dB, relative to Wet Level.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_REFLECTION_DENSITY", "Reflection Density"), "##ReflDensity", &env.reflectionDensity, kPercentMin, kPercentMax, "%.0f %%", false,
+                        "Number of early reflections. Low values sound sparse and flutter-like, high values sound solid.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_DIFFUSION", "Diffusion"), "##EnvDiffusion", &env.diffusion, kPercentMin, kPercentMax, "%.0f %%", false,
+                        "Low values keep distinct echoes (tunnels), high values smear them into a smooth wash.");
+                    endCompFields();
+                }
+
+                ImGui::SeparatorText("Frequency Damping");
+                if (beginCompFields("##Fields_ReverbZone_Damping")) {
+                    auto& env = zone.environment;
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_HF_DAMPING", "High Damping"), "##HFDamp", &env.hfDamping, kPercentMin, kPercentMax, "%.0f %%", false,
+                        "How much faster high frequencies die away than mids (soft furnishings, air absorption).");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_HF_CROSSOVER", "High Crossover"), "##HFCross", &env.hfCrossoverHz, kHFCrossoverMin, kHFCrossoverMax, "%.0f Hz", true,
+                        "Frequency above which High Damping applies.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_LF_DAMPING", "Low Damping"), "##LFDamp", &env.lfDamping, kPercentMin, kPercentMax, "%.0f %%", false,
+                        "How much faster low frequencies die away than mids (thin walls leaking bass).");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_LF_CROSSOVER", "Low Crossover"), "##LFCross", &env.lfCrossoverHz, kLFCrossoverMin, kLFCrossoverMax, "%.0f Hz", true,
+                        "Frequency below which Low Damping applies.");
+                    endCompFields();
+                }
+
+                ImGui::SeparatorText("Reverb Mixing");
+                if (beginCompFields("##Fields_ReverbZone_Mixing")) {
+                    auto& env = zone.environment;
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_WET_LEVEL", "Wet Level"), "##WetLevel", &env.wetLevelDb, kLevelDbMin, kLevelDbMax, "%.1f dB", false,
+                        "Overall environmental reverb level. Normalised, so changing size or decay does not change loudness.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_LATE_LEVEL", "Late Reverb Level"), "##LateLevel", &env.lateLevelDb, kLevelDbMin, kLevelDbMax, "%.1f dB", false,
+                        "Level of the late reverb tail in dB, relative to Wet Level.");
+                    envSlider(Loc::T("COMPONENT_REVERB_ZONE_STEREO_WIDTH", "Stereo Width"), "##StereoWidth", &env.stereoWidth, kPercentMin, kPercentMax, "%.0f %%", false,
+                        "0 = mono reverb, 100 = fully decorrelated left/right.");
+                    endCompFields();
+                }
+
+                ImGui::SeparatorText("Zone Transitions");
+                if (beginCompFields("##Fields_ReverbZone_Transitions")) {
+                    fieldRow(Loc::T("COMPONENT_REVERB_ZONE_TRANSITION_TIME", "Transition Time"));
+                    if (ImGui::SliderFloat("##TransitionTime", &zone.transitionTime, kTransitionMin, kTransitionMax, "%.2f s", ImGuiSliderFlags_AlwaysClamp)) {
+                        zone.transitionTime = std::clamp(zone.transitionTime, kTransitionMin, kTransitionMax);
+                        changed = true;
+                    }
+                    ImGui::SetItemTooltip("How long the listener takes to cross-fade into or out of this zone.");
+                    fieldRow(Loc::T("COMPONENT_REVERB_ZONE_EXTERIOR_BLEED", "Exterior Bleed"));
+                    if (ImGui::SliderFloat("##ExteriorBleed", &zone.exteriorLevel, kPercentMin, kPercentMax, "%.0f %%", ImGuiSliderFlags_AlwaysClamp)) {
+                        zone.exteriorLevel = std::clamp(zone.exteriorLevel, kPercentMin, kPercentMax);
+                        changed = true;
+                    }
+                    ImGui::SetItemTooltip("How strongly this space is heard, and excited by sources, from just outside it (open doorways). 0 = only from inside.");
+                    fieldRow(Loc::T("COMPONENT_REVERB_ZONE_EXTERIOR_DISTANCE", "Exterior Distance"));
+                    if (ImGui::SliderFloat("##ExteriorDistance", &zone.exteriorDistance, kExteriorDistanceMin, kExteriorDistanceMax, "%.1f m", ImGuiSliderFlags_AlwaysClamp)) {
+                        zone.exteriorDistance = std::clamp(zone.exteriorDistance, kExteriorDistanceMin, kExteriorDistanceMax);
+                        changed = true;
+                    }
+                    ImGui::SetItemTooltip("Distance outside the zone, in metres, over which Exterior Bleed fades to nothing.");
+                    endCompFields();
+                }
+            } else {
+                ImGui::SeparatorText("Legacy Reverb");
+                if (beginCompFields("##Fields_ReverbZone_Legacy")) {
+                    const char* presets[] = { "Room", "Living Room", "Hall", "Forest", "Custom" };
+                    int presetIndex = static_cast<int>(zone.preset);
+                    fieldRow(Loc::T("COMPONENT_REVERB_ZONE_PRESET", "Preset"));
+                    if (ImGui::Combo("##Preset", &presetIndex, presets, IM_ARRAYSIZE(presets))) {
+                        ApplyReverbPreset(zone, static_cast<ReverbPreset>(presetIndex));
+                        changed = true;
+                    }
                 fieldRow(Loc::T("COMPONENT_REVERB_ZONE_ROOM", "Room"));
                 if (ImGui::SliderFloat("##Room", &zone.room, -10000.0f, 0.0f, "%.0f dB")) { zone.preset = ReverbPreset::Custom; changed = true; }
                 fieldRow(Loc::T("COMPONENT_REVERB_ZONE_ROOM_HF", "Room HF"));
@@ -10118,8 +10257,11 @@ void Engine::renderInspectorPanel() {
                 if (ImGui::SliderFloat("##Diffusion", &zone.diffusion, 0.0f, 100.0f, "%.0f")) { zone.preset = ReverbPreset::Custom; changed = true; }
                 fieldRow(Loc::T("COMPONENT_REVERB_ZONE_DENSITY", "Density"));
                 if (ImGui::SliderFloat("##Density", &zone.density, 0.0f, 100.0f, "%.0f")) { zone.preset = ReverbPreset::Custom; changed = true; }
-                endCompFields();
+                    endCompFields();
+                }
             }
+
+            drawLegacyToggle();
             ImGui::PopID();
         }
         if (removeReverbZone) {
@@ -11002,6 +11144,14 @@ void Engine::renderInspectorPanel() {
                     obj.reflectionCast.boxSize = glm::max(obj.reflectionCast.boxSize, glm::vec3(0.1f));
                     obj.reflectionCast.baked = false;
                     changed = true;
+                }
+                if (boolRow("Box Projection", &obj.reflectionCast.boxProjection)) {
+                    obj.reflectionCast.baked = false;
+                    changed = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("Parallax-correct the reflection against the Box Size volume,\n"
+                                      "so it lines up with the room instead of the infinite sky.");
                 }
                 fieldRow(Loc::T("COMPONENT_REFLECTION_CAST_BLEND_DISTANCE", "Blend Distance"));
                 if (ImGui::DragFloat("##ReflectionCastBlend", &obj.reflectionCast.blendDistance, 0.05f, 0.0f, 500.0f, "%.2f")) {
@@ -12073,6 +12223,22 @@ void Engine::renderInspectorPanel() {
                     if (ImGui::DragFloat2("##AreaSize", &obj.light.size.x, 0.05f, 0.1f, 10.0f)) { changed = true; }
                     fieldRow(Loc::T("COMPONENT_LIGHT_EDGE_SOFTNESS", "Edge Softness"));
                     if (ImGui::SliderFloat("##EdgeSoftness", &obj.light.edgeFade, 0.0f, 1.0f, "%.2f")) { changed = true; }
+                }
+                {
+                    fieldRow("GI Mode");
+                    int bakeMode = static_cast<int>(obj.light.bakeMode);
+                    const char* bakeLabels[] = { "Mixed", "Baked", "Realtime" };
+                    if (ImGui::Combo("##LightGiMode", &bakeMode, bakeLabels, IM_ARRAYSIZE(bakeLabels))) {
+                        obj.light.bakeMode = static_cast<LightBakeMode>(std::clamp(bakeMode, 0, 2));
+                        changed = true;
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Mixed: realtime direct light, bounce baked into the GI grid (default).\n"
+                                          "Baked: direct + bounce baked into the grid, no per-pixel cost at\n"
+                                          "runtime, soft shadows only. Applies only while Baked GI is in use;\n"
+                                          "otherwise behaves like Mixed.\n"
+                                          "Realtime: realtime direct light, no baked bounce.");
+                    }
                 }
                 if (boolRow(Loc::T("COMPONENT_LIGHT_CAST_SHADOWS", "Cast Shadows"), &obj.light.castShadows)) { changed = true; }
                 if (obj.light.castShadows) {
@@ -14533,7 +14699,7 @@ void Engine::renderInspectorPanel() {
         APPLY_CHANGED_FIELD(editorIconTint);
         APPLY_CHANGED_FIELD(editorIconPath);
         APPLY_CHANGED_FIELD(editorIconShowInViewport);
-        if (!target.IsInvariable) {
+        if (!isTransformLocked(target)) {
             APPLY_CHANGED_FIELD(position);
             APPLY_CHANGED_FIELD(rotation);
             APPLY_CHANGED_FIELD(scale);
@@ -14550,7 +14716,7 @@ void Engine::renderInspectorPanel() {
             APPLY_CHANGED_FIELD(hasUI);
             APPLY_CHANGED_UI_FIELD(type);
             APPLY_CHANGED_UI_FIELD(anchor);
-            if (!target.IsInvariable) {
+            if (!isTransformLocked(target)) {
                 APPLY_CHANGED_UI_FIELD(position);
                 APPLY_CHANGED_UI_FIELD(size);
                 APPLY_CHANGED_UI_FIELD(rotation);
@@ -14828,6 +14994,8 @@ void Engine::renderInspectorPanel() {
             APPLY_CHANGED_COMPONENT_FIELD(audioSource, customMidDistance);
             APPLY_CHANGED_COMPONENT_FIELD(audioSource, customMidGain);
             APPLY_CHANGED_COMPONENT_FIELD(audioSource, customEndGain);
+            APPLY_CHANGED_COMPONENT_FIELD(audioSource, reverbZoneMix);
+            APPLY_CHANGED_COMPONENT_FIELD(audioSource, bypassReverbZones);
         }
 
         if (sharedVideoPlayer) {
@@ -15004,6 +15172,26 @@ void Engine::renderInspectorPanel() {
             APPLY_CHANGED_COMPONENT_FIELD(reverbZone, roomRolloffFactor);
             APPLY_CHANGED_COMPONENT_FIELD(reverbZone, diffusion);
             APPLY_CHANGED_COMPONENT_FIELD(reverbZone, density);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, formatVersion);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, legacyMode);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environmentPreset);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, priority);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, transitionTime);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, exteriorLevel);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, exteriorDistance);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.roomSize);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.decayTime);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.preDelayMs);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.reflectionsLevelDb);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.reflectionDensity);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.lateLevelDb);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.diffusion);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.hfDamping);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.hfCrossoverHz);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.lfDamping);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.lfCrossoverHz);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.wetLevelDb);
+            APPLY_CHANGED_COMPONENT_FIELD(reverbZone, environment.stereoWidth);
         }
 
         if (sharedCamera) {

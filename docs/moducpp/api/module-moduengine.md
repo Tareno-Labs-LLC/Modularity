@@ -47,6 +47,14 @@ Repository example:
 obj.UILabel = "FPS: " + IntR(ModuEngine.FPS);
 ```
 
+### `GetGraphicsOption(key)` / `SetGraphicsOption(key, value)` / `ApplyGraphicsPreset(preset)`
+Runtime-only graphics control (ABI 86). Changes are never saved to the project; in the editor they are reverted when play stops. `GetGraphicsOption` returns `-1` for an unknown key.
+
+Keys: `renderScale` (0.25..2.0, player runtime), `vsync` (0/1), `targetFps` (0 = unlimited, only used with vsync off), `shadows` (0 off, 1 low, 2 medium, 3 high), `shadowDistance` (meters), `volumetrics` (0/1), `gi` (0/1), `bloom` (0/1, toggles the scene's PostFX nodes), `lod` (0/1), `additionalLights` (0/1), `masterVolume` (0..1, gain on the whole audio mix; not part of the presets). `ApplyGraphicsPreset(0|1|2)` selects Low / Balanced / High.
+
+### `GetPlayerPref` / `SetPlayerPref` / `GetPlayerPrefFloat` / `SetPlayerPrefFloat` / `HasPlayerPref`
+Per-user key/value storage written through to `<GetPersistentDataPath()>/playerprefs.ini`. Use it to remember options such as graphics settings between sessions.
+
 ### `GetProjectGravityScale()` / `SetProjectGravityScale(scale)`
 These expose project-level gravity tuning to scripts.
 

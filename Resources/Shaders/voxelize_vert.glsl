@@ -11,13 +11,16 @@ out vec3 vNormal;
 out vec2 vUv;
 
 uniform mat4 model;
+uniform mat3 normalMatrix;
 uniform vec4 uvRect = vec4(0.0, 0.0, 1.0, 1.0);
 uniform vec4 uvTransform = vec4(1.0, 1.0, 0.0, 0.0);
 
 void main()
 {
     vWorldPos = vec3(model * vec4(aPos, 1.0));
-    vNormal = mat3(transpose(inverse(model))) * aNormal;
+    // Computed once per draw on the CPU; inverting per vertex was most of this
+    // stage's cost on large meshes.
+    vNormal = normalMatrix * aNormal;
     vec2 uv = uvRect.xy + aTexCoord * uvRect.zw;
     vUv = uv * uvTransform.xy + uvTransform.zw;
     gl_Position = vec4(vWorldPos, 1.0);

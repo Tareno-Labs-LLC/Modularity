@@ -1,4 +1,10 @@
 #version 330 core
+// GLES builds never run voxel GI: RenderVoxelGI.cpp is compiled out there and
+// Rendering.cpp never sets giEnabled, so its samplers and cone tracer only
+// cost registers (and sampler slots past Adreno's 16) in the material program.
+#if defined(GL_ES) && !defined(MODU_ES2)
+#define MODU_NO_GI 1
+#endif
 out vec4 FragColor;
 
 in vec3 FragPos;
@@ -90,14 +96,35 @@ uniform sampler2D heightMap;
 // fragment texture units - which every GL 4.3 part does in practice, and 4.3 is
 // already the floor for the voxelization pass. Nothing here is sampled while
 // giEnabled is false, so a 3.3 context simply never touches it.
-#ifndef MODU_ES2
+#if !defined(MODU_ES2) && !defined(MODU_NO_GI)
 uniform bool giEnabled = false;
-uniform sampler3D voxelVolume;
+uniform sampler3D voxelVolume;          // unit 16: full-resolution radiance
+// Unit 23: the six-direction anisotropic mips, packed side by side along X
+// (see gi_mip_base_comp.glsl). giAnisotropic is false when the driver has too
+// few texture units, and the tracer falls back to voxelVolume's own mips.
+uniform sampler3D voxelAniso;
+uniform bool giAnisotropic = false;
 uniform vec3 giVolumeMin = vec3(0.0);
 uniform float giVolumeExtent = 1.0;
 uniform float giVolumeResolution = 128.0;
 uniform float giIntensity = 1.0;
 uniform int giConeSteps = 24;
+uniform float giAoStrength = 1.0;       // cone-traced occlusion on ambient + sky light
+uniform float giSpecular = 0.0;         // traced reflection cone; 0 skips it entirely
+uniform float giAnisoMaxLevel = 0.0;    // last mip level of the atlas
+uniform int giDiffuseCones = 6;         // 4 (cheaper) or 6
+// Screen-space gather (gi_screen_frag.glsl): indirect light traced once per pixel
+// of a lower-resolution pre-pass, upsampled here with depth/normal weights.
+uniform bool giScreenSpace = false;
+uniform sampler2D giScreenTex;          // unit 24: rgb indirect, a cone AO
+uniform sampler2D giScreenGeom;         // unit 25: xyz normal, w linear depth
+uniform vec4 giScreenViewport = vec4(0.0, 0.0, 1.0, 1.0);
+uniform vec2 giScreenSize = vec2(1.0);
+uniform vec3 giViewForward = vec3(0.0, 0.0, -1.0);
+uniform float giUpsampleSharpness = 1.0;
+// VCTRenderer's view modes: 0 direct + indirect + AO, 1 direct + indirect,
+// 2 direct only, 3 indirect only, 4 ambient occlusion only, 5 upsample fallback.
+uniform int giViewMode = 0;
 #endif
 
 // -- Image-based lighting --
@@ -119,6 +146,75 @@ uniform vec3 environmentGroundSun = vec3(0.0);
 // True when reflectionCube holds a local ReflectionCast probe rather than the sky.
 uniform bool reflectionIsProbe = false;
 uniform float reflectionMaxLod = 0.0;
+#ifndef MODU_ES2
+// Box projection for ReflectionCast probes: lookups are parallax-corrected against the
+// probe's axis-aligned influence box, so a corridor's walls line up in the reflection.
+uniform bool reflectionBoxProjection = false;
+uniform vec3 reflectionProbePos = vec3(0.0);
+uniform vec3 reflectionBoxMin = vec3(0.0);
+uniform vec3 reflectionBoxMax = vec3(0.0);
+#endif
+
+vec3 reflectionLookup(vec3 R)
+{
+#ifndef MODU_ES2
+    if (reflectionBoxProjection && reflectionIsProbe &&
+        all(greaterThanEqual(FragPos, reflectionBoxMin)) && all(lessThanEqual(FragPos, reflectionBoxMax))) {
+        vec3 Rs = R + vec3(equal(R, vec3(0.0))) * 1e-6;
+        vec3 firstPlane = (reflectionBoxMax - FragPos) / Rs;
+        vec3 secondPlane = (reflectionBoxMin - FragPos) / Rs;
+        vec3 furthest = max(firstPlane, secondPlane);
+        float dist = min(min(furthest.x, furthest.y), furthest.z);
+        return FragPos + R * dist - reflectionProbePos;
+    }
+#endif
+    return R;
+}
+
+#ifndef MODU_ES2
+// -- Baked GI --
+// Ambient-cube probe grid baked from the voxel cone tracer (RenderGIBake.cpp). One RGBA16F
+// 3D texture holding six face slabs (+X,-X,+Y,-Y,+Z,-Z) stacked along Y: rgb = indirect light
+// for that face's normal, a = cone visibility. With bakedGiHasDirect, six more slabs carry the
+// direct light of lights set to Baked. Outside the live-GI guards on purpose: it is plain
+// texture sampling, so it runs on GLES (Quest) too.
+uniform bool bakedGiEnabled = false;
+uniform sampler3D bakedGiVolume;        // unit 16 (the live voxel volume's unit; never both)
+uniform vec3 bakedGiOrigin = vec3(0.0);
+uniform float bakedGiSpacing = 0.5;
+uniform vec3 bakedGiDims = vec3(1.0);
+uniform float bakedGiSlabs = 6.0;
+uniform bool bakedGiHasDirect = false;
+uniform float bakedGiNormalOffset = 0.35;
+uniform float bakedGiIntensity = 1.0;
+uniform float bakedGiAoStrength = 1.0;
+
+vec4 bakedGiFetch(vec3 g, float slab)
+{
+    // g is clamped to probe centres, so the filter never blends across slab boundaries.
+    float v = (slab * bakedGiDims.y + g.y + 0.5) / (bakedGiDims.y * bakedGiSlabs);
+    return texture(bakedGiVolume, vec3((g.x + 0.5) / bakedGiDims.x, v, (g.z + 0.5) / bakedGiDims.z));
+}
+
+void sampleBakedGi(vec3 P, vec3 N, out vec3 indirect, out float ao, out vec3 direct)
+{
+    // Offsetting along the normal keeps the trilinear footprint off the far side of thin walls.
+    vec3 g = (P + N * (bakedGiNormalOffset * bakedGiSpacing) - bakedGiOrigin) / bakedGiSpacing;
+    g = clamp(g, vec3(0.0), bakedGiDims - vec3(1.0));
+    vec3 n2 = N * N;
+    float fx = N.x >= 0.0 ? 0.0 : 1.0;
+    float fy = N.y >= 0.0 ? 2.0 : 3.0;
+    float fz = N.z >= 0.0 ? 4.0 : 5.0;
+    vec4 c = n2.x * bakedGiFetch(g, fx) + n2.y * bakedGiFetch(g, fy) + n2.z * bakedGiFetch(g, fz);
+    indirect = c.rgb;
+    ao = clamp(1.0 - (1.0 - c.a) * bakedGiAoStrength, 0.0, 1.0);
+    direct = vec3(0.0);
+    if (bakedGiHasDirect) {
+        direct = n2.x * bakedGiFetch(g, fx + 6.0).rgb + n2.y * bakedGiFetch(g, fy + 6.0).rgb +
+                 n2.z * bakedGiFetch(g, fz + 6.0).rgb;
+    }
+}
+#endif
 
 // -- Hemisphere ambient --
 // Cheap sky-above / ground-below tint for the flat ambient term, used only when no
@@ -343,6 +439,34 @@ float directionalBlockerDepth(int mapIndex, vec2 uv, float refDepth, float bias,
     return (count > 0.0) ? (sum / count) : -1.0;
 }
 
+// Per-pixel filter state shared by every shadowed light: the rotation, tap
+// count and Gaussian weights depend only on the receiver, not on the light, so
+// they are built once per fragment instead of once per light (each build is a
+// sin, a cos, two exp and a length). Keyed on worldPos so callers that shade a
+// different point in the same invocation still get their own values.
+bool gShadowKernelValid = false;
+vec3 gShadowKernelPos = vec3(0.0);
+int gShadowTaps = 1;
+vec2 gShadowRot = vec2(1.0, 0.0);
+float gShadowInvSqrtTaps = 1.0;
+float gShadowW0 = 1.0;
+float gShadowWStep = 1.0;
+
+void prepareShadowKernel(vec3 worldPos)
+{
+    if (gShadowKernelValid && gShadowKernelPos == worldPos) return;
+    gShadowKernelValid = true;
+    gShadowKernelPos = worldPos;
+    float viewDistance = length(worldPos - viewPos);
+    gShadowTaps = shadowTapCount(viewDistance);
+    float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.2831853;
+    gShadowRot = vec2(cos(phi), sin(phi));
+    float invTaps = 1.0 / float(gShadowTaps);
+    gShadowInvSqrtTaps = inversesqrt(float(gShadowTaps));
+    gShadowW0 = exp(-invTaps);
+    gShadowWStep = exp(-2.0 * invTaps);
+}
+
 float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 worldPos)
 {
     int mode = lightShadowModeArr[lightIndex];
@@ -369,10 +493,9 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
             return (projCoords.z - bias > closestDepth) ? 1.0 : 0.0;
         }
 
-        float viewDistance = length(worldPos - viewPos);
-        int taps = shadowTapCount(viewDistance);
-        float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.2831853;
-        vec2 rot = vec2(cos(phi), sin(phi));
+        prepareShadowKernel(worldPos);
+        int taps = gShadowTaps;
+        vec2 rot = gShadowRot;
         float maxRadius = max(1.0, softness * 80.0);
 
         // Contact hardening: with no occluder found the point is lit outright,
@@ -397,10 +520,9 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
         // series exp(-1/taps) * exp(-2/taps)^i: two exp per pixel, not one per tap.
         float shadow = 0.0;
         float weightSum = 0.0;
-        float invTaps = 1.0 / float(taps);
-        float invSqrtTaps = inversesqrt(float(taps));
-        float w = exp(-invTaps);
-        float wStep = exp(-2.0 * invTaps);
+        float invSqrtTaps = gShadowInvSqrtTaps;
+        float w = gShadowW0;
+        float wStep = gShadowWStep;
         vec2 offsetScale = texelSize * radius;
         float refDepth = projCoords.z - bias;
         for (int i = 0; i < taps; ++i) {
@@ -410,6 +532,10 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
             weightSum += w;
             w *= wStep;
         }
+        // Every tap occluded: the sums match exactly, and returning a hard 1.0
+        // (instead of a division that may round to 0.99999994) lets the light
+        // loop skip the BRDF for the fully shadowed pixel.
+        if (shadow == weightSum) return 1.0;
         return shadow / max(weightSum, 0.0001);
     }
 
@@ -432,10 +558,9 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
     vec3 tangent = normalize(cross(up, lightDirN));
     vec3 bitangent = cross(lightDirN, tangent);
 
-    float viewDistance = length(worldPos - viewPos);
-    int taps = shadowTapCount(viewDistance);
-    float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.2831853;
-    vec2 rot = vec2(cos(phi), sin(phi));
+    prepareShadowKernel(worldPos);
+    int taps = gShadowTaps;
+    vec2 rot = gShadowRot;
     float refDepth = currentDepth - bias;
     float maxRadius = softness * (1.0 + currentDepth / farPlane);
 
@@ -465,10 +590,9 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
     // Same geometric-series Gaussian weights as the directional filter.
     float shadow = 0.0;
     float weightSum = 0.0;
-    float invTaps = 1.0 / float(taps);
-    float invSqrtTaps = inversesqrt(float(taps));
-    float w = exp(-invTaps);
-    float wStep = exp(-2.0 * invTaps);
+    float invSqrtTaps = gShadowInvSqrtTaps;
+    float w = gShadowW0;
+    float wStep = gShadowWStep;
     for (int i = 0; i < taps; ++i) {
         vec2 disk = vogelDiskSample(i, rot, invSqrtTaps);
         vec3 offset = (tangent * disk.x + bitangent * disk.y) * radius;
@@ -477,6 +601,7 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
         weightSum += w;
         w *= wStep;
     }
+    if (shadow == weightSum) return 1.0; // fully occluded, see the directional path
     return shadow / max(weightSum, 0.0001);
 }
 
@@ -621,10 +746,19 @@ const float kGroundAlbedo = 0.12;
 
 // What a generic lit ground looks like: the sun term from the renderer plus
 // the ground's share of sky light (the cube's 1x1 level is its average).
+// Uniform-only, so it is the same for every caller in a fragment: irradiance,
+// specular and the clearcoat reflection used to each pay a cube fetch and a
+// pow for it. Built on first use instead.
+bool gEnvironmentGroundValid = false;
+vec3 gEnvironmentGround = vec3(0.0);
 vec3 environmentGround()
 {
-    vec3 skyAverage = decodeEnvironment(textureLod(environmentCube, vec3(0.0, 1.0, 0.0), environmentMaxLod).rgb);
-    return environmentGroundSun + skyAverage * kGroundAlbedo;
+    if (!gEnvironmentGroundValid) {
+        vec3 skyAverage = decodeEnvironment(textureLod(environmentCube, vec3(0.0, 1.0, 0.0), environmentMaxLod).rgb);
+        gEnvironmentGround = environmentGroundSun + skyAverage * kGroundAlbedo;
+        gEnvironmentGroundValid = true;
+    }
+    return gEnvironmentGround;
 }
 
 // The sky cube with the ground substituted below the horizon. The blend
@@ -656,7 +790,7 @@ vec3 sampleEnvironmentSpecular(vec3 R, float roughness)
     if (hasReflectionCast && reflectionIsProbe) {
         // The probe weight fades toward its blend distance; blend toward the sky
         // there instead of toward black.
-        vec3 probe = decodeEnvironment(textureLod(reflectionCube, R, mip * reflectionMaxLod).rgb);
+        vec3 probe = decodeEnvironment(textureLod(reflectionCube, reflectionLookup(R), mip * reflectionMaxLod).rgb);
         float w = max(reflectionIntensity, 0.0);
         return probe * w + sky * (1.0 - min(w, 1.0));
     }
@@ -851,67 +985,175 @@ vec3 applyFog(vec3 color)
 // Front-to-back accumulation with an opacity term, so the first surface a cone
 // meets occludes what is behind it instead of every voxel along the line summing
 // together.
-#ifndef MODU_ES2
-vec4 traceGiCone(vec3 origin, vec3 dir, float aperture)
+#if !defined(MODU_ES2) && !defined(MODU_NO_GI)
+// One face of the anisotropic atlas. Coordinates are clamped half a texel
+// inside the face at the coarser of the two levels being blended, so trilinear
+// filtering never reaches into the neighbouring face.
+vec4 sampleGiAnisoFace(int face, vec3 uvw, float level)
+{
+    level = min(level, giAnisoMaxLevel);
+    float baseDim = giVolumeResolution * 0.5;
+    float dim = max(baseDim / exp2(ceil(level)), 1.0);
+    vec3 c = clamp(uvw, vec3(0.5 / dim), vec3(1.0 - 0.5 / dim));
+    c.x = (c.x + float(face)) / 6.0;
+    return textureLod(voxelAniso, c, level);
+}
+
+// Directional radiance at a cone sample (VCTRenderer's AnistropicSample):
+// the three faces the cone looks into, weighted by how much it travels along
+// each axis. lod is in full-resolution voxels; the atlas starts at half
+// resolution, so below lod 1 it blends in the full-resolution volume.
+vec4 sampleGiVolume(vec3 uvw, vec3 dir, vec3 weight, float lod)
+{
+    if (!giAnisotropic) {
+        return textureLod(voxelVolume, uvw, lod);
+    }
+    float level = max(lod - 1.0, 0.0);
+    vec4 s = weight.x * sampleGiAnisoFace(dir.x < 0.0 ? 0 : 1, uvw, level)
+           + weight.y * sampleGiAnisoFace(dir.y < 0.0 ? 2 : 3, uvw, level)
+           + weight.z * sampleGiAnisoFace(dir.z < 0.0 ? 4 : 5, uvw, level);
+    if (lod < 1.0) {
+        s = mix(textureLod(voxelVolume, uvw, 0.0), s, clamp(lod, 0.0, 1.0));
+    }
+    return s;
+}
+
+// Marches one cone through the radiance mips, widening as it goes, compositing
+// front to back so the first surface it meets hides what is behind it. Also
+// accumulates an occlusion term that falls off with cone width (VCTRenderer's
+// AO), which is what darkens corners and contact areas.
+//
+// No extra samp.a on the colour: the volume is coverage-premultiplied by
+// construction (empty voxels are zero), and weighting again attenuates by
+// coverage squared - the difference between GI that lights a room and GI you
+// cannot see.
+vec4 traceGiCone(vec3 origin, vec3 dir, float aperture, int maxSteps, out float occlusion)
 {
     float voxelSize = giVolumeExtent / max(giVolumeResolution, 1.0);
+    float invExtent = 1.0 / max(giVolumeExtent, 1e-6);
+    vec3 weight = dir * dir;
+    float aoFalloff = 362.5 * invExtent;    // VCTRenderer: 0.5 * 725 * voxelScale
     float dist = voxelSize;
     vec4 accum = vec4(0.0);
+    occlusion = 0.0;
 
-    for (int i = 0; i < 64; ++i) {
-        if (i >= giConeSteps || accum.a >= 0.99) break;
+    for (int i = 0; i < 128; ++i) {
+        if (i >= maxSteps || accum.a >= 0.98) break;
 
         float diameter = max(voxelSize, 2.0 * aperture * dist);
-        float lod = log2(max(diameter / voxelSize, 1.0));
+        float lod = log2(diameter / voxelSize);
 
-        vec3 pos = origin + dir * dist;
-        vec3 uvw = (pos - giVolumeMin) / max(giVolumeExtent, 1e-6);
+        vec3 uvw = (origin + dir * dist - giVolumeMin) * invExtent;
         // Outside the volume there is nothing recorded. Stopping rather than
-        // clamping matters: clamping would smear the volume's border voxels
-        // across everything beyond it.
+        // clamping matters: clamping smears the border voxels across everything
+        // beyond it.
         if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) break;
 
-        vec4 samp = textureLod(voxelVolume, uvw, lod);
-        // Premultiplied front-to-back: rgb and alpha advance together, with no
-        // extra samp.a on the colour.
-        //
-        // The volume is already coverage-premultiplied and it is the mip chain
-        // that makes it so. Empty voxels are (0,0,0,0), so a coarse level's rgb
-        // is the average of "radiance where there is surface, zero where there
-        // is not" - which is radiance times coverage. Weighting by samp.a again
-        // would attenuate by coverage squared, and since a widening cone spends
-        // nearly all of its length in coarse mips, that is the difference
-        // between GI that lights a room and GI you cannot see.
+        vec4 samp = sampleGiVolume(uvw, dir, weight, lod);
         accum += (1.0 - accum.a) * samp;
+        occlusion += ((1.0 - occlusion) * samp.a) / (1.0 + aoFalloff * diameter);
 
         dist += diameter * 0.5;
     }
     return accum;
 }
 
-// Six cones over the hemisphere: one up the normal and five at 60 degrees to it,
-// spaced evenly around. Enough to read as bounced light without the banding a
-// sparser set gives on flat walls.
-vec3 gatherGiDiffuse(vec3 P, vec3 N)
+// Six 60-degree cones, VCTRenderer's directions and weights (normalised so the
+// result is the average incoming radiance). Returns the indirect diffuse light
+// and, through ao, how open the hemisphere is (1 open, 0 fully occluded).
+vec3 gatherGiDiffuse(vec3 P, vec3 N, out float ao)
 {
-    vec3 up = (abs(N.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
-    vec3 T = normalize(cross(up, N));
-    vec3 B = cross(N, T);
+    const vec3 coneDirections[6] = vec3[6](
+        vec3(0.0, 1.0, 0.0),
+        vec3(0.0, 0.5, 0.866025),
+        vec3(0.823639, 0.5, 0.267617),
+        vec3(0.509037, 0.5, -0.7006629),
+        vec3(-0.50937, 0.5, -0.7006629),
+        vec3(-0.823639, 0.5, 0.267617)
+    );
+    const float coneWeights[6] = float[6](0.25, 0.15, 0.15, 0.15, 0.15, 0.15);
+
+    vec3 guide = (abs(N.y) < 0.95) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    vec3 right = normalize(guide - dot(N, guide) * N);
+    vec3 up = cross(right, N);
 
     float voxelSize = giVolumeExtent / max(giVolumeResolution, 1.0);
     // Start clear of the surface's own voxel, or every fragment gathers the
     // light it just emitted and the whole scene self-illuminates.
     vec3 origin = P + N * voxelSize * 1.5;
 
-    const float aperture = 0.577;   // tan(30 degrees): a 60 degree cone
-    vec3 total = traceGiCone(origin, N, aperture).rgb * 0.25;
-
-    for (int i = 0; i < 5; ++i) {
-        float angle = 1.2566370614 * float(i);   // 72 degrees apart
-        vec3 dir = normalize(0.5 * N + 0.866 * (cos(angle) * T + sin(angle) * B));
-        total += traceGiCone(origin, dir, aperture).rgb * 0.15;
+    vec3 total = vec3(0.0);
+    float occluded = 0.0;
+    if (giDiffuseCones <= 4) {
+        // VCTRenderer's four wide propagation cones: a third less tracing per
+        // pixel for a slightly blotchier result.
+        const vec3 dirs4[4] = vec3[4](
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.5, 0.866025),
+            vec3(0.754996, 0.5, -0.4330128),
+            vec3(-0.754996, 0.5, -0.4330128)
+        );
+        const float weights4[4] = float[4](1.0 / 3.0, 2.0 / 9.0, 2.0 / 9.0, 2.0 / 9.0);
+        for (int i = 0; i < 4; ++i) {
+            vec3 dir = normalize(N + dirs4[i].x * right + dirs4[i].z * up);
+            float coneOcclusion;
+            total += traceGiCone(origin, dir, 0.7, giConeSteps, coneOcclusion).rgb * weights4[i];
+            occluded += coneOcclusion * weights4[i];
+        }
+    } else {
+        const float aperture = 0.57735;   // tan(30 degrees)
+        for (int i = 0; i < 6; ++i) {
+            vec3 dir = normalize(N + coneDirections[i].x * right + coneDirections[i].z * up);
+            float coneOcclusion;
+            total += traceGiCone(origin, dir, aperture, giConeSteps, coneOcclusion).rgb * coneWeights[i];
+            occluded += coneOcclusion * coneWeights[i];
+        }
     }
+    ao = clamp(1.0 - occluded * giAoStrength, 0.0, 1.0);
     return total;
+}
+
+// Joint bilateral upsample of the screen-space GI: the four nearest low-res pixels,
+// bilinear weights times how well each one's normal and depth match this
+// fragment. False when none of them is the same surface; the caller traces then.
+bool sampleGiScreen(vec3 N, float depth, out vec3 indirect, out float ao)
+{
+    vec2 uv = (gl_FragCoord.xy - giScreenViewport.xy) / max(giScreenViewport.zw, vec2(1.0));
+    vec2 p = uv * giScreenSize - 0.5;
+    vec2 base = floor(p);
+    vec2 f = p - base;
+    ivec2 maxTexel = ivec2(giScreenSize) - 1;
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 o = vec2(float(i & 1), float(i >> 1));
+        ivec2 t = clamp(ivec2(base + o), ivec2(0), maxTexel);
+        vec4 g = texelFetch(giScreenGeom, t, 0);
+        if (g.w <= 0.0) continue;
+        float bw = mix(1.0 - f.x, f.x, o.x) * mix(1.0 - f.y, f.y, o.y) + 1e-3;
+        float nw = pow(max(dot(N, g.xyz), 0.0), 8.0);
+        float dz = abs(g.w - depth) / max(depth, 1e-3);
+        float dw = exp(-dz * 40.0 * giUpsampleSharpness);
+        float w = bw * nw * dw;
+        acc += texelFetch(giScreenTex, t, 0) * w;
+        wsum += w;
+    }
+    if (wsum < 0.05) return false;
+    acc /= wsum;
+    indirect = acc.rgb;
+    ao = acc.a;
+    return true;
+}
+
+// One reflection cone, its width from roughness. A traced fallback for
+// reflections of nearby lit geometry that a sky cube cannot show.
+vec3 traceGiSpecular(vec3 P, vec3 N, vec3 V, float roughness)
+{
+    float voxelSize = giVolumeExtent / max(giVolumeResolution, 1.0);
+    vec3 R = normalize(reflect(-V, N));
+    float aperture = clamp(tan(0.785398 * roughness), 0.04, 1.0);
+    float unused;
+    return traceGiCone(P + N * voxelSize * 1.5, R, aperture, giConeSteps, unused).rgb;
 }
 #endif // !MODU_ES2 (voxel GI)
 
@@ -1611,6 +1853,41 @@ void main()
         occlusion = mix(1.0, texture(occlusionMap, uv).r, clamp(occlusionStrength, 0.0, 1.0));
     }
 
+    // Voxel GI is gathered up front because its cone-traced occlusion darkens
+    // the ambient and sky light below. The material's own occlusion map still
+    // applies to the GI term itself; the cone AO does not, or GI would be
+    // occluded by the very geometry it was traced through twice.
+    float materialOcclusion = occlusion;
+    vec3 giIndirect = vec3(0.0);
+    float giAo = 1.0;
+    bool giActive = false;
+    bool giFromScreen = false;
+#if !defined(MODU_ES2) && !defined(MODU_NO_GI)
+    if (giEnabled && giIntensity > 0.0 && giViewMode != 2) {
+        giActive = true;
+        bool fromScreen = false;
+        if (giScreenSpace) {
+            fromScreen = sampleGiScreen(geomN, dot(FragPos - viewPos, giViewForward), giIndirect, giAo);
+        }
+        if (!fromScreen) {
+            giIndirect = gatherGiDiffuse(FragPos, norm, giAo);
+        }
+        giFromScreen = fromScreen;
+        if (giViewMode == 1) giAo = 1.0;
+        occlusion *= giAo;
+    }
+#endif
+    // Baked probe grid: stands in for the live gather wherever that is not running.
+    bool bakedGiActive = false;
+    vec3 bakedDirect = vec3(0.0);
+#ifndef MODU_ES2
+    if (!giActive && bakedGiEnabled) {
+        bakedGiActive = true;
+        sampleBakedGi(FragPos, norm, giIndirect, giAo, bakedDirect);
+        occlusion *= giAo;
+    }
+#endif
+
     vec3 ambient = ambientStrength * ambientColor * ambientHemisphereTint(norm) * diffuseColor * occlusion;
     vec3 lighting = ambient;
 
@@ -1715,6 +1992,21 @@ void main()
         // Both diffuse and direct specular are zero on this side of the
         // normal. Area samples can face differently from their centre ray.
         if (nl <= 0.0 && !isArea) continue;
+
+        // Shadow before the BRDF: a fully shadowed light adds exactly
+        // (1 - 1) * (...) = 0, so skip the specular, coat and area-light
+        // sampling for it rather than computing them and multiplying by zero.
+        float shadow = 0.0;
+#ifndef MODU_ES2
+        if (lightShadowKindArr[i] != 0) {
+            shadow = computeShadowOcclusion(i, FragPos - lightPosArr[i], nl, FragPos);
+            if (shadow > 0.0 && lightTypeArr[i] != 0) {
+                shadow *= shadowOpacityAt(i, length(FragPos - lightPosArr[i]));
+            }
+        }
+        if (shadow == 1.0) continue;
+#endif
+
         vec3 diffuse = nl * diffuseColor * lightColorArr[i] * intensity;
         if (usePbr) {
             // Energy split: light the microfacet layer reflects cannot also
@@ -1800,16 +2092,6 @@ void main()
                        coatSpec * lightColorArr[i] * (intensity * attenuation);
         }
 
-        float shadow = 0.0;
-#ifndef MODU_ES2
-        if (lightShadowKindArr[i] != 0) {
-            shadow = computeShadowOcclusion(i, FragPos - lightPosArr[i], nl, FragPos);
-            if (shadow > 0.0 && lightTypeArr[i] != 0) {
-                shadow *= shadowOpacityAt(i, length(FragPos - lightPosArr[i]));
-            }
-        }
-#endif
-
         lighting += (1.0 - shadow) * (attenuation * diffuse + specular);
 
     }
@@ -1817,12 +2099,26 @@ void main()
     // Indirect diffuse from the voxel volume. Scaled by the occlusion map for
     // the same reason ambient is: this is indirect light, and the shadow maps
     // have already occluded the direct term.
-#ifndef MODU_ES2
-    if (giEnabled && giIntensity > 0.0) {
-        vec3 indirect = gatherGiDiffuse(FragPos, norm);
-        lighting += diffuseColor * indirect * giIntensity * occlusion;
+    vec3 giLight = vec3(0.0);
+#if !defined(MODU_ES2) && !defined(MODU_NO_GI)
+    if (giActive) {
+        giLight = diffuseColor * giIndirect * giIntensity * materialOcclusion;
+        // Rough surfaces get nothing a 45-degree cone could add over the diffuse
+        // gather, so they skip the per-pixel reflection trace entirely.
+        if (giSpecular > 0.0 && specularEnabled && roughness < 0.8) {
+            float giNoV = clamp(dot(norm, viewDir), 1e-4, 1.0);
+            giLight += traceGiSpecular(FragPos, norm, viewDir, roughness) *
+                       envBRDFApprox(F0, roughness, giNoV) * (giSpecular * materialOcclusion);
+        }
+        lighting += giLight;
     }
 #endif
+    // Baked GI, applied exactly like the live gather above; Baked lights' direct term
+    // follows (it is direct light, so the occlusion map does not apply to it).
+    if (bakedGiActive) {
+        lighting += diffuseColor * giIndirect * (bakedGiIntensity * materialOcclusion) +
+                    diffuseColor * bakedDirect;
+    }
 
     // Image-based lighting. Indirect, so the occlusion map applies, and the
     // diffuse part follows the material's ambient strength the way the flat
@@ -1879,7 +2175,7 @@ void main()
         float fresnelBase2 = fresnelBase * fresnelBase;
         float fresnel = fresnelBase2 * fresnelBase2 * fresnelBase;
         float reflectivity = smoothness * mix(0.18, 1.0, distanceFade) * mix(0.35, 1.0, fresnel);
-        vec3 reflected = texture(reflectionCube, reflectionDir).rgb;
+        vec3 reflected = texture(reflectionCube, reflectionLookup(reflectionDir)).rgb;
         lighting = mix(lighting, reflected, clamp(reflectivity * reflectionIntensity, 0.0, 1.0));
     }
 
@@ -1896,6 +2192,15 @@ void main()
         }
         lighting += emission * emissionStrength;
     }
+
+#if !defined(MODU_ES2) && !defined(MODU_NO_GI)
+    // GI view modes 3 and 4 replace the shaded result for inspection.
+    if (giActive && giViewMode == 3) lighting = giLight;
+    if (giActive && giViewMode == 4) lighting = vec3(giAo);
+    // 5: green where the screen-space upsample was used, red where this pixel paid
+    // for a full-resolution trace.
+    if (giActive && giViewMode == 5) lighting = giFromScreen ? vec3(0.0, 0.5, 0.0) : vec3(0.9, 0.0, 0.0);
+#endif
 
     vec3 finalColor = pow(max(lighting, vec3(0.0)), vec3(1.0 / 2.2));
     finalColor = applyFog(finalColor);

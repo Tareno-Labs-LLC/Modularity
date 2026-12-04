@@ -128,8 +128,8 @@ Some of the built-in types you can drop into a scene:
 - `CameraFollow2D`
 
 ### Audio components
-- `AudioSource` (clip path, volume, spatial, rolloff)
-- `ReverbZone` (shape, blend distance, preset/custom parameters)
+- `AudioSource` (clip path, volume, spatial, rolloff, Reverb Zone Mix, Bypass Reverb Zones)
+- `ReverbZone` (shape, blend distance, priority, environmental room acoustics or the Legacy Reverb Zone parameters)
 
 ### Animation components
 - `Animation` (keyframe clip, interpolation)
@@ -233,6 +233,41 @@ Audio runs through `AudioSystem` (miniaudio):
 - Play/stop/loop controls.
 - Preview playback right from the editor.
 - Reverb zones that blend based on where the listener is.
+
+### Reverb Zones
+A Reverb Zone runs in one of two modes, chosen by its **Legacy Reverb Zone** checkbox.
+
+**Environmental (default for new zones).** Every audible zone gets one shared reverb processor
+(`src/AudioEnvironmentReverb.*`). Up to 4 zones are audible at once. Each eligible AudioSource
+taps its already-spatialised output into a mono send. That send feeds the zones the *source* is
+in, scaled by the source's **Reverb Zone Mix**. The dry sound is not changed, so it keeps its
+position, pan and attenuation. Each processor produces decorrelated stereo with pre-delay,
+early reflections, input diffusion and an 8-line feedback delay network (FDN) with damping per
+frequency band. The reverb surrounds the listener instead of coming from the source, and its
+tail keeps ringing after the source stops or is destroyed.
+- Parameters use real units: Room Size (m), Decay Time (RT60, s), Pre-Delay (ms), levels in dB,
+  and damping, density, diffusion and width in %. The wet signal is normalised, so changing
+  Room Size or Decay Time does not change loudness. Changes are smoothed while playing.
+- The send follows half the direct sound's distance rolloff in dB, so distant sources sound
+  more reverberant than near ones.
+- Sources excluded from environmental reverb: fully 2D sources (Spatial Blend 0, such as music
+  and ambience beds), UI sources, sources with Bypass Reverb Zones set, and generic
+  `playOneShot` calls with no object. A source outside every zone feeds the listener's current
+  zone instead.
+- Overlapping zones are ordered by Priority, then the smaller zone, then the lower object id.
+  Their weights are combined in that order (front-to-back), so overlaps never add up louder.
+  The listener cross-fades between zones over each zone's Transition Time.
+  **Exterior Bleed** and **Exterior Distance** let a zone be heard, and excited by sources,
+  from just outside it, for example through an open doorway.
+- Presets: Small Room, Medium Room, Large Room, Hallway, Large Hall, Cathedral, Cave,
+  Underground Tunnel, Outdoor Space, Custom. Choosing a preset writes values once. Scenes
+  never re-apply a preset when they load.
+
+**Legacy.** This is the original Reverb Zone. One reverb is chosen from the listener's position
+and applied to the whole mix, using the original Room, Reflections and Reverb parameters.
+Scenes saved before environmental reverb existed have no `reverbFormat` key. They load with
+Legacy turned on, so they sound the same as before. Each mode keeps its own parameters, so
+switching between them never overwrites the other mode's settings.
 
 ## 12) Animation
 Two ways to animate:

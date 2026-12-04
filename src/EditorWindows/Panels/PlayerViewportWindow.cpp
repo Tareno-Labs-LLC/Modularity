@@ -77,11 +77,7 @@ void Engine::renderPlayerViewport() {
         isProject2DPipeline() ||
         (activeRuntimeCamera && activeRuntimeCamera->camera.use2D);
     unsigned int tex = pure2DViewport ? 0 : getActiveSceneTexture();
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0, 0, 0, 0));
-    ImGui::InvisibleButton("PlayerViewportFrame", imageSize);
-    ImGui::PopStyleColor(3);
+    ImGui::Dummy(imageSize);
     ImVec2 imageMin = ImGui::GetItemRectMin();
     ImVec2 imageMax = ImGui::GetItemRectMax();
     ImDrawList *drawList = ImGui::GetWindowDrawList();
@@ -95,8 +91,10 @@ void Engine::renderPlayerViewport() {
                                              : IM_COL32(12, 14, 20, 255),
                               0.0f);
     }
-    bool imageHovered =
-        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+    const bool imageHovered = ImGui::IsWindowHovered(
+        ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_NoPopupHierarchy |
+        ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+        ImGui::IsMouseHoveringRect(imageMin, imageMax);
     bool showingStartupSplash = false;
 
     if (playerMode && buildSettings.splashEnabled &&

@@ -370,6 +370,17 @@ if(ANDROID)
     set(MODULARITY_USE_MONO_DEFAULT OFF)
 endif()
 option(MODULARITY_ENABLE_PHYSX "Enable PhysX physics integration" ${MODULARITY_ENABLE_PHYSX_DEFAULT})
+# PhysX is built as a separate loadable physics module (libmodularity_physics_physx)
+# instead of being linked into the engine, so the engine starts without PhysX and
+# the module can be shipped/removed as an optional package. See
+# src/PhysicsBackendFactory.h. Windows keeps PhysX linked in (the module would need
+# an import library for the host's symbols).
+if(WIN32)
+    set(MODULARITY_PHYSX_AS_MODULE_DEFAULT OFF)
+else()
+    set(MODULARITY_PHYSX_AS_MODULE_DEFAULT ON)
+endif()
+option(MODULARITY_PHYSX_AS_MODULE "Build PhysX as an optional loadable physics module" ${MODULARITY_PHYSX_AS_MODULE_DEFAULT})
 
 # Jolt is the cross-platform physics backend (works on Android, where PhysX
 # currently does not). It is built alongside PhysX so projects can opt into
@@ -1303,6 +1314,8 @@ target_link_libraries(imguizmo PUBLIC imgui glm)
 set(MODUGUI_DIR ${PROJECT_SOURCE_DIR}/src/ThirdParty/ModuGUI)
 
 set(IMGUI_SOURCES
+    # Per-widget hooks for ModuNet (see the file); part of imgui so every ImGui user links them.
+    ${PROJECT_SOURCE_DIR}/src/ModuNet/ImGuiItemHooks.cpp
     ${MODUGUI_DIR}/imgui.cpp
     ${MODUGUI_DIR}/imgui_demo.cpp
     ${MODUGUI_DIR}/imgui_draw.cpp
@@ -1346,6 +1359,8 @@ if(MODULARITY_HAS_VULKAN)
     target_link_libraries(imgui PRIVATE Vulkan::Vulkan)
 endif()
 target_compile_definitions(imgui PUBLIC
+    # Item hooks (src/ModuNet/ImGuiItemHooks.*); inert until TestEngineHookItems is set.
+    IMGUI_ENABLE_TEST_ENGINE
     MODULARITY_OPENGL_ES=$<BOOL:${MODULARITY_USE_OPENGL_ES}>
     $<$<BOOL:${MODULARITY_USE_OPENGL_ES}>:IMGUI_IMPL_OPENGL_ES3>
 )
@@ -1397,8 +1412,17 @@ set(MODULARITY_PLAYER_EDITOR_ONLY_SOURCES
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/ThirdParty/.*")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/ThirdParty/assimp/.*")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/ThirdParty/PhysX/.*")
+# The PhysX backend lives in its own module target when MODULARITY_PHYSX_AS_MODULE.
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/PhysXBackendModule\\.cpp$")
+if(MODULARITY_ENABLE_PHYSX AND MODULARITY_PHYSX_AS_MODULE)
+    list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/src/PhysicsSystem\\.cpp$")
+endif()
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/main\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/main_lsp\\.cpp$")
+# ModuNetServer is a standalone executable (see the ModuNetServer target below).
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/src/ModuNet/Server/.*")
+# Built into the imgui library (it provides ImGui's test-engine hook symbols).
+list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/src/ModuNet/ImGuiItemHooks\\.cpp$")
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/main_player.cpp")
 # Anchor TU for the Android editor .so target only; not part of the engine libs.
 list(FILTER ENGINE_SOURCES EXCLUDE REGEX ".*/AndroidEditorEntry\\.cpp$")
@@ -1799,12 +1823,42 @@ if(MODULARITY_ENABLE_PHYSX)
         set(CMAKE_CXX_FLAGS "${MODULARITY_SAVED_CMAKE_CXX_FLAGS}")
         unset(MODULARITY_SAVED_CMAKE_CXX_FLAGS)
     endif()
-    target_include_directories(core PUBLIC ${PHYSX_ROOT_DIR}/include)
-    target_compile_definitions(core PUBLIC MODULARITY_ENABLE_PHYSX PX_PHYSX_STATIC_LIB)
-    target_link_libraries(core PUBLIC PhysX PhysXCommon PhysXFoundation PhysXExtensions PhysXCooking)
-    target_include_directories(core_player PUBLIC ${PHYSX_ROOT_DIR}/include)
-    target_compile_definitions(core_player PUBLIC MODULARITY_ENABLE_PHYSX PX_PHYSX_STATIC_LIB)
-    target_link_libraries(core_player PUBLIC PhysX PhysXCommon PhysXFoundation PhysXExtensions PhysXCooking)
+    if(MODULARITY_PHYSX_AS_MODULE)
+        # Engine itself has no PhysX dependency; the backend is a loadable module.
+        add_library(modularity_physics_physx SHARED
+            ${PROJECT_SOURCE_DIR}/src/PhysicsSystem.cpp
+            ${PROJECT_SOURCE_DIR}/src/PhysXBackendModule.cpp)
+        modularity_apply_cxx_api_standard(modularity_physics_physx)
+        target_include_directories(modularity_physics_physx PRIVATE
+            ${PHYSX_ROOT_DIR}/include
+            $<TARGET_PROPERTY:core,INCLUDE_DIRECTORIES>
+            $<TARGET_PROPERTY:core,INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(modularity_physics_physx PRIVATE
+            MODULARITY_ENABLE_PHYSX PX_PHYSX_STATIC_LIB
+            $<TARGET_PROPERTY:core,COMPILE_DEFINITIONS>
+            $<TARGET_PROPERTY:core,INTERFACE_COMPILE_DEFINITIONS>)
+        target_link_libraries(modularity_physics_physx PRIVATE
+            PhysX PhysXCommon PhysXFoundation PhysXExtensions PhysXCooking)
+        # Host symbols (ModelLoader, Rendering, ...) resolve from the exe (-rdynamic) at load.
+        set_target_properties(modularity_physics_physx PROPERTIES
+            PREFIX "lib"
+            OUTPUT_NAME "modularity_physics_physx"
+            POSITION_INDEPENDENT_CODE ON
+            LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/physics
+            RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/physics
+            BUILD_RPATH "\$ORIGIN;${CMAKE_BINARY_DIR}/physx/bin/linux.x86_64/release"
+            INSTALL_RPATH "\$ORIGIN")
+        # Make sure a normal build always produces the module next to the editor/player.
+        add_dependencies(core modularity_physics_physx)
+        message(STATUS "PhysX: built as loadable physics module (build/physics)")
+    else()
+        target_include_directories(core PUBLIC ${PHYSX_ROOT_DIR}/include)
+        target_compile_definitions(core PUBLIC MODULARITY_ENABLE_PHYSX MODULARITY_PHYSX_LINKED PX_PHYSX_STATIC_LIB)
+        target_link_libraries(core PUBLIC PhysX PhysXCommon PhysXFoundation PhysXExtensions PhysXCooking)
+        target_include_directories(core_player PUBLIC ${PHYSX_ROOT_DIR}/include)
+        target_compile_definitions(core_player PUBLIC MODULARITY_ENABLE_PHYSX MODULARITY_PHYSX_LINKED PX_PHYSX_STATIC_LIB)
+        target_link_libraries(core_player PUBLIC PhysX PhysXCommon PhysXFoundation PhysXExtensions PhysXCooking)
+    endif()
 endif()
 
 # ==================== JoltPhysics ====================
@@ -1941,6 +1995,30 @@ if(NOT ANDROID)
         if(MSVC)
             target_link_options(ModularityPlayer PRIVATE /DEBUG /OPT:REF /OPT:ICF)
             target_sources(ModularityPlayer PRIVATE "${PROJECT_SOURCE_DIR}/modularity-utf8.manifest")
+        endif()
+    endif()
+endif()
+
+# ==================== ModuNet server ====================
+# Live-collaboration relay for the editor (src/ModuNet/Server). No engine dependencies:
+# it shares only the wire protocol and Net::Writer/Reader with the editor, so it builds
+# in seconds and runs headless. Static by default so the binary can be copied to any
+# Linux box (including NixOS, which cannot run dynamically linked foreign binaries).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    option(MODULARITY_BUILD_MODUNET_SERVER "Build the ModuNet collaboration server" ON)
+    option(MODULARITY_MODUNET_SERVER_STATIC "Link ModuNetServer fully static" ON)
+    if(MODULARITY_BUILD_MODUNET_SERVER)
+        add_executable(ModuNetServer
+            ${PROJECT_SOURCE_DIR}/src/ModuNet/Server/ModuNetServerMain.cpp
+            ${PROJECT_SOURCE_DIR}/src/ModuNet/Server/WsServer.cpp
+            ${PROJECT_SOURCE_DIR}/src/ModuNet/Server/Forgejo.cpp
+            ${PROJECT_SOURCE_DIR}/src/Network/NetworkSerializer.cpp)
+        target_include_directories(ModuNetServer PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_compile_options(ModuNetServer PRIVATE ${MODULARITY_WARNING_FLAGS})
+        find_package(Threads REQUIRED)
+        target_link_libraries(ModuNetServer PRIVATE Threads::Threads)
+        if(MODULARITY_MODUNET_SERVER_STATIC)
+            target_link_options(ModuNetServer PRIVATE -static)
         endif()
     endif()
 endif()
@@ -2363,12 +2441,26 @@ if(MODULARITY_HAS_DISCORD_SOCIAL_SDK)
     endif()
 endif()
 
-if(NOT WIN32 AND NOT APPLE AND MODULARITY_ENABLE_PHYSX)
-    file(GLOB PHYSX_SO_FILES
-        "${CMAKE_BINARY_DIR}/physx/bin/linux.x86_64/release/*.so"
+if(NOT WIN32 AND NOT APPLE AND MODULARITY_ENABLE_PHYSX AND MODULARITY_PHYSX_AS_MODULE)
+    # Optional physics module: delete lib/physics to remove PhysX from the package.
+    install(FILES
+        $<TARGET_FILE:modularity_physics_physx>
+        $<TARGET_FILE:PhysX>
+        $<TARGET_FILE:PhysXCommon>
+        $<TARGET_FILE:PhysXFoundation>
+        $<TARGET_FILE:PhysXCooking>
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/physics
     )
-
-    install(FILES ${PHYSX_SO_FILES}
+elseif(NOT WIN32 AND NOT APPLE AND MODULARITY_ENABLE_PHYSX)
+    # Use target generator expressions, not a configure-time file(GLOB): on a
+    # fresh/clean configure the PhysX .so files don't exist yet, the glob came
+    # back empty, and the package shipped without them (libPhysX.so not found
+    # at launch, since the binary's RUNPATH is $ORIGIN/../lib).
+    install(FILES
+        $<TARGET_FILE:PhysX>
+        $<TARGET_FILE:PhysXCommon>
+        $<TARGET_FILE:PhysXFoundation>
+        $<TARGET_FILE:PhysXCooking>
         DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
 endif()

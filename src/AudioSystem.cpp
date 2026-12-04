@@ -112,6 +112,29 @@ static void reverb_node_process(ma_node* pNode, const float** ppFramesIn, ma_uin
 
     ma_uint32 frameCount = *pFrameCountOut;
     int channels = node->channels;
+
+    // No legacy zone is audible (both wet gains are exactly 0 whenever the listener is outside
+    // every legacy zone) and the output filter has settled: skip the comb/allpass work. The
+    // delay lines are cleared on wake so stale history never bursts out.
+    if (node->wetGain == 0.0f && node->reflectionsGain == 0.0f) {
+        bool settled = true;
+        for (float v : node->lpState) settled = settled && std::fabs(v) < 1e-7f;
+        if (settled) {
+            if (!node->idle) {
+                node->idle = true;
+                for (float& v : node->lpState) v = 0.0f;
+            }
+            std::fill(output, output + static_cast<size_t>(frameCount) * static_cast<size_t>(channels), 0.0f);
+            return;
+        }
+    } else if (node->idle) {
+        node->idle = false;
+        std::fill(node->preDelayBuffer.begin(), node->preDelayBuffer.end(), 0.0f);
+        std::fill(node->reflectionsBuffer.begin(), node->reflectionsBuffer.end(), 0.0f);
+        for (auto& buffer : node->combBuffers) std::fill(buffer.begin(), buffer.end(), 0.0f);
+        for (auto& buffer : node->allpassBuffers) std::fill(buffer.begin(), buffer.end(), 0.0f);
+    }
+
     float decayTime = std::max(0.1f, node->decayTime);
     float diffusion = std::clamp(node->diffusion, 0.0f, 100.0f);
     float density = std::clamp(node->density, 0.0f, 100.0f);
@@ -620,6 +643,7 @@ bool AudioSystem::init() {
                 ma_sound_group_start(&reverbGroup);
                 ma_node_set_output_bus_volume(reinterpret_cast<ma_node*>(&reverbSplitter), 0, 1.0f);
                 initGlobalFXNode(channels, sampleRate);
+                initEnvironmentReverb(channels, sampleRate);
             } else {
                 ma_node_uninit(reinterpret_cast<ma_node*>(&reverbNode), nullptr);
                 ma_splitter_node_uninit(&reverbSplitter, nullptr);
@@ -660,6 +684,11 @@ void AudioSystem::teardownSound(ActiveSound& snd) {
         ma_node_uninit(reinterpret_cast<ma_node*>(&snd.fxNode), nullptr);
         snd.fxNodeReady = false;
     }
+    // The shared reverb keeps ringing: only this source's tap goes away.
+    if (snd.sendNodeReady) {
+        ReverbSendNodeUninit(&snd.sendNode);
+        snd.sendNodeReady = false;
+    }
     snd.fxProcessor.reset();
     releaseDecodedAudio(snd.decodedData);
 }
@@ -675,6 +704,10 @@ void AudioSystem::destroyOneShotSounds() {
     for (auto& snd : oneShotSounds) {
         if (snd) {
             ma_sound_uninit(&snd->sound);
+            if (snd->sendNodeReady) {
+                ReverbSendNodeUninit(&snd->sendNode);
+                snd->sendNodeReady = false;
+            }
             releaseDecodedAudio(snd->decodedData);
         }
     }
@@ -696,6 +729,10 @@ void AudioSystem::cleanupFinishedOneShots() {
         if (erase) {
             if (*it) {
                 ma_sound_uninit(&(*it)->sound);
+                if ((*it)->sendNodeReady) {
+                    ReverbSendNodeUninit(&(*it)->sendNode);
+                    (*it)->sendNodeReady = false;
+                }
                 releaseDecodedAudio((*it)->decodedData);
             }
             it = oneShotSounds.erase(it);
@@ -979,6 +1016,7 @@ bool AudioSystem::ensureSoundFor(const SceneObject& obj) {
 void AudioSystem::refreshSoundParams(const SceneObject& obj, ActiveSound& snd) {
     applyAudioSourceParams(obj, snd.sound, obj.audioSource.volume, obj.audioSource.loop);
     updateSourceFX(obj, snd);
+    updateSourceReverbSend(obj, snd);
 
     if (!ma_sound_is_playing(&snd.sound) && !snd.started && obj.audioSource.playOnStart && obj.audioSource.enabled) {
         ma_sound_start(&snd.sound);
@@ -1052,6 +1090,7 @@ void AudioSystem::update(const std::vector<SceneObject>& objects, const Camera& 
     ma_engine_listener_set_direction(&engine, 0, listenerCamera.front.x, listenerCamera.front.y, listenerCamera.front.z);
     ma_engine_listener_set_world_up(&engine, 0, listenerCamera.up.x, listenerCamera.up.y, listenerCamera.up.z);
     updateReverb(objects, listenerCamera.position);
+    updateEnvironmentReverb(objects, listenerCamera.position);
     updateGlobalFXFromObjects(objects);
 
     if (!playing) {
@@ -1378,6 +1417,14 @@ bool AudioSystem::playObjectOneShot(const SceneObject& obj, const std::string& c
     }
     ma_sound_set_volume(&oneShot->sound, gain);
 
+    // Environmental reverb: one-shots are fire-and-forget, so the send is fixed at start. The
+    // tap is created before the sound starts and its gains start at full value (no fade-in).
+    float sendGains[EnvReverb::kSlotCount] = {};
+    if (computeReverbSendGains(obj, sendGains)) {
+        ensureSendNode(oneShot->sendNode, oneShot->sendNodeReady,
+                       reinterpret_cast<ma_node*>(&oneShot->sound), sendGains);
+    }
+
     if (ma_sound_start(&oneShot->sound) != MA_SUCCESS) {
         ma_sound_uninit(&oneShot->sound);
         releaseDecodedAudio(oneShot->decodedData);
@@ -1593,6 +1640,7 @@ AudioSystem::ReverbSettings AudioSystem::getReverbTarget(const std::vector<Scene
 
     for (const auto& obj : objects) {
         if (!IsObjectEnabledInHierarchy(obj) || !obj.hasReverbZone || !obj.reverbZone.enabled) continue;
+        if (!obj.reverbZone.legacyMode) continue;   // environmental zones: updateEnvironmentReverb()
         const auto& zone = obj.reverbZone;
         float blend = 0.0f;
 
@@ -1699,6 +1747,16 @@ void AudioSystem::shutdownReverbGraph() {
         ma_node_uninit(reinterpret_cast<ma_node*>(&globalFXNode), nullptr);
         globalFXReady = false;
     }
+    if (envBankReady) {
+        EnvironmentReverbBankNodeUninit(&envBankNode);
+        envBankReady = false;
+    }
+    envBank.reset();
+    for (auto& slot : envSlots) slot = EnvSlotState{};
+    envZones.clear();
+    envListenerWeights.fill(0.0f);
+    envActiveSlotCount = 0;
+    envHasLastUpdate = false;
     if (reverbReady) {
         ma_sound_group_uninit(&reverbGroup);
         ma_node_uninit(reinterpret_cast<ma_node*>(&reverbNode), nullptr);
@@ -1706,6 +1764,310 @@ void AudioSystem::shutdownReverbGraph() {
         reverbReady = false;
     }
     currentReverb = ReverbSettings{};
+}
+
+// ---- Environmental Reverb Zones ---------------------------------------------------------------
+
+// Weight (0..1) of `zone` at `position`. Inside, it follows the zone's own blend settings
+// (box: Blend Distance from the faces, sphere: Min/Max Distance) exactly like legacy zones.
+// Outside, Exterior Bleed fades out over Exterior Distance. Inside weights start from the
+// bleed level so crossing the boundary is continuous. `outInside` reports a true inside hit.
+float AudioSystem::envZoneWeightAt(const EnvZoneInfo& zone, const glm::vec3& position, bool* outInside) {
+    if (outInside) *outInside = false;
+    float insideWeight = -1.0f;
+    float outsideDistance = 0.0f;
+    if (zone.shape == ReverbZoneShape::Sphere) {
+        const float minDist = std::max(0.0f, zone.minDistance);
+        const float radius = std::max(0.01f, zone.radius);
+        const float maxDist = std::min(std::max(zone.maxDistance, minDist + 0.01f), radius);
+        const float dist = glm::length(position - zone.center);
+        if (dist < maxDist) {
+            insideWeight = dist <= minDist ? 1.0f : std::clamp((maxDist - dist) / std::max(maxDist - minDist, 0.001f), 0.0f, 1.0f);
+        } else {
+            outsideDistance = dist - maxDist;
+        }
+    } else {
+        const glm::vec3 delta = glm::abs(position - zone.center);
+        const glm::vec3 half = zone.halfSize;
+        if (delta.x <= half.x && delta.y <= half.y && delta.z <= half.z) {
+            const float edge = std::min({half.x - delta.x, half.y - delta.y, half.z - delta.z});
+            insideWeight = zone.blendDistance <= 0.001f ? 1.0f : std::clamp(edge / zone.blendDistance, 0.0f, 1.0f);
+        } else {
+            outsideDistance = glm::length(glm::max(delta - half, glm::vec3(0.0f)));
+        }
+    }
+    const float bleed = std::clamp(zone.exteriorLevel, 0.0f, 1.0f);
+    if (insideWeight >= 0.0f) {
+        if (outInside) *outInside = true;
+        return bleed + (1.0f - bleed) * insideWeight;
+    }
+    if (bleed <= 0.0f) return 0.0f;
+    if (zone.exteriorDistance <= 0.001f) return 0.0f;
+    return bleed * std::clamp(1.0f - outsideDistance / zone.exteriorDistance, 0.0f, 1.0f);
+}
+
+void AudioSystem::initEnvironmentReverb(ma_uint32 channels, ma_uint32 sampleRate) {
+    if (envBankReady || !reverbReady) return;
+    auto bank = std::make_unique<EnvironmentReverbBank>();
+    if (!bank->configure(static_cast<int>(sampleRate), static_cast<int>(channels))) return;
+    if (EnvironmentReverbBankNodeInit(ma_engine_get_node_graph(&engine), channels, bank.get(), &envBankNode) != MA_SUCCESS) {
+        std::cerr << "AudioSystem: environmental reverb unavailable (node init failed)\n";
+        return;
+    }
+    // Into the master group, so global AudioFX (e.g. an underwater low-pass) colours the
+    // environment's reverb the same way it colours the dry sound.
+    ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&envBankNode), 0, masterBusInputNode(), 0);
+    envBank = std::move(bank);
+    envBankReady = true;
+}
+
+void AudioSystem::updateEnvironmentReverb(const std::vector<SceneObject>& objects, const glm::vec3& listenerPos) {
+    if (!envBankReady || !envBank) return;
+
+    const auto now = std::chrono::steady_clock::now();
+    float dt = envHasLastUpdate ? std::chrono::duration<float>(now - envLastUpdate).count() : 0.0f;
+    envLastUpdate = now;
+    envHasLastUpdate = true;
+    dt = std::clamp(std::isfinite(dt) ? dt : 0.0f, 0.0f, 0.25f);
+
+    // 1. Flatten every enabled environmental zone.
+    envZones.clear();
+    for (const auto& obj : objects) {
+        if (!obj.hasReverbZone || !obj.reverbZone.enabled || obj.reverbZone.legacyMode) continue;
+        if (!IsObjectEnabledInHierarchy(obj)) continue;
+        const ReverbZoneComponent& zone = obj.reverbZone;
+        EnvZoneInfo info;
+        info.objectId = obj.id;
+        info.center = obj.position;
+        info.shape = zone.shape;
+        info.halfSize = glm::max(zone.boxSize * 0.5f, glm::vec3(0.01f));
+        info.blendDistance = std::max(0.0f, zone.blendDistance);
+        info.radius = std::max(0.01f, zone.radius);
+        info.minDistance = std::max(0.0f, zone.minDistance);
+        info.maxDistance = zone.maxDistance;
+        info.exteriorLevel = std::clamp(std::isfinite(zone.exteriorLevel) ? zone.exteriorLevel : 0.0f, 0.0f, 100.0f) * 0.01f;
+        info.exteriorDistance = std::max(0.0f, std::isfinite(zone.exteriorDistance) ? zone.exteriorDistance : 0.0f);
+        info.priority = zone.priority;
+        info.volume = zone.shape == ReverbZoneShape::Sphere
+            ? 4.18879f * info.radius * info.radius * info.radius
+            : 8.0f * info.halfSize.x * info.halfSize.y * info.halfSize.z;
+        info.transitionTime = std::clamp(std::isfinite(zone.transitionTime) ? zone.transitionTime : 0.6f,
+                                         ReverbEnvironmentLimits::kTransitionMin, ReverbEnvironmentLimits::kTransitionMax);
+        info.settings = SanitizeReverbEnvironmentSettings(zone.environment);
+        envZones.push_back(info);
+    }
+
+    // 2. Deterministic overlap order: priority (high first), then the smaller (more specific)
+    //    zone, then object id. Weights are composited front-to-back ("over"), so overlapping
+    //    zones share the listener instead of stacking: the sum of weights never exceeds 1.
+    std::sort(envZones.begin(), envZones.end(), [](const EnvZoneInfo& a, const EnvZoneInfo& b) {
+        if (a.priority != b.priority) return a.priority > b.priority;
+        if (a.volume != b.volume) return a.volume < b.volume;
+        return a.objectId < b.objectId;
+    });
+    float remaining = 1.0f;
+    for (EnvZoneInfo& zone : envZones) {
+        const float raw = envZoneWeightAt(zone, listenerPos, nullptr);
+        zone.listenerWeight = raw * remaining;
+        remaining = std::max(0.0f, remaining - zone.listenerWeight);
+        zone.slot = -1;
+    }
+
+    // 3. Keep zones on the slots they already own (a zone never gets a new processor, and its
+    //    tail is never restarted, while it stays audible).
+    for (int s = 0; s < EnvReverb::kSlotCount; ++s) {
+        if (envSlots[s].zoneId < 0) continue;
+        for (EnvZoneInfo& zone : envZones) {
+            if (zone.objectId == envSlots[s].zoneId) { zone.slot = s; break; }
+        }
+    }
+    // 4. Audible zones without a slot take a free one; failing that, the quietest slot whose
+    //    zone is no longer audible. More than kSlotCount simultaneously audible zones: the
+    //    lowest-ranked ones are skipped (they carry the smallest composited weights).
+    constexpr float kAudible = 1e-4f;
+    for (EnvZoneInfo& zone : envZones) {
+        if (zone.slot >= 0 || zone.listenerWeight < kAudible) continue;
+        int chosen = -1;
+        for (int s = 0; s < EnvReverb::kSlotCount && chosen < 0; ++s) {
+            if (envSlots[s].zoneId < 0) chosen = s;
+        }
+        if (chosen < 0) {
+            float quietest = 2.0f;
+            for (int s = 0; s < EnvReverb::kSlotCount; ++s) {
+                bool ownerAudible = false;
+                for (const EnvZoneInfo& other : envZones) {
+                    if (other.slot == s && other.listenerWeight >= kAudible) { ownerAudible = true; break; }
+                }
+                if (!ownerAudible && envSlots[s].weight < quietest) { quietest = envSlots[s].weight; chosen = s; }
+            }
+            if (chosen >= 0) {
+                for (EnvZoneInfo& other : envZones) {
+                    if (other.slot == chosen) other.slot = -1;
+                }
+            }
+        }
+        if (chosen < 0) continue;
+        EnvSlotState& slot = envSlots[chosen];
+        slot = EnvSlotState{};
+        slot.zoneId = zone.objectId;
+        slot.settings = zone.settings;
+        slot.transitionTime = zone.transitionTime;
+        envBank->activateSlot(chosen, zone.settings);
+        zone.slot = chosen;
+    }
+
+    // 5. Drive each slot: listener cross-fade, live parameter edits, release after the tail.
+    envActiveSlotCount = 0;
+    envListenerWeights.fill(0.0f);
+    for (int s = 0; s < EnvReverb::kSlotCount; ++s) {
+        EnvSlotState& slot = envSlots[s];
+        if (slot.zoneId < 0) continue;
+        const EnvZoneInfo* zone = nullptr;
+        for (const EnvZoneInfo& candidate : envZones) {
+            if (candidate.slot == s) { zone = &candidate; break; }
+        }
+        float target = slot.weight;   // zone disabled / destroyed: hold the level, let the tail ring out
+        if (zone) {
+            target = zone->listenerWeight;
+            slot.transitionTime = zone->transitionTime;
+            if (zone->settings != slot.settings) {
+                slot.settings = zone->settings;
+                envBank->setSlotSettings(s, slot.settings);
+            }
+            envListenerWeights[s] = zone->listenerWeight;
+        }
+        slot.maxTailSeconds = slot.settings.decayTime * 1.5f + slot.settings.preDelayMs * 0.001f + 0.5f;
+
+        const float tau = std::max(slot.transitionTime, 0.01f) / 3.0f;   // ~95 % after transitionTime
+        slot.weight += (target - slot.weight) * (1.0f - std::exp(-dt / tau));
+        if (target == 0.0f && slot.weight < 1e-6f) slot.weight = 0.0f;
+        // Weights are powers (decorrelated reverbs add in power), so the gain is sqrt(weight).
+        envBank->setSlotOutputGain(s, std::sqrt(std::max(slot.weight, 0.0f)));
+
+        const bool audible = zone && zone->listenerWeight >= kAudible;
+        slot.releaseSeconds = audible ? 0.0f : slot.releaseSeconds + dt;
+        bool release = false;
+        if (!audible) {
+            if (zone) {
+                release = slot.weight <= 0.0f;   // faded out over the zone's transition time
+            } else {
+                release = envBank->slotLevel(s) < 1e-5f || slot.releaseSeconds > slot.maxTailSeconds;
+            }
+        }
+        if (release) {
+            envBank->deactivateSlot(s);
+            slot = EnvSlotState{};
+            continue;
+        }
+        ++envActiveSlotCount;
+    }
+}
+
+float AudioSystem::computeReverbSendCompensation(const SceneObject& obj) const {
+    // The tap sits after the spatialiser, so the send already carries the direct-sound distance
+    // attenuation `a`. Reverberant energy in a room falls off far more slowly than the direct
+    // path, so the send is boosted to follow sqrt(a) (half the dB slope): distant sources become
+    // relatively more reverberant, which is the main natural distance cue. Capped at +24 dB.
+    const auto& src = obj.audioSource;
+    const float spatialBlend = GetAudioSpatialBlend(src);
+    if (spatialBlend <= 0.001f) return 1.0f;
+    const glm::vec3 spatialPos = computeSpatializedPosition(obj, spatialBlend, lastListenerPosition);
+    float attenuation = 1.0f;
+    if (shouldUsePlanar2DAudio(obj)) {
+        const float planar = computeDistanceAttenuation(obj, lastListenerPosition, spatialPos);
+        attenuation = std::clamp(1.0f + (planar - 1.0f) * spatialBlend, 0.0f, 1.0f);
+    } else if (src.rolloffMode == AudioRolloffMode::Custom) {
+        attenuation = computeCustomAttenuation(obj, lastListenerPosition, spatialPos);
+    } else {
+        // Same formulas miniaudio's spatialiser applies (ma_attenuation_*).
+        const float minDist = std::max(0.1f, src.minDistance);
+        const float maxDist = std::max(src.maxDistance, minDist + 0.5f);
+        const float rolloff = std::max(0.01f, src.rolloff);
+        const float dist = std::clamp(glm::length(lastListenerPosition - spatialPos), minDist, maxDist);
+        switch (src.rolloffMode) {
+            case AudioRolloffMode::Linear:
+                attenuation = 1.0f - rolloff * (dist - minDist) / (maxDist - minDist);
+                break;
+            case AudioRolloffMode::Exponential:
+                attenuation = std::pow(dist / minDist, -rolloff);
+                break;
+            case AudioRolloffMode::Logarithmic:
+            default:
+                attenuation = minDist / (minDist + rolloff * (dist - minDist));
+                break;
+        }
+    }
+    if (!std::isfinite(attenuation) || attenuation <= 0.0f) return 0.0f;
+    attenuation = std::min(attenuation, 1.0f);
+    return std::min(1.0f / std::sqrt(attenuation), 16.0f);
+}
+
+bool AudioSystem::computeReverbSendGains(const SceneObject& obj, float* outGains) const {
+    for (int s = 0; s < EnvReverb::kSlotCount; ++s) outGains[s] = 0.0f;
+    if (!envBankReady || envActiveSlotCount <= 0) return false;
+    const auto& src = obj.audioSource;
+    // Sprite25D uses a UI component to draw a sprite in the world.
+    const bool isInterfaceAudio = HasUIComponent(obj) && obj.type != ObjectType::Sprite25D;
+    if (!src.enabled || src.bypassReverbZones || isInterfaceAudio) return false;
+    const float mix = std::isfinite(src.reverbZoneMix) ? std::clamp(src.reverbZoneMix, 0.0f, 1.1f) : 0.0f;
+    if (mix <= 0.0f || GetAudioSpatialBlend(src) <= 0.001f) return false;
+
+    // Where is the *source*? It excites the space(s) it is in (composited like the listener).
+    float weights[EnvReverb::kSlotCount] = {};
+    float remaining = 1.0f;
+    bool insideAny = false;
+    for (const EnvZoneInfo& zone : envZones) {
+        bool inside = false;
+        const float raw = envZoneWeightAt(zone, obj.position, &inside);
+        if (raw <= 0.0f) continue;
+        insideAny = insideAny || inside;
+        const float w = raw * remaining;
+        remaining = std::max(0.0f, remaining - w);
+        if (zone.slot >= 0) weights[zone.slot] += w;
+    }
+    // A source outside every environmental zone is heard through the listener's surroundings
+    // (sound entering the room you are standing in), so it excites the listener's space.
+    if (!insideAny) {
+        for (int s = 0; s < EnvReverb::kSlotCount; ++s) weights[s] += remaining * envListenerWeights[s];
+    }
+    const float compensation = computeReverbSendCompensation(obj);
+    bool any = false;
+    for (int s = 0; s < EnvReverb::kSlotCount; ++s) {
+        outGains[s] = mix * compensation * std::sqrt(std::clamp(weights[s], 0.0f, 1.0f));
+        any = any || outGains[s] > 0.0f;
+    }
+    return any;
+}
+
+bool AudioSystem::ensureSendNode(ReverbSendNode& node, bool& ready, ma_node* upstream, const float* initialGains) {
+    if (ready) return true;
+    if (!envBankReady || !upstream) return false;
+    const ma_uint32 channels = ma_engine_get_channels(&engine);
+    if (ReverbSendNodeInit(ma_engine_get_node_graph(&engine), channels, &node) != MA_SUCCESS) return false;
+    if (initialGains) ReverbSendNodeSnapGains(&node, initialGains);
+    ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&node), 0, masterBusInputNode(), 0);
+    ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&node), 1, reinterpret_cast<ma_node*>(&envBankNode), 0);
+    ma_node_attach_output_bus(upstream, 0, reinterpret_cast<ma_node*>(&node), 0);
+    ready = true;
+    return true;
+}
+
+ma_node* AudioSystem::sourceChainTarget(ActiveSound& snd) {
+    if (snd.sendNodeReady) return reinterpret_cast<ma_node*>(&snd.sendNode);
+    return masterBusInputNode();
+}
+
+void AudioSystem::updateSourceReverbSend(const SceneObject& obj, ActiveSound& snd) {
+    float gains[EnvReverb::kSlotCount] = {};
+    const bool wanted = computeReverbSendGains(obj, gains);
+    if (!snd.sendNodeReady) {
+        if (!wanted) return;   // no audible environment: no tap, zero overhead
+        ma_node* upstream = snd.fxNodeReady ? reinterpret_cast<ma_node*>(&snd.fxNode)
+                                            : reinterpret_cast<ma_node*>(&snd.sound);
+        if (!ensureSendNode(snd.sendNode, snd.sendNodeReady, upstream, nullptr)) return;
+    }
+    // Existing taps stay in the graph and ramp to the new gains (to 0 when no longer wanted).
+    ReverbSendNodeSetGains(&snd.sendNode, gains);
 }
 
 ma_node* AudioSystem::masterBusInputNode() const {
@@ -1808,7 +2170,7 @@ void AudioSystem::updateSourceFX(const SceneObject& obj, ActiveSound& snd) {
         snd.fxNode.channels = static_cast<int>(channels);
         ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&snd.sound), 0,
                                   reinterpret_cast<ma_node*>(&snd.fxNode), 0);
-        ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&snd.fxNode), 0, masterBusInputNode(), 0);
+        ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&snd.fxNode), 0, sourceChainTarget(snd), 0);
         snd.fxNodeReady = true;
     }
     if (snd.fxProcessor) snd.fxProcessor->setChain(chain);
@@ -1816,7 +2178,7 @@ void AudioSystem::updateSourceFX(const SceneObject& obj, ActiveSound& snd) {
 
 void AudioSystem::destroySourceFX(ActiveSound& snd) {
     if (!snd.fxNodeReady) return;
-    ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&snd.sound), 0, masterBusInputNode(), 0);
+    ma_node_attach_output_bus(reinterpret_cast<ma_node*>(&snd.sound), 0, sourceChainTarget(snd), 0);
     ma_node_uninit(reinterpret_cast<ma_node*>(&snd.fxNode), nullptr);
     snd.fxNodeReady = false;
     snd.fxProcessor.reset();
@@ -1970,4 +2332,13 @@ const AudioClipPreview* AudioSystem::getPreview(const std::string& path) {
         return &it->second;
     }
     return nullptr;
+}
+
+void AudioSystem::setMasterVolume(float volume) {
+    if (!initialized || !std::isfinite(volume)) return;
+    ma_engine_set_volume(&engine, std::clamp(volume, 0.0f, 1.0f));
+}
+
+float AudioSystem::getMasterVolume() {
+    return initialized ? ma_engine_get_volume(&engine) : 1.0f;
 }

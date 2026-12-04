@@ -313,6 +313,7 @@ namespace {
             "SerializeSubScriptArray", "DeserializeSubScriptArray", "EditSubScript",
             "EditSubScriptArray", "SetFrameDeltaTime", "StartTimer", "TimerReady", "IntRD",
             "IntR", "IntRU", "AddLog", "Type", "MODU_SCRIPT", "GetProjectGravityScale", "SetProjectGravityScale",
+            "GetGraphicsOption", "SetGraphicsOption", "ApplyGraphicsPreset", "GetPlayerPref", "GetPlayerPrefFloat", "SetPlayerPref", "SetPlayerPrefFloat", "HasPlayerPref",
             "EditFloat", "EditVec3", "EditBool", "EditInt", "EditString", "hasRigidbody2D",
             "getRigidbody2DVelocity", "setRigidbody2DVelocity", "moveTowards",
             "TryMoveRigidbody2D", "moveRigidbody2D", "movePosition2D", "warnOnce",

@@ -19,7 +19,6 @@
 #include "ScriptHistory.h"
 #include "ScriptLanguageService.h"
 #include "ScriptRuntime.h"
-#include "PhysicsSystem.h"
 #include "PhysicsBackendFactory.h"
 #include "AudioSystem.h"
 #include "EditorSoundThemes.h"
@@ -39,6 +38,7 @@
 #include "ThirdParty/ImGuiColorTextEdit/TextEditor.h"
 #include "Nebula/NebulaLightmap.h"
 #include "VersionControl.h"
+#include "ModuNet/ModuNetClient.h"
 #include "EditorMatugenTheme.h"
 #include "EditorWindows/VREditorWorkspace.h"
 #endif
@@ -97,6 +97,8 @@ enum class ScriptScaffoldKind {
 
 class Engine {
     friend void window_size_callback(GLFWwindow* window, int width, int height);
+    friend struct ModuNetSceneSyncAccess;  // EditorWindows/ModuNetSceneSync.cpp
+    friend struct ModuNetFileSyncAccess;   // EditorWindows/ModuNetFileSync.cpp
 private:
     Window window;
     GLFWwindow* editorWindow = nullptr;
@@ -361,6 +363,8 @@ private:
     bool showRegistryPackagesWindow = false;
     bool showModularityDoctorWindow = false;
     bool showVersionControlWindow = false;
+    bool showParlexWindow = false;
+    bool showModuNetWindow = false;
     bool showMeshBuilder = false;
     bool showBuildSettings = false;
     bool showStyleEditor = false;
@@ -775,6 +779,10 @@ private:
     int previewCameraId = -1;
     bool gameViewCursorLocked = false;
     bool gameViewportFocused = false;
+    GLFWwindow* sceneViewportCursorWindow = nullptr;
+    GLFWwindow* cursorCaptureWindow = nullptr;
+    glm::dvec2 cursorCapturePosition{0.0};
+    glm::vec2 cursorCaptureDelta{0.0f};
     // Mouse capture on demand (see requestRuntimeMouseCapture). The last script request,
     // whether an enabled PlayerController is steering, and whether the next stretch of
     // wanting capture may grab the mouse by itself. Disarmed once it grabs, so Escape
@@ -899,6 +907,7 @@ private:
     ViewportDisplayMode sceneViewportDisplayMode = ViewportDisplayMode::Stretch;
     ViewportDisplayMode gameViewportDisplayMode = ViewportDisplayMode::Fit;
     ViewportToolbarCorner sceneViewportToolbarCorner = ViewportToolbarCorner::BottomLeft;
+    bool sceneViewportToolbarVertical = false;
     bool showTouchSticks = true;
     float touchStickRadius = 44.0f;
     float touchStickSensitivity = 6.0f;
@@ -1098,7 +1107,7 @@ private:
     ScriptCompiler scriptCompiler;
     ScriptRuntime scriptRuntime;
     ManagedScriptRuntime managedRuntime;
-    std::unique_ptr<IPhysicsBackend> physics = CreatePhysicsBackend(PhysicsBackendType::Jolt);
+    std::unique_ptr<IPhysicsBackend> physics = CreatePhysicsBackend("Jolt");
     AudioSystem audio;
     WeatherRuntime weatherRuntime;
     double weatherLastTickTime = 0.0;
@@ -1659,6 +1668,8 @@ private:
     std::unordered_map<std::string, RuntimeClipCacheEntry> runtimeAnimationClipCache;
     // Private methods
     SceneObject* getSelectedObject();
+    // Invariable objects are fixed at runtime; in edit mode they move like anything else.
+    bool isTransformLocked(const SceneObject& obj) const { return obj.IsInvariable && isPlaying; }
     glm::vec3 getSelectionCenterWorld(bool worldSpace) const;
     void setPrimarySelection(int id, bool additive = false);
     void clearSelection();
@@ -1936,6 +1947,7 @@ private:
     void beginDeferredSceneLoad(const std::string& sceneName);
     void pollSceneLoad();
     void finalizeDeferredSceneLoad();
+    void loadSceneObjectMesh(SceneObject& obj);
     void syncPlayerCamera();
     void updateScripts(float delta);
     // Runs every enabled native script's FixedUpdate(ctx, fixedDt). Called by the physics
@@ -2067,6 +2079,7 @@ private:
     void applyVersionControlFileChanges(const VcResult& result);
     std::string versionControlStatusText() const;
     void renderVersionControlWindow();
+    void renderParlexWindow(); // EditorWindows/ParlexWindow.cpp (Tools > Parlex)
     void renderVersionControlSetup();
     void renderVersionControlPending();
     void renderVersionControlDiscardModal();
@@ -2075,6 +2088,51 @@ private:
     void renderVersionControlBranches();
     void renderVersionControlSettings();
     void renderCloneProjectDialog();
+
+    // ModuNet live collaboration; see ModuNet/ModuNetClient.h and EditorWindows/ModuNetWindow.cpp.
+    ModuNet::Client moduNet;
+    void updateModuNet();
+    void renderModuNetWindow();
+    // Fills renderer.presenceAvatars for the scene view; the caller clears it after rendering.
+    void prepareModuNetAvatars();
+    // Name tags and action bubbles over each collaborator's camera, on the scene view image.
+    void drawModuNetViewportOverlay(ImDrawList* drawList, const ImVec2& imageMin, const ImVec2& imageMax,
+                                    const glm::mat4& view, const glm::mat4& proj);
+
+    // Scene sync (EditorWindows/ModuNetSceneSync.cpp): object-level live editing.
+    void updateModuNetSceneSync();
+    void handleModuNetSceneOps(ModuNet::ClientId from, const std::vector<uint8_t>& payload);
+    void resetModuNetSceneSync();
+
+    // File sync (EditorWindows/ModuNetFileSync.cpp): project files changed in the session.
+    void updateModuNetFileSync();
+    void handleModuNetFileOps(ModuNet::ClientId from, const std::vector<uint8_t>& payload);
+    void resetModuNetFileSync();
+    // True while files are still queued for that collaborator (their scene waits for them).
+    bool moduNetFilesPendingFor(ModuNet::ClientId client) const;
+    // One line for the ModuNet panel: transfers in flight, or a warning; empty when idle.
+    std::string moduNetFileSyncStatus() const;
+    // "<name> is editing this" over the Inspector when a collaborator has the object selected.
+    void drawModuNetInspectorNotice(int objectId);
+    // Publish-on-end (project setting): checks in and pushes once a hosted session ends.
+    void updatePublishAfterSession();
+    // Collaboration overlays (EditorWindows/ModuNetWindow.cpp).
+    // Username of a collaborator actively working on any of `ids` (dragging / tweaking); "" if none.
+    std::string moduNetLockOwner(const std::vector<int>& ids) const;
+    // Shows "wait for <owner>" near the mouse for a moment.
+    void notifyModuNetLocked(const std::string& owner);
+    // Outline a Hierarchy row in the colour of whoever else has it selected (call after the row item).
+    void drawModuNetRowMark(int objectId);
+    // Other people's mouse pointers over the same editor windows; call after all windows drew.
+    void drawModuNetCursors();
+    // Bumped whenever restoreSceneSnapshot replaces the scene (undo, redo, play stop), so
+    // scene sync knows to re-check every object rather than only the selection.
+    uint32_t sceneRestoreCounter = 0;
+    // Bumped by pushUndoSnapshot: an edit is starting (the stack's size stops changing at its cap).
+    uint32_t undoPushCounter = 0;
+    // Bumped only when a different scene is actually opened (deferred load, direct load, new
+    // scene) - not by saves, which rewrite currentSceneName too. ModuNet follows scene switches.
+    uint32_t sceneSwitchCounter = 0;
 #endif
 
     fs::path getWorkspaceLayoutPath(WorkspaceMode mode) const;
@@ -2120,6 +2178,9 @@ private:
     void applyBuildWindowTitle();
     void loadAutoStartConfig();
     void applyAutoStartMode();
+    bool isCursorWindowAlive(GLFWwindow* window) const;
+    void sampleCapturedMouse();
+    void applyMouseCapture();
     void updateRuntimeMouseCapture();
     void updateRuntimeCursorImage();
     GLFWcursor* getRuntimeCursor(float contentScale);
@@ -2174,6 +2235,12 @@ private:
     void applySceneTimeOfDay(float timeOfDay);
     float getSceneTimeOfDay();
     void applySceneSkyboxSettings(const SkyboxSettings& settings);
+#if !MODULARITY_RUNTIME_ONLY
+    // Baked GI (Environment panel "Bake GI"): runs a requested bake at a safe point in the frame,
+    // saves it under Assets/Baked/GI/ and points the scene at it. MODU_GI_BAKE_ON_LOAD=1 requests
+    // one after a project loads; MODU_GI_EXIT_AFTER_BAKE=1 then saves the scene and quits.
+    void updateGIBake();
+#endif
     SkyboxSettings getSceneSkyboxSettings() const;
     bool requestSceneSave(const std::string& destinationSceneName,
                           PendingScenePostAction postAction,
@@ -2358,6 +2425,22 @@ public:
     // Thunderstorm), intensity 0..1. Setting a mode also turns weather on.
     bool setRuntimeWeather(int mode, float intensity);
     bool getRuntimeWeather(int& mode, float& intensity) const;
+    // Runtime graphics options for scripts (ABI 86). In-memory only: never saves the project or
+    // marks it dirty. In the editor the first change during play snapshots graphics/skybox
+    // settings and restoreRuntimeGraphicsSnapshot() puts them back when play stops.
+    float getRuntimeGraphicsOption(const std::string& key) const;
+    bool setRuntimeGraphicsOption(const std::string& key, float value);
+    bool applyRuntimeGraphicsPreset(int preset);
+    void restoreRuntimeGraphicsSnapshot();
+#if !MODULARITY_RUNTIME_ONLY
+    struct RuntimeGraphicsSnapshot {
+        bool valid = false;
+        ProjectGraphicsSettings graphics;
+        SkyboxSettings skybox;
+        float masterVolume = 1.0f;
+    } runtimeGraphicsSnapshot;
+#endif
+    void beginRuntimeGraphicsChange();
     // Script-accessible logging wrapper
     void addConsoleMessageFromScript(const std::string& message, ConsoleMessageType type);
     fs::path resolveProjectPathFromScript(const std::string& rawPath) const;

@@ -961,16 +961,24 @@ bool IsGitHubUrl(std::string url) {
     return Contains(url, "github.com");
 }
 
-// GitHub's limit applies to github.com, and to projects with no server yet, so
-// their history stays uploadable if GitHub is connected later. Other hosts set
-// their own limits and keep files whole. MODULARITY_VC_SPLIT_LIMIT (bytes)
-// forces a limit on any host, for testing.
+// Self-hosted servers are usually reached through a proxy that caps one request
+// at 100 MB - Cloudflare's tunnel/proxy does, counted in decimal megabytes - and
+// every LFS object is a single upload. 95 MB keeps parts clear of that cap, and
+// below GitHub's, so a project with no server yet stays uploadable to either.
+constexpr std::uintmax_t kProxiedFileLimit = 95000000ull;
+
+// GitHub keeps its own 100 MiB limit. Everything else, including projects with no
+// server yet, uses the proxy-safe limit; the empty-remote case matters because a
+// check-in queued right after the server is first set can still carry the old,
+// empty address. MODULARITY_VC_SPLIT_LIMIT (bytes) forces a limit, for testing.
 SplitPolicy SplitPolicyFor(const std::string& remoteUrl) {
     SplitPolicy policy;
     if (const char* forced = std::getenv("MODULARITY_VC_SPLIT_LIMIT")) {
         policy.limit = std::strtoull(forced, nullptr, 10);
-    } else if (remoteUrl.empty() || IsGitHubUrl(remoteUrl)) {
+    } else if (IsGitHubUrl(remoteUrl)) {
         policy.limit = kHardFileLimit;
+    } else {
+        policy.limit = kProxiedFileLimit;
     }
     // Parts stay just under the limit (99 MiB for GitHub) so they never sit on its edge.
     policy.partSize = policy.limit - std::min<std::uintmax_t>(policy.limit / 100, kMiB);

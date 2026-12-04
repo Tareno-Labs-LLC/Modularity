@@ -1,0 +1,673 @@
+add ModuCPP;
+add ModuNetwork;
+add Parlex;
+
+// ParlexManager - the one Parlex object for a scene (port of the Parlex for Unity
+// manager + bootstrap, Parlex 1.22). Put it on one object in your first scene and
+// fill in the Title ID. It does, depending on the tabs below:
+//
+//   Sign in       device sign-in (or leaves it to ParlexLogin's email screen)
+//   Account       username on first start, language for new accounts, appearance
+//   Moderation    moderator / ban / limit items; scene objects named like an owned
+//                 moderator item are switched on for that player, off for everyone else
+//   Messages      latest announcement on a text object, banned / limited / kicked texts
+//   Economy       daily reward claiming, developer items, balance on a text object
+//   Party         parties that follow the leader's Photon room
+//   Session       server status, friends, events and message polling
+//
+// Every other script uses the API directly (ParlexAccount, ParlexWallet, ParlexParty,
+// ...), see include/ParlexServicesScriptApi.h. Replaces ParlexBootstrap - use one or
+// the other in a scene, not both. The Title secret is never needed in a game build.
+public enum ParlexLoginMode {Device, EmailScreen, CustomId, Manual}
+public enum ParlexStartAppearance {Online, AppearOffline, DoNotDisturb, RememberLast}
+
+public class ParlexManager : ModuNode
+{
+    // Title
+    public string host = "https://parlex.csvrstudios.com";
+    public string titleId = "";
+    public string clientVersion = "1.0";
+    public string logoPath = "Assets/Parlex SDK/Parlex-SDK Editor Component Icon.png";
+
+    // Sign in
+    public ParlexLoginMode loginMode = ParlexLoginMode.Device;
+    public string customId = "";
+    public bool retryOnFailure = true;
+
+    // Account
+    public bool setUsernameOnStart = true;
+    public string usernamePattern = "Player####";
+    public bool loadLocalizedTexts = true;
+    public string newAccountLanguage = "";
+    public string[] languageOptions;
+    public ParlexStartAppearance startAppearance = ParlexStartAppearance.RememberLast;
+
+    // Moderation
+    public string[] moderationItems;
+    public bool toggleModerationObjects = true;
+    public string[] banItems;
+    public string[] limitItems;
+    public string[] tagItems;
+    [ObjectRef] public SceneObj bannedScreen;
+    [ObjectRef] public SceneObj bannedText;
+    public SceneObj[] disableWhenLimited;
+
+    // Messages
+    [ObjectRef] public SceneObj announcementText;
+    public bool announcementFromMessages = true;
+    public bool preferServerAnnouncement = true;
+    public bool notifyNewMessage = true;
+    public string bannedMessage = "{length}. {ends}";
+    public string limitedMessage = "Your account is limited: {reasons}";
+    public string kickedMessage = "You were removed from the server: {reason}";
+    public string maintenanceMessage = "";
+    [ObjectRef] public SceneObj maintenanceScreen;
+    [ObjectRef] public SceneObj maintenanceText;
+
+    // Economy
+    public bool autoClaimDailyReward = true;
+    public bool dailyFromCloudScript = false;
+    public bool claimDeveloperItems = true;
+    [ObjectRef] public SceneObj balanceText;
+    public string balanceCurrency = "";
+    [Slider(10.0f, 600.0f)] public float walletRefreshSeconds = 60.0f;
+
+    // Party
+    public bool enableParties = true;
+    public bool autoFollowParty = true;
+    public bool syncPhotonNickname = true;
+    [Slider(5.0f, 120.0f)] public float partyRefreshSeconds = 10.0f;
+    public bool leaveNetworkOnBan = true;
+    public bool leaveNetworkOnKick = true;
+
+    // Session
+    [Slider(20.0f, 120.0f)] public float statusPollSeconds = 30.0f;
+    [Slider(10.0f, 300.0f)] public float friendsRefreshSeconds = 30.0f;
+    [Slider(30.0f, 900.0f)] public float eventsRefreshSeconds = 120.0f;
+    [Slider(30.0f, 900.0f)] public float messagesRefreshSeconds = 120.0f;
+    public bool reportIntegrity = true;
+    public bool reportErrors = true;
+    public bool logToConsole = true;
+
+    private bool configured = false;
+    private bool signingIn = false;
+    private string sessionPlayer = "";
+    private bool wasLimited = false;
+    private float retryTimer = 0.0f;
+    private float integrityTimer = 5.0f;
+    private int walletRevision = -1;
+    private int accountRevision = -1;
+    private int standingRevision = -1;
+    private int messagesRevision = -1;
+    private int dailyRevision = -1;
+    private int gateRevision = -1;
+    private string lastBanner = "";
+    private string lastAnnouncement = "";
+    private string lastNickname = "";
+    private bool shownBan = false;
+    private bool serverDown = false;      // a sign-in hit an outage; cleared once it opens again
+    private bool shownClosed = false;     // the closed / maintenance state is on screen
+    private string closedPattern = "";    // text being shown while closed, before {retry} is filled
+    private string closedReason = "";
+
+    inspector
+    {
+        Run(DrawParlexHeader());
+        Tabs {
+            Tab("Title") {
+                AutoFields(host, titleId, clientVersion, logoPath);
+            }
+            Tab("Sign in") {
+                Enum("Login Mode", loginMode);
+                AutoFields(customId, retryOnFailure);
+                Run(ImGui::TextDisabled("Email Screen: the ParlexLogin script signs in. Manual: your own script signs in."));
+            }
+            Tab("Account") {
+                AutoFields(setUsernameOnStart, usernamePattern, loadLocalizedTexts, newAccountLanguage, languageOptions);
+                Enum("Start Appearance", startAppearance);
+                Run(ImGui::TextDisabled("# = random digit, {id} = last 4 of the player id. Language \"\" = device language."));
+            }
+            Tab("Moderation") {
+                AutoFields(moderationItems, toggleModerationObjects, banItems, limitItems, tagItems);
+                AutoFields(bannedScreen, bannedText, disableWhenLimited);
+                Run(ImGui::TextDisabled("Item ids from your catalog. Tag items: ItemId=Tag (Permissive-Admin=Admin)."));
+            }
+            Tab("Messages") {
+                AutoFields(announcementText, announcementFromMessages, preferServerAnnouncement, notifyNewMessage);
+                AutoFields(bannedMessage, limitedMessage, kickedMessage, maintenanceMessage);
+                AutoFields(maintenanceScreen, maintenanceText);
+                Run(ImGui::TextDisabled("{length} {ends} {reason} {reasons} {countdown} are filled in."));
+                Run(ImGui::TextDisabled("Maintenance: {reason} = the server's message, {retry} = seconds to the next try. Empty = the server's text."));
+                Run(ImGui::TextDisabled("Without a Maintenance Text object, the message shows on the Announcement Text while Parlex is down."));
+            }
+            Tab("Economy") {
+                AutoFields(autoClaimDailyReward, dailyFromCloudScript, claimDeveloperItems, balanceText, balanceCurrency, walletRefreshSeconds);
+                Run(ImGui::TextDisabled("Daily From Cloud Script: uses ParlexClaimDailyLogin from ParlexGrant.cloudscript.js."));
+            }
+            Tab("Party") {
+                AutoFields(enableParties, autoFollowParty, syncPhotonNickname, partyRefreshSeconds, leaveNetworkOnBan, leaveNetworkOnKick);
+            }
+            Tab("Session") {
+                AutoFields(statusPollSeconds, friendsRefreshSeconds, eventsRefreshSeconds, messagesRefreshSeconds);
+                AutoFields(reportIntegrity, reportErrors, logToConsole);
+            }
+            Tab("Runtime") {
+                Run(DrawRuntimeStatus());
+            }
+        }
+    }
+
+    void Begin()
+    {
+        configured = false;
+        signingIn = false;
+        sessionPlayer = "";
+        wasLimited = false;
+        retryTimer = -1.0f;
+        integrityTimer = 5.0f;
+        walletRevision = -1;
+        accountRevision = -1;
+        standingRevision = -1;
+        messagesRevision = -1;
+        dailyRevision = -1;
+        gateRevision = -1;
+        lastBanner = "";
+        lastAnnouncement = "";
+        lastNickname = "";
+        shownBan = false;
+        serverDown = false;
+        shownClosed = false;
+        closedPattern = "";
+        closedReason = "";
+
+        // Moderator-only objects start hidden; owners get them back once the
+        // inventory loads.
+        ApplyModerationObjects();
+        SetActive(SmartResolveRef(bannedScreen), false);
+        SetActive(SmartResolveRef(maintenanceScreen), false);
+
+        if (titleId.length() == 0)
+        {
+            AddLog("[Parlex] Set the Title ID on ParlexManager (Settings page of your game in the Parlex console).", Type.Warning);
+            return;
+        }
+        if (!Http.Available())
+        {
+            AddLog("[Parlex] HTTP is unavailable: " + Http.UnavailableReason(), Type.Error);
+            return;
+        }
+
+        Parlex.Configure(host, titleId);
+        Parlex.SetClientVersion(clientVersion);
+        ParlexModeration.SetModeratorItems(JoinList(moderationItems));
+        ParlexModeration.SetBanItems(JoinList(banItems));
+        ParlexModeration.SetLimitItems(JoinList(limitItems));
+        ParlexModeration.SetTagItems(JoinList(tagItems));
+        ParlexParty.SetAutoFollow(autoFollowParty);
+        ParlexDaily.UseCloudScript(dailyFromCloudScript);
+        configured = true;
+
+        // Callbacks run on a later frame with this object's context restored: keep
+        // them to their parameters and named methods.
+        ParlexBan.OnBanned((const string& reason, bool hasExpiry, double expiresUnix) => { HandleBan(); });
+        ParlexServerGate.OnKicked((const string& reason) => { HandleKick(reason); });
+        ParlexParty.OnInviteArrived((const string& partyId, const string& from) => { HandleInvite(partyId, from); });
+
+        if (!Parlex.LoggedIn()) StartSignIn();
+    }
+
+    void TickUpdate()
+    {
+        if (!configured) return;
+
+        ParlexServerGate.Poll(dt, statusPollSeconds);
+        ParlexParty.Pump();
+
+        if (!Parlex.LoggedIn())
+        {
+            // The session ended (expired, signed in elsewhere): sign in again shortly.
+            if (sessionPlayer.length() > 0)
+            {
+                sessionPlayer = "";
+                if (retryOnFailure && !ParlexStanding.IsBanned()) retryTimer = 3.0f;
+            }
+            if (!signingIn && retryTimer > 0.0f)
+            {
+                retryTimer -= dt;
+                if (retryTimer <= 0.0f) { retryTimer = -1.0f; StartSignIn(); }
+            }
+            // Maintenance and outages are known before anyone signs in.
+            WatchStatus();
+            RefreshClosedText();
+            WatchStanding();
+            return;
+        }
+
+        // Once per sign-in, also when ParlexLogin signs someone in or the player changes.
+        if (sessionPlayer != Parlex.PlayerId()) StartSession();
+        WatchStatus();
+        WatchStanding();
+        WatchWallet();
+        WatchAccount();
+        WatchMessages();
+        WatchDaily();
+
+        if (ParlexWallet.Due(walletRefreshSeconds)) ParlexWallet.Refresh();
+        if (ParlexAccount.Due(walletRefreshSeconds * 2.0f)) ParlexAccount.Refresh();
+        if (ParlexFriends.Due(friendsRefreshSeconds)) ParlexFriends.Refresh();
+        if (ParlexEvents.Due(eventsRefreshSeconds)) ParlexEvents.Refresh();
+        if (ParlexMessages.Due(messagesRefreshSeconds)) ParlexMessages.Refresh();
+        if (ParlexDaily.Due(eventsRefreshSeconds)) ParlexDaily.Refresh();
+        if (enableParties && ParlexParty.Due(partyRefreshSeconds)) ParlexParty.Refresh();
+
+        if (reportIntegrity)
+        {
+            integrityTimer -= dt;
+            if (integrityTimer <= 0.0f)
+            {
+                integrityTimer = 1200.0f;
+                ParlexIntegrity.Report();
+            }
+        }
+        if (reportErrors) ParlexErrorReporter.Flush();
+    }
+
+    // ------------------------------------------------------------------ sign in
+
+    void StartSignIn()
+    {
+        if (signingIn || Parlex.LoggedIn()) return;
+        if (loginMode == ParlexLoginMode.EmailScreen || loginMode == ParlexLoginMode.Manual) return;
+        signingIn = true;
+        if (loginMode == ParlexLoginMode.CustomId && customId.length() > 0)
+            Parlex.Login(customId, (const ParlexResult& r) => { HandleLogin(r); });
+        else
+            Parlex.LoginWithDevice((const ParlexResult& r) => { HandleLogin(r); });
+    }
+
+    void HandleLogin(const ParlexResult& r)
+    {
+        signingIn = false;
+        if (r.Ok)
+        {
+            if (r.GetBool("NewlyCreated")) SharedValues.Set("parlex.manager.newAccount", "1");
+            if (logToConsole)
+                AddLog("[Parlex] signed in as " + Parlex.PlayerId() + (r.GetBool("NewlyCreated") ? " (new player)" : ""), Type.Success);
+            return;
+        }
+        if (r.ErrorName == "AccountBanned") return;  // HandleBan shows it
+        bool down = Parlex.IsServerDown(r);
+        if (down)
+        {
+            // Log the technical reason once per outage; WatchStatus shows the
+            // maintenance text (the SDK closed the game gate for this failure).
+            if (!serverDown && logToConsole)
+                AddLog("[Parlex] Parlex is unavailable (" + r.ErrorName + ", HTTP " + std::to_string(r.Code) + "): " + r.Error +
+                       (retryOnFailure ? ". Retrying every 20 s." : "."), Type.Warning);
+            serverDown = true;
+            // MaintenanceMode carries the owner's message; an outage the server's error text.
+            closedReason = r.Error.length() > 0 ? r.Error : r.ErrorName;
+        }
+        else if (logToConsole)
+        {
+            AddLog("[Parlex] sign-in failed: " + r.Error, Type.Warning);
+        }
+        // Retry network trouble, maintenance and outages, not refusals.
+        bool retry = down || r.ErrorName == "NoConnection" || r.ErrorName == "APIRateLimitExceeded";
+        retryTimer = retryOnFailure && retry ? 20.0f : -1.0f;
+    }
+
+    // Runs once per sign-in (also after ParlexLogin signs in with email).
+    void StartSession()
+    {
+        sessionPlayer = Parlex.PlayerId();
+        shownBan = false;
+        ParlexServerGate.Refresh();
+        ParlexWallet.Refresh();
+        ParlexAccount.RefreshBadges();
+        ParlexEvents.Refresh();
+        ParlexMessages.Refresh();
+        ParlexDaily.Refresh();
+        ParlexFriends.Refresh();
+        if (enableParties) ParlexParty.Refresh();
+        if (claimDeveloperItems) ParlexGrant.DeveloperItems();
+
+        if (startAppearance == ParlexStartAppearance.RememberLast) ParlexAccount.RestoreAppearance();
+        else if (startAppearance == ParlexStartAppearance.AppearOffline) ParlexAccount.SetAppearance(ParlexAppearance.Offline);
+        else if (startAppearance == ParlexStartAppearance.DoNotDisturb) ParlexAccount.SetAppearance(ParlexAppearance.DoNotDisturb);
+        else ParlexAccount.SetAppearance(ParlexAppearance.Online);
+
+        bool isNew = SharedValues.Get("parlex.manager.newAccount") == "1";
+        SharedValues.Set("parlex.manager.newAccount", "");
+        string language = newAccountLanguage.length() > 0 ? newAccountLanguage : ParlexAccount.DeviceLanguage();
+        if (isNew && language.length() > 0)
+            ParlexAccount.SetLanguage(language, (const ParlexResult& r) => { HandleLanguage(r); });
+        else if (loadLocalizedTexts)
+            ParlexAccount.LoadTexts();
+
+        ParlexAccount.Refresh((const ParlexResult& r) => { HandleProfile(r); });
+    }
+
+    void HandleProfile(const ParlexResult& r)
+    {
+        if (!r.Ok || !setUsernameOnStart || !ParlexAccount.NeedsUsername()) return;
+        ParlexAccount.EnsureUsername(usernamePattern, (const ParlexResult& n) => { HandleUsername(n); });
+    }
+
+    void HandleUsername(const ParlexResult& r)
+    {
+        if (!logToConsole) return;
+        if (r.Ok) AddLog("[Parlex] username set to " + ParlexAccount.Name(), Type.Info);
+        else AddLog("[Parlex] could not set a username: " + r.Error, Type.Warning);
+    }
+
+    void HandleLanguage(const ParlexResult& r)
+    {
+        if (!r.Ok && logToConsole) AddLog("[Parlex] language not saved: " + r.Error, Type.Warning);
+    }
+
+    // ------------------------------------------------------------------ watchers
+
+    void WatchStatus()
+    {
+        if ((int)ParlexServerGate.Revision() == gateRevision) return;
+        gateRevision = (int)ParlexServerGate.Revision();
+        bool closed = !ParlexServerGate.Current().GameOpen;
+        string banner = ParlexServerGate.BannerText();
+        if (closed)
+        {
+            string serverText = ParlexServerGate.Current().Message;
+            closedPattern = maintenanceMessage.length() > 0 ? maintenanceMessage : banner;
+            if (closedReason.length() == 0) closedReason = serverText;
+            banner = FillClosed(closedPattern);
+            if (!shownClosed)
+            {
+                shownClosed = true;
+                SetActive(SmartResolveRef(maintenanceScreen), true);
+            }
+            SetLabel(ClosedLabel(), banner);
+        }
+        else if (shownClosed)
+        {
+            shownClosed = false;
+            serverDown = false;
+            closedPattern = "";
+            closedReason = "";
+            SetActive(SmartResolveRef(maintenanceScreen), false);
+            if (SmartResolveRef(maintenanceText)) SetLabel(maintenanceText, "");
+            lastAnnouncement = "\x01";  // force UpdateAnnouncement to put the announcement back
+            if (logToConsole) AddLog("[Parlex] Parlex is back online.", Type.Success);
+            ParlexNotify.Push("Server", "Back online.", "success", 5.0f);
+        }
+        if (banner != lastBanner)
+        {
+            lastBanner = banner;
+            if (banner.length() > 0)
+            {
+                if (logToConsole) AddLog("[Parlex] " + banner, Type.Warning);
+                ParlexNotify.Push("Server", banner, "warning", 8.0f);
+            }
+        }
+        UpdateAnnouncement();
+    }
+
+    void WatchStanding()
+    {
+        int revision = (int)ParlexStanding.Revision();
+        if (revision == standingRevision) return;
+        standingRevision = revision;
+        bool limited = ParlexStanding.IsLimited();
+        each disableWhenLimited.state(!limited);
+        if (ParlexStanding.IsBanned()) HandleBan();
+        else if (shownBan)
+        {
+            shownBan = false;
+            SetActive(SmartResolveRef(bannedScreen), false);
+        }
+        if (limited && !wasLimited)
+        {
+            string text = Fill(limitedMessage, "");
+            if (logToConsole) AddLog("[Parlex] " + text, Type.Warning);
+            ParlexNotify.Push("Account limited", text, "warning", 8.0f);
+        }
+        wasLimited = limited;
+    }
+
+    void WatchWallet()
+    {
+        if ((int)ParlexWallet.Revision() == walletRevision) return;
+        walletRevision = (int)ParlexWallet.Revision();
+        ApplyModerationObjects();
+        SceneObject* text = SmartResolveRef(balanceText);
+        if (text)
+        {
+            string code = balanceCurrency.length() > 0 ? balanceCurrency : ParlexWallet.MainCurrency();
+            text->ui.label = code.length() > 0 ? std::to_string(ParlexWallet.Balance(code)) + " " + code : "";
+        }
+    }
+
+    void WatchAccount()
+    {
+        if ((int)ParlexAccount.Revision() == accountRevision) return;
+        accountRevision = (int)ParlexAccount.Revision();
+        if (!syncPhotonNickname) return;
+        string nick = ParlexAccount.ShownName();
+        if (nick != lastNickname && Net.SetNickname(nick)) lastNickname = nick;
+    }
+
+    void WatchMessages()
+    {
+        if ((int)ParlexMessages.Revision() == messagesRevision) return;
+        messagesRevision = (int)ParlexMessages.Revision();
+        if (notifyNewMessage && ParlexMessages.LatestIsNew())
+        {
+            ParlexMessage m = ParlexMessages.Latest();
+            ParlexNotify.Push(m.Title.length() > 0 ? m.Title : "New message", m.Body, "announcement", 8.0f);
+            ParlexMessages.MarkLatestSeen();
+        }
+        UpdateAnnouncement();
+    }
+
+    void WatchDaily()
+    {
+        if ((int)ParlexDaily.Revision() == dailyRevision) return;
+        dailyRevision = (int)ParlexDaily.Revision();
+        if (autoClaimDailyReward && ParlexDaily.CanClaim())
+            ParlexDaily.Claim((const ParlexResult& r) => { HandleDaily(r); });
+    }
+
+    void HandleDaily(const ParlexResult& r)
+    {
+        if (!r.Ok) return;
+        string reward = r.GetString("Reward");
+        ParlexNotify.Push("Daily reward", reward.length() > 0 ? "You got " + reward + "." : "Claimed.", "success", 6.0f);
+    }
+
+    void UpdateAnnouncement()
+    {
+        SceneObject* text = SmartResolveRef(announcementText);
+        if (!text) return;
+        // While closed, the announcement text may be carrying the maintenance message.
+        if (shownClosed && !SmartResolveRef(maintenanceText)) return;
+        string shown = announcementFromMessages ? ParlexMessages.AnnouncementText(preferServerAnnouncement) : ParlexAnnouncements.Text();
+        if (shown == lastAnnouncement) return;
+        lastAnnouncement = shown;
+        text->ui.label = shown;
+    }
+
+    // ------------------------------------------------------------------ moderation
+
+    // Objects named exactly like a moderator item: on for players who own the item.
+    void ApplyModerationObjects()
+    {
+        if (!toggleModerationObjects) return;
+        for (const string& item : moderationItems)
+        {
+            if (item.length() == 0) continue;
+            bool owned = ParlexWallet.Owns(item);
+            int count = ctx.GetSceneObjectCount();
+            for (int i = 0; i < count; ++i)
+            {
+                const SceneObject* seen = ctx.GetSceneObjectAt(i);
+                if (!seen || seen->name != item) continue;
+                SetActive(ctx.FindObjectById(seen->id), owned);
+            }
+        }
+    }
+
+    void HandleBan()
+    {
+        if (shownBan) return;
+        shownBan = true;
+        string text = Fill(bannedMessage, ParlexBan.Reason());
+        if (ParlexModeration.HasBanItem() && !ParlexBan.IsBanned()) text = "This account is banned (" + ParlexModeration.BanItem() + ").";
+        if (logToConsole) AddLog("[Parlex] " + text, Type.Warning);
+        if (leaveNetworkOnBan) Net.Disconnect();
+        SceneObject* label = SmartResolveRef(bannedText);
+        if (label) label->ui.label = text;
+        SetActive(SmartResolveRef(bannedScreen), true);
+    }
+
+    void HandleKick(const string& reason)
+    {
+        string text = Fill(kickedMessage, reason);
+        if (logToConsole) AddLog("[Parlex] " + text, Type.Warning);
+        ParlexNotify.Push("Removed", text, "warning", 8.0f);
+        if (leaveNetworkOnKick) Net.Disconnect();
+    }
+
+    void HandleInvite(const string& partyId, const string& from)
+    {
+        if (logToConsole) AddLog("[Parlex] party invite from " + (from.length() > 0 ? from : string("a friend")) + " (" + partyId + ")", Type.Info);
+    }
+
+    // Maintenance / outage text: {reason} = the server's message, {retry} = seconds until
+    // the next sign-in attempt (empty while signed in or when not retrying).
+    string FillClosed(const string& pattern)
+    {
+        string retry = retryTimer > 0.0f ? std::to_string((int)(retryTimer + 0.99f)) : string("");
+        string out = ReplaceAll(pattern, "{reason}", closedReason);
+        return ReplaceAll(out, "{retry}", retry);
+    }
+
+    // Keeps a {retry} countdown in the maintenance text ticking.
+    void RefreshClosedText()
+    {
+        if (!shownClosed || closedPattern.find("{retry}") == std::string::npos) return;
+        SetLabel(ClosedLabel(), FillClosed(closedPattern));
+    }
+
+    // Where the maintenance text goes: Maintenance Text, or the Announcement Text when
+    // no separate object is set (it gets the announcement back once Parlex is open).
+    string ClosedLabel()
+    {
+        return SmartResolveRef(maintenanceText) ? maintenanceText : announcementText;
+    }
+
+    void SetLabel(const string& target, const string& text)
+    {
+        SceneObject* label = SmartResolveRef(target);
+        if (label && label->ui.label != text) label->ui.label = text;
+    }
+
+    // {length} {ends} {reason} {reasons} {countdown}
+    string Fill(const string& pattern, const string& reason)
+    {
+        string out = pattern;
+        string reasons = "";
+        for (const string& r : ParlexStanding.Reasons()) reasons += (reasons.length() > 0 ? " " : "") + r;
+        out = ReplaceAll(out, "{length}", ParlexBan.LengthText());
+        out = ReplaceAll(out, "{ends}", ParlexBan.Describe());
+        out = ReplaceAll(out, "{countdown}", ParlexBan.Countdown());
+        out = ReplaceAll(out, "{reason}", reason);
+        out = ReplaceAll(out, "{reasons}", reasons);
+        return out;
+    }
+
+    string ReplaceAll(string text, const string& from, const string& to)
+    {
+        size_t at = text.find(from);
+        while (at != std::string::npos)
+        {
+            text.replace(at, from.length(), to);
+            at = text.find(from, at + to.length());
+        }
+        return text;
+    }
+
+    string JoinList(const std::vector<std::string>& values)
+    {
+        string out = "";
+        for (const string& v : values)
+        {
+            if (v.length() == 0) continue;
+            if (out.length() > 0) out += ",";
+            out += v;
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------ inspector
+
+    void DrawParlexHeader()
+    {
+        int w = 0;
+        int h = 0;
+        ImTextureID logo = ctx.GetUIImageTexture(logoPath, &w, &h);
+        float avail = ImGui::GetContentRegionAvail().x;
+        if (logo != ImTextureID_Invalid && w > 0 && h > 0)
+        {
+            float drawW = avail < 300.0f ? avail : 300.0f;
+            float drawH = drawW * (float)h / (float)w;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - drawW) * 0.5f);
+            // The texture is stored bottom-up (OpenGL); swap the V coordinates to draw it upright.
+            ImGui::Image(logo, ImVec2(drawW, drawH), ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
+        }
+        else
+        {
+            const char* title = "Parlex";
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - ImGui::CalcTextSize(title).x) * 0.5f);
+            ImGui::TextUnformatted(title);
+        }
+        string line = string("Parlex ") + ParlexVersion + "  |  " + (titleId.length() > 0 ? "Title " + titleId : string("No Title ID"));
+        if (Parlex.LoggedIn()) line += "  |  " + ParlexAccount.ShownName() + "  |  " + ParlexStanding.Name();
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - ImGui::CalcTextSize(line.c_str()).x) * 0.5f);
+        ImGui::TextDisabled("%s", line.c_str());
+        ImGui::Separator();
+    }
+
+    void DrawRuntimeStatus()
+    {
+        if (!Parlex.LoggedIn())
+        {
+            ImGui::TextDisabled(configured ? "Not signed in." : "Runs in play mode.");
+            if (shownClosed)
+                ImGui::TextWrapped("%s", (string(serverDown ? "Parlex is unavailable" : "The game is closed") +
+                                          (retryTimer > 0.0f ? ", next try in " + std::to_string((int)(retryTimer + 0.99f)) + " s" : string("")) +
+                                          ": " + FillClosed(closedPattern)).c_str());
+            if (ParlexBan.IsBanned()) ImGui::TextWrapped("%s", ParlexStanding.Describe().c_str());
+            return;
+        }
+        ImGui::Text("Player: %s (%s)", ParlexAccount.ShownName().c_str(), Parlex.PlayerId().c_str());
+        ImGui::Text("Standing: %s", ParlexStanding.Name().c_str());
+        if (!ParlexStanding.IsGood()) ImGui::TextWrapped("%s", ParlexStanding.Describe().c_str());
+        ImGui::Text("Appearance: %s   Language: %s", ParlexAccount.AppearanceName(ParlexAccount.Appearance()).c_str(), ParlexAccount.Language().c_str());
+        string tags = "";
+        for (const string& t : ParlexAccount.Tags()) tags += (tags.length() > 0 ? ", " : "") + t;
+        ImGui::Text("Tags: %s", tags.length() > 0 ? tags.c_str() : "-");
+        ImGui::Text("Moderator: %s", ParlexModeration.IsModerator() ? "yes" : "no");
+        string balances = "";
+        for (const auto& b : ParlexWallet.Balances()) balances += (balances.length() > 0 ? ", " : "") + std::to_string(b.second) + " " + b.first;
+        ImGui::Text("Wallet: %s  (%d items)", balances.length() > 0 ? balances.c_str() : "-", (int)ParlexWallet.Items().size());
+        ImGui::Text("Daily reward: %s, streak %d", ParlexDaily.Enabled() ? ParlexDaily.NextText().c_str() : "off", ParlexDaily.Streak());
+        ImGui::Text("Events: %d live, sale %d%%, bonus x%.0f", (int)ParlexEvents.LiveEvents().size(), ParlexEvents.SalePercent(), ParlexEvents.BonusMultiplier());
+        ImGui::Text("Friends: %d (%d online)", (int)ParlexFriends.Friends().size(), (int)ParlexFriends.Online().size());
+        if (ParlexParty.InParty())
+            ImGui::Text("Party: %s, %d members%s, room %s", ParlexParty.Id().c_str(), (int)ParlexParty.Members().size(),
+                        ParlexParty.IsLeader() ? " (leader)" : "", ParlexParty.Room().length() > 0 ? ParlexParty.Room().c_str() : "-");
+        else
+            ImGui::TextDisabled("Party: none (%d invites)", (int)ParlexParty.Invites().size());
+        string latest = ParlexMessages.AnnouncementText(preferServerAnnouncement);
+        if (latest.length() > 0) ImGui::TextWrapped("Announcement: %s", latest.c_str());
+    }
+}

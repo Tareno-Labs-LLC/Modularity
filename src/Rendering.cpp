@@ -1,5 +1,6 @@
 #include "MaterialShaderProfile.h"
 #include "Rendering.h"
+#include "RenderVoxelGIInternal.h"
 #include "RenderOptimizationInternal.h"
 #include "RenderTerrainInternal.h"
 #include "TerrainRuntime.h"
@@ -19,6 +20,7 @@
 #include "HardwareProfile.h"
 #include "../include/Textures/TextureTranscode.h"
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -31,6 +33,7 @@
 
 #define TINYOBJLOADER_IMPLEMENTATION
 #include "../include/ThirdParty/tiny_obj_loader.h"
+
 
 extern float vertices[288];
 extern float mirrorPlaneVertices[48];
@@ -91,6 +94,24 @@ inline void SetDepthOnlyFramebufferDrawBuffer()
 #else
     glDrawBuffer(GL_NONE);
 #endif
+}
+
+// Shadow depth storage. GLES 3 only accepts an unsized GL_DEPTH_COMPONENT with
+// UNSIGNED_SHORT/INT, so the float upload needs the sized 32F format there;
+// without it the shadow framebuffers are incomplete and shadows vanish.
+#if MODULARITY_OPENGL_ES
+constexpr GLint kShadowDepthInternalFormat = GL_DEPTH_COMPONENT32F;
+#else
+constexpr GLint kShadowDepthInternalFormat = GL_DEPTH_COMPONENT;
+#endif
+
+// "skybox ? skybox->getSettings() : SkyboxSettings{}" mixes an lvalue with a
+// prvalue, so it always copies the settings (and their strings), even through a
+// const&. Both arms as lvalues avoid that on the per-program/per-draw paths.
+static const SkyboxSettings& SkySettingsOrDefault(const Skybox* skybox)
+{
+    static const SkyboxSettings kDefault{};
+    return skybox ? skybox->getSettings() : kDefault;
 }
 
 glm::vec4 BuildSpriteUvRect(const SceneObject& obj) {
@@ -1024,6 +1045,40 @@ void AppendTransformedTriangleVertices(const std::vector<float>& src, const glm:
     }
 }
 } // namespace
+
+namespace VoxelGIHelpers {
+bool ResolveObjectTransform(const SceneObject& obj, const glm::vec3& cameraPosition,
+                            const glm::vec3& cameraUp, glm::mat4& outModel,
+                            glm::vec3& outBoundsMin, glm::vec3& outBoundsMax) {
+    outModel = BuildSceneObjectModelMatrix(obj, &cameraPosition, &cameraUp);
+    glm::vec3 localCenter(0.0f);
+    glm::vec3 localExtents(0.0f);
+    if (!TryGetObjectLocalBounds(obj, localCenter, localExtents)) return false;
+    const glm::mat3 axes(outModel);
+    const glm::vec3 center = glm::vec3(outModel * glm::vec4(localCenter, 1.0f));
+    const glm::vec3 extents(
+        std::abs(axes[0][0]) * localExtents.x + std::abs(axes[1][0]) * localExtents.y +
+            std::abs(axes[2][0]) * localExtents.z,
+        std::abs(axes[0][1]) * localExtents.x + std::abs(axes[1][1]) * localExtents.y +
+            std::abs(axes[2][1]) * localExtents.z,
+        std::abs(axes[0][2]) * localExtents.x + std::abs(axes[1][2]) * localExtents.y +
+            std::abs(axes[2][2]) * localExtents.z);
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+        !std::isfinite(extents.x) || !std::isfinite(extents.y) || !std::isfinite(extents.z)) {
+        return false;
+    }
+    outBoundsMin = center - extents;
+    outBoundsMax = center + extents;
+    return true;
+}
+glm::vec4 SpriteUvRect(const SceneObject& obj) { return BuildSpriteUvRect(obj); }
+glm::vec4 SurfaceUvTransform(const SceneObject* obj, const MaterialProperties& material) {
+    return BuildSurfaceUvTransform(obj, material);
+}
+uint64_t HashCombine(uint64_t seed, uint64_t value) { return HashCombine64(seed, value); }
+uint64_t HashFloat(float value) { return HashFloat64(value); }
+uint64_t HashString(const std::string& value) { return HashString64(value); }
+} // namespace VoxelGIHelpers
 
 const std::vector<float>* GetObjectTriangleVertexStream(const SceneObject& obj) {
     const std::vector<float>* stream = nullptr;
@@ -2669,7 +2724,17 @@ Renderer::~Renderer() {
     releaseRenderTarget(volumetricBlurTarget);
     releaseRenderTarget(ssrTarget);
     releaseSurfaceTarget();
-    releaseVoxelVolume();
+    releaseVoxelGI();
+    releaseBakedGI();
+    releaseGIScreenTargets();
+    gpuSpanRelease(giPrepassSpan);
+    gpuSpanRelease(giTraceSpan);
+    gpuSpanRelease(primaryViewSpan);
+    for (unsigned int* program : {&voxelGI.clearProgram, &voxelGI.injectProgram, &voxelGI.mipBaseProgram,
+                                  &voxelGI.mipVolumeProgram, &voxelGI.bounceProgram}) {
+        if (*program) glDeleteProgram(*program);
+        *program = 0;
+    }
     releaseXREyePreviews();
     releaseRenderTarget(polarizationTarget);
     releaseRenderTarget(externalSceneTarget);
@@ -3836,6 +3901,20 @@ void Renderer::ensureRenderTarget(RenderTarget& target, int w, int h, const Rend
     target.depthSampleable = depthSampleable;
     target.rg16f = options.rg16f;
 
+    // (Re)allocation binds textures on whatever unit is active. Callers often allocate
+    // after binding their inputs (a pass resized mid-frame), so put the binding back
+    // instead of silently swapping one of their inputs for this target's texture.
+    GLint previousTexture2D = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture2D);
+    struct RestoreTexture2D {
+        GLint texture;
+        ~RestoreTexture2D() {
+            // The allocation may have deleted the previously bound texture.
+            const GLuint name = static_cast<GLuint>(texture);
+            glBindTexture(GL_TEXTURE_2D, (name == 0 || glIsTexture(name)) ? name : 0u);
+        }
+    } restoreTexture2D{previousTexture2D};
+
     glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
 
     glBindTexture(GL_TEXTURE_2D, target.texture);
@@ -3944,67 +4023,6 @@ std::string Renderer::giUnsupportedReason() const {
 #endif
 }
 
-bool Renderer::ensureVoxelVolume(int resolution, int volumeCount) {
-#if MODULARITY_OPENGL_ES
-    (void)resolution; (void)volumeCount;
-    return false;
-#else
-    resolution = std::clamp(resolution, 32, 256);
-    volumeCount = std::clamp(volumeCount, 1, 2);
-    if (voxelVolume.texture[0] != 0 && voxelVolume.resolution == resolution &&
-        voxelVolume.allocated == volumeCount) {
-        return true;
-    }
-    releaseVoxelVolume();
-
-    int levels = 1;
-    for (int r = resolution; r > 1; r >>= 1) ++levels;
-
-    for (int i = 0; i < volumeCount; ++i) {
-        glGenTextures(1, &voxelVolume.texture[i]);
-        glBindTexture(GL_TEXTURE_3D, voxelVolume.texture[i]);
-        glTexStorage3D(GL_TEXTURE_3D, levels, GL_RGBA16F, resolution, resolution, resolution);
-        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-    }
-    glBindTexture(GL_TEXTURE_3D, 0);
-    voxelVolume.allocated = volumeCount;
-    voxelVolume.resultIndex = 0;
-
-    glGenFramebuffers(1, &voxelVolume.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, voxelVolume.fbo);
-    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, resolution);
-    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT, resolution);
-    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_LAYERS, 1);
-    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_SAMPLES, 0);
-    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_FIXED_SAMPLE_LOCATIONS, GL_FALSE);
-    const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-    if (!complete || voxelVolume.texture[0] == 0) {
-        std::cerr << "Voxel GI volume setup failed at resolution " << resolution << "\n";
-        releaseVoxelVolume();
-        return false;
-    }
-
-    voxelVolume.resolution = resolution;
-    voxelVolume.hasData = false;
-    voxelSceneSignature = 0;
-    return true;
-#endif
-}
-
-void Renderer::releaseVoxelVolume() {
-    for (int i = 0; i < 2; ++i) {
-        if (voxelVolume.texture[i]) glDeleteTextures(1, &voxelVolume.texture[i]);
-    }
-    if (voxelVolume.fbo) glDeleteFramebuffers(1, &voxelVolume.fbo);
-    voxelVolume = VoxelVolume{};
-}
-
 void Renderer::ensureSurfaceTarget(int w, int h, unsigned int depthTexture) {
     if (w <= 0 || h <= 0 || depthTexture == 0) return;
 
@@ -4015,6 +4033,17 @@ void Renderer::ensureSurfaceTarget(int w, int h, unsigned int depthTexture) {
     const bool sizeChanged = (surfaceTarget.width != w || surfaceTarget.height != h);
     const bool depthChanged = (surfaceTarget.attachedDepth != depthTexture);
     if (!sizeChanged && !depthChanged) return;
+
+    GLint previousTexture2D = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture2D);
+    struct RestoreTexture2D {
+        GLint texture;
+        ~RestoreTexture2D() {
+            // The allocation may have deleted the previously bound texture.
+            const GLuint name = static_cast<GLuint>(texture);
+            glBindTexture(GL_TEXTURE_2D, (name == 0 || glIsTexture(name)) ? name : 0u);
+        }
+    } restoreTexture2D{previousTexture2D};
 
     glBindFramebuffer(GL_FRAMEBUFFER, surfaceTarget.fbo);
 
@@ -4319,6 +4348,7 @@ void Renderer::updateSkyboxReflectionTarget() {
 
 void Renderer::updateReflectionCastTargets(const std::vector<SceneObject>& sceneObjects, float nearPlane, float farPlane) {
     if (sceneObjects.empty() || reflectionCapturePass) return;
+    const bool useBakedReflections = skybox != nullptr && bakedGIActive(skybox->getSettings());
 
     std::unordered_set<int> active;
     GLint prevFBO = 0;
@@ -4349,6 +4379,32 @@ void Renderer::updateReflectionCastTargets(const std::vector<SceneObject>& scene
 
         ReflectionCastTarget& target = reflectionCastTargets[obj.id];
         const int resolution = std::clamp(obj.reflectionCast.resolution, 32, 1024);
+
+        // Baked capture (from the GI bake): used instead of rendering the probe unless it is
+        // set to update every frame. When the bake goes away, fall back to a live capture.
+        const GIBakeReflection* bakedRefl =
+            (useBakedReflections && obj.reflectionCast.updateMode != ReflectionCastUpdateMode::EveryFrame)
+                ? findBakedReflection(obj.id, resolution) : nullptr;
+        if (bakedRefl) {
+            if (!target.fromBake || target.bakeRevision != bakedGI.reflectionRevision ||
+                target.resolution != resolution || target.cube == 0) {
+                if (uploadBakedReflection(target, *bakedRefl)) {
+                    target.fromBake = true;
+                    target.bakeRevision = bakedGI.reflectionRevision;
+                    const_cast<SceneObject&>(obj).reflectionCast.baked = true;
+                }
+            }
+        } else if (target.fromBake) {
+            releaseReflectionCastTarget(target);
+        }
+        target.probePos = obj.position;
+        {
+            const glm::vec3 half = glm::max(obj.reflectionCast.boxSize * 0.5f, glm::vec3(0.01f));
+            target.boxMin = obj.position - half;
+            target.boxMax = obj.position + half;
+        }
+        target.boxProjection = obj.reflectionCast.boxProjection;
+        if (target.fromBake) continue;
         const bool targetMissing = target.fbo == 0 || target.cube == 0 || target.depth == 0;
         const bool sizeChanged = target.resolution != resolution;
         const bool shouldCapture = targetMissing ||
@@ -5414,7 +5470,10 @@ void Renderer::renderObject(const SceneObject& obj) {
                               !obj.albedoTexturePath.empty() ||
                               !obj.overlayTexturePath.empty() ||
                               !obj.normalMapPath.empty();
-    bool missingMaterialAndShader = !hasMaterialAsset && !hasCustomShader && !hasAnySurfaceInput;
+    // Nothing assigned: plain lit material colour, or the purple placeholder when the project
+    // asks for it (Graphics > Missing Material Placeholder).
+    const bool untexturedDefault = !hasMaterialAsset && !hasCustomShader && !hasAnySurfaceInput;
+    bool missingMaterialAndShader = untexturedDefault && missingMaterialPlaceholder;
 
     shader->setMat4("model", model);
     shader->setVec3("materialColor", missingMaterialAndShader ? glm::vec3(1.0f) : obj.material.color);
@@ -5453,6 +5512,9 @@ void Renderer::renderObject(const SceneObject& obj) {
     if (missingMaterialAndShader && missingMaterialFallbackTexture != 0) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, missingMaterialFallbackTexture);
+    } else if (untexturedDefault && debugWhiteTexture != 0) {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, debugWhiteTexture);
     } else if (hasRuntimeAlbedoOverride) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, obj.runtimeAlbedoTextureOverrideId);
@@ -6856,6 +6918,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
         return;
     }
+    // Baked GI: (re)load the scene's bake when its path changes, then decide once per pass
+    // whether surfaces sample it. Capture passes use it too so reflections contain the bake.
+    if (skybox) ensureBakedGI(skybox->getSettings());
+    const bool bakedGiPass = skybox != nullptr && bakedGIActive(skybox->getSettings());
     if (!reflectionCapturePass) {
         updateSkyboxReflectionTarget();
         updateReflectionCastTargets(sceneObjects, nearPlane, farPlane);
@@ -6954,6 +7020,9 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
     for (const auto& obj : sceneObjects) {
         if (!IsObjectEnabledInHierarchy(obj) || !obj.hasLight || !obj.light.enabled) continue;
+        // A Baked light lives entirely in the probe grid while the bake is in use: no
+        // per-pixel shading and no shadow map for it.
+        if (bakedGiPass && obj.light.bakeMode == LightBakeMode::Baked) continue;
         if (obj.light.type == LightType::Directional && !mainLightEnabled) continue;
         if (obj.light.type != LightType::Directional && !additionalLightsEnabled) continue;
         if (obj.light.type == LightType::Directional) {
@@ -7734,7 +7803,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     shadowMap.resolution = light.shadowResolution;
 
                     glBindTexture(GL_TEXTURE_2D, shadowMap.depthTexture);
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT,
+                    glTexImage2D(GL_TEXTURE_2D, 0, kShadowDepthInternalFormat,
                                  shadowMap.resolution, shadowMap.resolution, 0,
                                  GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -7941,7 +8010,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
                 glBindTexture(GL_TEXTURE_CUBE_MAP, shadowMap.depthCube);
                 for (int face = 0; face < 6; ++face) {
-                    glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_DEPTH_COMPONENT,
+                    glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, kShadowDepthInternalFormat,
                                  shadowMap.resolution, shadowMap.resolution, 0,
                                  GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
                 }
@@ -8697,249 +8766,159 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
     bool giActiveThisPass = false;
 #if !MODULARITY_OPENGL_ES
-    if (skybox && !reflectionCapturePass && texelSplatPass != TexelSplatPass::Sprites && giSupported()) {
+    // The baked grid replaces the live volume outright; free the volume's video memory
+    // (it is rebuilt if the bake is switched off again, and the bake re-creates it).
+    if (bakedGiPass && voxelGI.resolution != 0 && !giBakeRunning) releaseVoxelGI();
+    if (skybox && !bakedGiPass && !reflectionCapturePass && texelSplatPass != TexelSplatPass::Sprites && giSupported()) {
         const SkyboxSettings& giSky = skybox->getSettings();
         if (giSky.giEnabled && giSky.giIntensity > 0.0f) {
-            uint64_t giSignature = 1469598103934665603ull;
-            glm::vec3 sceneMin(FLT_MAX);
-            glm::vec3 sceneMax(-FLT_MAX);
-            bool anyBounds = false;
-            for (const auto& obj : sceneObjects) {
-                if (!IsObjectEnabledInHierarchy(obj)) continue;
-                if (obj.hasRenderer && obj.renderType != RenderType::None) {
-                    const glm::vec3 reach = glm::abs(obj.scale) * 0.5f + glm::vec3(0.05f);
-                    sceneMin = glm::min(sceneMin, obj.position - reach);
-                    sceneMax = glm::max(sceneMax, obj.position + reach);
-                    anyBounds = true;
-                    giSignature = HashCombine64(giSignature, static_cast<uint64_t>(obj.id));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.position.x));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.position.y));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.position.z));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.rotation.x));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.rotation.y));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.rotation.z));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.scale.x));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.scale.y));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.scale.z));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.material.color.r));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.material.color.g));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.material.color.b));
-                    giSignature = HashCombine64(giSignature, HashFloat64(obj.material.emissionStrength));
-                    giSignature = HashCombine64(giSignature, HashString64(obj.albedoTexturePath));
-                }
+            // The volume is lit with this view's lights; RenderVoxelGI.cpp only
+            // re-injects when they actually differ from the last injection.
+            voxelGI.lights.clear();
+            for (size_t i = 0; i < lights.size() && i < kMaxLights; ++i) {
+                const auto& l = lights[i];
+                VoxelGILight gl;
+                gl.type = l.type;
+                gl.dir = l.dir;
+                gl.pos = l.pos;
+                gl.color = l.color;
+                gl.intensity = l.intensity;
+                gl.range = l.range;
+                gl.inner = l.inner;
+                gl.outer = l.outer;
+                gl.shadowMapIndex = l.shadowMapIndex;
+                gl.shadowKind = l.shadowKind;
+                gl.shadowBias = l.shadowBias;
+                gl.shadowFar = l.shadowFar;
+                gl.shadowMatrix = l.shadowMatrix;
+                voxelGI.lights.push_back(gl);
             }
-            for (const auto& l : lights) {
-                giSignature = HashCombine64(giSignature, static_cast<uint64_t>(l.type));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.pos.x));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.pos.y));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.pos.z));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.dir.x));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.dir.y));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.dir.z));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.intensity));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.color.r));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.color.g));
-                giSignature = HashCombine64(giSignature, HashFloat64(l.color.b));
-            }
-            giSignature = HashCombine64(giSignature, static_cast<uint64_t>(giSky.giResolution));
-            giSignature = HashCombine64(giSignature, static_cast<uint64_t>(giSky.giBounces));
-            giSignature = HashCombine64(giSignature, HashFloat64(giSky.giMaxExtent));
+            giActiveThisPass = updateVoxelGI(camera, sceneObjects, giSky, width, height, proj * view);
 
-            const int giBounces = std::clamp(giSky.giBounces, 1, 4);
-            if (anyBounds && ensureVoxelVolume(giSky.giResolution, giBounces > 1 ? 2 : 1)) {
-                const glm::vec3 center = (sceneMin + sceneMax) * 0.5f;
-                const glm::vec3 size = sceneMax - sceneMin;
-                const float extent = std::min(std::max(std::max(size.x, std::max(size.y, size.z)),
-                                                       1.0f),
-                                              std::max(1.0f, giSky.giMaxExtent));
-                const bool boundsMoved =
-                    std::abs(extent - voxelVolume.extent) > 0.001f ||
-                    glm::length(voxelVolume.boundsMin - (center - glm::vec3(extent * 0.5f))) > 0.001f;
+            // Screen-space gather: a depth/normal pre-pass of what this view actually sees,
+            // at a fraction of its resolution, then one cone trace per pre-pass pixel. The
+            // surface shader upsamples it instead of tracing for every shaded fragment.
+            giScreenActiveThisPass = false;
+            if (giActiveThisPass && giSky.giScreenSpace && !stereoPass &&
+                texelSplatPass == TexelSplatPass::None && voxelGIScreenSupported()) {
+                const float scale = std::clamp(giSky.giScreenScale, 0.25f, 1.0f);
+                const int sw = std::max(1, static_cast<int>(std::ceil(static_cast<float>(width) * scale)));
+                const int sh = std::max(1, static_cast<int>(std::ceil(static_cast<float>(height) * scale)));
+                Shader* prepass = getShader(giPrepassVertPath, giPrepassFragPath);
+                Shader* trace = getShader(postVertPath, giScreenFragPath);
+                const bool shadersOk = prepass && prepass->ID != 0 && prepass != defaultShader &&
+                                       trace && trace->ID != 0 && trace != defaultShader;
+                if (shadersOk && ensureGIScreenTargets(sw, sh)) {
+                    MODU_PROFILE_SCOPE("GI Screen Pass", ProfilerSampleCategory::RenderDetail);
+                    GLint prevFbo = 0, prevViewport[4] = {0, 0, 0, 0}, prevProgram = 0, prevDepthFunc = GL_LESS;
+                    GLfloat prevClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    GLboolean prevDepthMask = GL_TRUE;
+                    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+                    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevFbo);
+                    glGetIntegerv(GL_VIEWPORT, prevViewport);
+                    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+                    glGetIntegerv(GL_DEPTH_FUNC, &prevDepthFunc);
+                    glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClear);
+                    glGetBooleanv(GL_DEPTH_WRITEMASK, &prevDepthMask);
+                    glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+                    const GLboolean prevDepthTest = glIsEnabled(GL_DEPTH_TEST);
+                    const GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+                    const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+                    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
 
-                if (giSignature != voxelSceneSignature || boundsMoved || !voxelVolume.hasData) {
-                    Shader* voxelize = getShader(voxelizeVertPath, voxelizeGeomPath, voxelizeFragPath);
-                    if (voxelize && voxelize->ID != 0 && voxelize != defaultShader) {
-                        MODU_PROFILE_SCOPE("Voxelize GI", ProfilerSampleCategory::RenderDetail);
-                        voxelizeShader = voxelize;
-                        voxelVolume.extent = extent;
-                        voxelVolume.boundsMin = center - glm::vec3(extent * 0.5f);
-
-                        GLint previousFramebuffer = 0;
-                        GLint previousViewport[4] = {0, 0, 0, 0};
-                        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousFramebuffer);
-                        glGetIntegerv(GL_VIEWPORT, previousViewport);
-
-                        const int res = voxelVolume.resolution;
-                        std::vector<GLfloat> zeros;
-                        auto clearVolume = [&](unsigned int tex) {
-                            if (GLAD_GL_VERSION_4_4) {
-                                const GLfloat zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                                glClearTexImage(tex, 0, GL_RGBA, GL_FLOAT, zero);
-                                return;
-                            }
-                            if (zeros.empty()) {
-                                zeros.assign(static_cast<size_t>(res) * res * res * 4, 0.0f);
-                            }
-                            glBindTexture(GL_TEXTURE_3D, tex);
-                            glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, res, res, res,
-                                            GL_RGBA, GL_FLOAT, zeros.data());
-                        };
-
-                        glBindFramebuffer(GL_FRAMEBUFFER, voxelVolume.fbo);
-                        glViewport(0, 0, res, res);
-                        glDisable(GL_DEPTH_TEST);
-                        glDepthMask(GL_FALSE);
-                        glDisable(GL_CULL_FACE);
-                        glDisable(GL_BLEND);
-                        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-
-                        voxelize->use();
-                        voxelize->setVec3("volumeMin", voxelVolume.boundsMin);
-                        voxelize->setFloat("volumeExtent", voxelVolume.extent);
-                        voxelize->setInt("volumeResolution", res);
-                        voxelize->setVec3("ambientColor", ambientColor);
-                        voxelize->setInt("albedoTex", 0);
-                        voxelize->setInt("previousVolume", 1);
-                        voxelize->setInt("giConeSteps", std::clamp(giSky.giConeSteps, 4, 64));
-                        voxelize->setInt("shadowCube0", 3);
-                        voxelize->setInt("shadowCube1", 4);
-                        voxelize->setInt("shadowCube2", 5);
-                        voxelize->setInt("shadowCube3", 6);
-                        voxelize->setInt("dirShadow0", 7);
-                        voxelize->setInt("dirShadow1", 8);
-                        voxelize->setInt("dirShadow2", 9);
-                        voxelize->setInt("dirShadow3", 10);
-                        voxelize->setInt("lightCount", static_cast<int>(lights.size()));
-                        for (size_t i = 0; i < lights.size() && i < kMaxLights; ++i) {
-                            const auto& l = lights[i];
-                            voxelize->setInt(kLightNames.type[i], l.type);
-                            voxelize->setVec3(kLightNames.dir[i], l.dir);
-                            voxelize->setVec3(kLightNames.pos[i], l.pos);
-                            voxelize->setVec3(kLightNames.color[i], l.color);
-                            voxelize->setFloat(kLightNames.intensity[i], l.intensity);
-                            voxelize->setFloat(kLightNames.range[i], l.range);
-                            voxelize->setFloat(kLightNames.innerCos[i], l.inner);
-                            voxelize->setFloat(kLightNames.outerCos[i], l.outer);
-                            voxelize->setInt(kLightNames.shadowMap[i], l.shadowMapIndex);
-                            voxelize->setInt(kLightNames.shadowKind[i], l.shadowKind);
-                            voxelize->setFloat(kLightNames.shadowBias[i], l.shadowBias);
-                            voxelize->setFloat(kLightNames.shadowFar[i], l.shadowFar);
-                            voxelize->setMat4(kLightNames.shadowMatrix[i], l.shadowMatrix);
-                        }
-
-                        for (int bounce = 0; bounce < giBounces; ++bounce) {
-                        const int writeIndex = (voxelVolume.allocated > 1) ? (bounce & 1) : 0;
-                        const int readIndex = 1 - writeIndex;
-                        const bool gatherPrevious =
-                            bounce > 0 && voxelVolume.allocated > 1 &&
-                            voxelVolume.texture[readIndex] != 0;
-
-                        clearVolume(voxelVolume.texture[writeIndex]);
-                        glBindImageTexture(0, voxelVolume.texture[writeIndex], 0, GL_TRUE, 0,
-                                           GL_WRITE_ONLY, GL_RGBA16F);
-                        voxelize->setBool("hasPreviousBounce", gatherPrevious);
-                        glActiveTexture(GL_TEXTURE1);
-                        glBindTexture(GL_TEXTURE_3D,
-                                      gatherPrevious ? voxelVolume.texture[readIndex] : 0);
-                        glActiveTexture(GL_TEXTURE0);
-
-                        const auto voxelizeDraw = [&](const SceneObject* objPtr,
-                                                      const glm::mat4& model,
-                                                      const MaterialProperties& material,
-                                                      const std::string& aPath, Mesh* mesh) {
-                            voxelize->setMat4("model", model);
-                            voxelize->setVec4("uvRect",
-                                              objPtr ? BuildSpriteUvRect(*objPtr)
-                                                     : glm::vec4(0.0f, 0.0f, 1.0f, 1.0f));
-                            voxelize->setVec4("uvTransform",
-                                              BuildSurfaceUvTransform(objPtr, material));
-                            voxelize->setVec3("materialColor", material.color);
-                            voxelize->setVec3("emissionColor", material.emissionColor);
-                            voxelize->setFloat("emissionStrength", material.emissionStrength);
-                            voxelize->setFloat("ambientStrength", material.ambientStrength);
-
-                            bool albedoUsed = false;
-                            if (!aPath.empty()) {
-                                if (auto* t = getTexture(aPath, material.textureFilter)) {
-                                    glActiveTexture(GL_TEXTURE0);
-                                    glBindTexture(GL_TEXTURE_2D, t->GetID());
-                                    albedoUsed = true;
+                    const glm::mat4 viewProj = proj * view;
+                    const glm::vec3 viewForward = glm::normalize(camera.front);
+                    glBindFramebuffer(GL_FRAMEBUFFER, giScreen.geomFbo);
+                    glViewport(0, 0, sw, sh);
+                    glDisable(GL_SCISSOR_TEST);
+                    glEnable(GL_DEPTH_TEST);
+                    glDepthFunc(GL_LESS);
+                    glDepthMask(GL_TRUE);
+                    glDisable(GL_BLEND);
+                    glDisable(GL_CULL_FACE);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    const bool timeThisView = true;   // whichever view ran the pass last
+                    if (timeThisView) gpuSpanBegin(giPrepassSpan);
+                    prepass->use();
+                    prepass->setMat4("viewProj", viewProj);
+                    prepass->setVec3("viewPos", camera.position);
+                    prepass->setVec3("viewForward", viewForward);
+                    const auto prepassDraw = [&](const glm::mat4& model, Mesh* mesh) {
+                        prepass->setMat4("model", model);
+                        prepass->setMat3("normalMatrix", glm::transpose(glm::inverse(glm::mat3(model))));
+                        recordMeshDraw();
+                        mesh->draw();
+                    };
+                    for (const RenderItem& item : drawItems) {
+                        // Terrain, grass, water and instancer parts are not in the pre-pass;
+                        // their pixels miss the upsample and trace for themselves.
+                        if (item.instancerBatch >= 0 || item.terrainBatch >= 0 || item.grassBatch >= 0 ||
+                            item.waterBatch >= 0) continue;
+                        if (item.multiDrawBatch >= 0 && optState) {
+                            const auto& md = optState->multiDraw;
+                            const auto& batch = md.batches[static_cast<size_t>(item.multiDrawBatch)];
+                            for (uint32_t slot = batch.firstSlot; slot < batch.firstSlot + batch.slotCount; ++slot) {
+                                const uint32_t objectIndex = md.slotObject[slot];
+                                const RenderOpt::CullBounds& b = optState->bounds[objectIndex];
+                                if (b.hasBounds && !RenderOpt::SphereInsidePlanes(frustum.planes, b.center, b.radius)) {
+                                    continue;
+                                }
+                                if (Mesh* mesh = OptimizationState::meshFor(*this, sceneObjects[objectIndex])) {
+                                    prepassDraw(optState->cache[objectIndex].model, mesh);
                                 }
                             }
-                            voxelize->setBool("hasAlbedoTex", albedoUsed);
-
-                            recordMeshDraw();
-                            mesh->draw();
-                        };
-                        for (const RenderItem& item : drawItems) {
-                            if (item.instancerBatch >= 0 || item.terrainBatch >= 0 || item.grassBatch >= 0 || item.waterBatch >= 0) continue;   // instanced parts / terrain are not voxelized
-                            if (item.multiDrawBatch >= 0 && optState) {
-                                // The voxelizer has its own vertex stage, so batched objects
-                                // voxelize one at a time, limited to the view frustum the
-                                // way the per-object items are.
-                                const auto& md = optState->multiDraw;
-                                const auto& batch = md.batches[static_cast<size_t>(item.multiDrawBatch)];
-                                for (uint32_t slot = batch.firstSlot;
-                                     slot < batch.firstSlot + batch.slotCount; ++slot) {
-                                    const uint32_t objectIndex = md.slotObject[slot];
-                                    const SceneObject& member = sceneObjects[objectIndex];
-                                    const RenderOpt::CullBounds& b = optState->bounds[objectIndex];
-                                    if (b.hasBounds &&
-                                        !RenderOpt::SphereInsidePlanes(frustum.planes, b.center, b.radius)) {
-                                        continue;
-                                    }
-                                    if (Mesh* mesh = OptimizationState::meshFor(*this, member)) {
-                                        voxelizeDraw(&member, optState->cache[objectIndex].model,
-                                                     member.material, member.albedoTexturePath, mesh);
-                                    }
-                                }
-                                continue;
-                            }
-                            if (item.mesh == nullptr || !item.sortOpaque || item.isUiCanvas3D) {
-                                continue;
-                            }
-                            voxelizeDraw(item.obj, item.model, item.material,
-                                         item.albedoTexturePath ? *item.albedoTexturePath : emptyPath,
-                                         item.mesh);
+                            continue;
                         }
-
-                        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
-                                        GL_TEXTURE_FETCH_BARRIER_BIT);
-                        glBindTexture(GL_TEXTURE_3D, voxelVolume.texture[writeIndex]);
-                        glGenerateMipmap(GL_TEXTURE_3D);
-                        glBindTexture(GL_TEXTURE_3D, 0);
-                        voxelVolume.resultIndex = writeIndex;
-                        }
-
-                        glActiveTexture(GL_TEXTURE1);
-                        glBindTexture(GL_TEXTURE_3D, 0);
-                        glActiveTexture(GL_TEXTURE0);
-
-                        voxelVolume.hasData = true;
-                        voxelSceneSignature = giSignature;
-
-                        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
-                        glViewport(previousViewport[0], previousViewport[1],
-                                   previousViewport[2], previousViewport[3]);
-                        glEnable(GL_DEPTH_TEST);
-                        glDepthMask(GL_TRUE);
-                        glEnable(GL_CULL_FACE);
-                        glCullFace(GL_BACK);
-                        glActiveTexture(GL_TEXTURE0);
+                        if (item.mesh == nullptr || !item.sortOpaque || item.isUiCanvas3D) continue;
+                        prepassDraw(item.model, item.mesh);
                     }
-                }
 
-                if (voxelVolume.hasData && voxelVolume.texture[voxelVolume.resultIndex] != 0) {
-                    glActiveTexture(GL_TEXTURE16);
-                    glBindTexture(GL_TEXTURE_3D, voxelVolume.texture[voxelVolume.resultIndex]);
+                    if (timeThisView) {
+                        gpuSpanEnd(giPrepassSpan);
+                        gpuSpanBegin(giTraceSpan);
+                    }
+                    traceGIScreen(trace, viewProj, camera.position, viewForward, giSky);
+                    if (timeThisView) gpuSpanEnd(giTraceSpan);
+                    if (timeThisView) {
+                        static const bool logSpans = std::getenv("MODU_GI_LOG") != nullptr;
+                        static int spanLogCounter = 0;
+                        if (logSpans && ++spanLogCounter % 120 == 0) {
+                            std::cerr << "[VoxelGI] gpu prepass " << giPrepassSpan.ms << " ms, trace "
+                                      << giTraceSpan.ms << " ms, view " << primaryViewSpan.ms << " ms ("
+                                      << sw << "x" << sh << ")\n";
+                        }
+                    }
+
+                    glUseProgram(static_cast<GLuint>(prevProgram));
+                    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+                    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+                    glClearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+                    glDepthFunc(static_cast<GLenum>(prevDepthFunc));
+                    glDepthMask(prevDepthMask);
+                    glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+                    if (prevDepthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+                    if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+                    if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+                    if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+
+                    glActiveTexture(GL_TEXTURE0 + 24);
+                    glBindTexture(GL_TEXTURE_2D, giScreen.giTex);
+                    glActiveTexture(GL_TEXTURE0 + 25);
+                    glBindTexture(GL_TEXTURE_2D, giScreen.geomTex);
                     glActiveTexture(GL_TEXTURE0);
-                    giActiveThisPass = true;
+                    giScreenViewport = glm::vec4(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+                    giScreenForward = viewForward;
+                    giScreenActiveThisPass = true;
                 }
             }
+        } else {
+            giScreenActiveThisPass = false;
         }
+    } else {
+        giScreenActiveThisPass = false;
     }
-
 #endif
     struct MaterialUniformCache {
         bool valid = false;
@@ -8991,6 +8970,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         float reflectionIntensity = 0.0f;
         int reflectionIsProbe = -1;
         float reflectionMaxLod = -1.0f;
+        int reflectionBoxProjection = -1;
+        glm::vec3 reflectionProbePos{0.0f};
+        glm::vec3 reflectionBoxMin{0.0f};
+        glm::vec3 reflectionBoxMax{0.0f};
         float clearcoat = -1.0f;
         float clearcoatRoughness = -1.0f;
         int wetnessReceive = -1;
@@ -9178,6 +9161,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             shader->setInt("occlusionMap", 14);
             shader->setInt("heightMap", 15);
             shader->setInt("voxelVolume", 16);
+            // Always pointed somewhere: an unset sampler3D sits on unit 0 next to
+            // texture1's sampler2D, and two sampler types on one unit fail draw
+            // validation. Unit 16 (also a sampler3D) when 23 does not exist.
+            shader->setInt("voxelAniso", voxelGIAnisotropicSupported() ? 23 : 16);
             shader->setInt("shadowFilterQuality", shadowFilterQuality);
             shader->setFloat("shadowLodDistance", shadowLodDistance);
             shader->setBool("shadowContactHardening", shadowContactHardening);
@@ -9188,14 +9175,55 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             }
             shader->setBool("giEnabled", giActiveThisPass);
             if (giActiveThisPass) {
-                const SkyboxSettings giUniformSky = skybox ? skybox->getSettings() : SkyboxSettings{};
-                shader->setVec3("giVolumeMin", voxelVolume.boundsMin);
-                shader->setFloat("giVolumeExtent", voxelVolume.extent);
-                shader->setFloat("giVolumeResolution", static_cast<float>(voxelVolume.resolution));
+                const SkyboxSettings& giUniformSky = SkySettingsOrDefault(skybox);
+                shader->setVec3("giVolumeMin", voxelGI.boundsMin);
+                shader->setFloat("giVolumeExtent", voxelGI.extent);
+                shader->setFloat("giVolumeResolution", static_cast<float>(voxelGI.resolution));
                 shader->setFloat("giIntensity", giUniformSky.giIntensity);
                 shader->setInt("giConeSteps", std::clamp(giUniformSky.giConeSteps, 4, 64));
+                shader->setBool("giAnisotropic", voxelGI.hasAniso);
+                shader->setFloat("giAoStrength", std::max(0.0f, giUniformSky.giAoStrength));
+                shader->setFloat("giSpecular", std::max(0.0f, giUniformSky.giSpecular));
+                shader->setInt("giViewMode", std::clamp(giUniformSky.giViewMode, 0, 5));
+                shader->setFloat("giAnisoMaxLevel", static_cast<float>(std::max(0, voxelGI.anisoLevels - 1)));
+                shader->setInt("giDiffuseCones", giUniformSky.giDiffuseCones <= 4 ? 4 : 6);
+                shader->setBool("giScreenSpace", giScreenActiveThisPass);
+                if (giScreenActiveThisPass) {
+                    shader->setInt("giScreenTex", 24);
+                    shader->setInt("giScreenGeom", 25);
+                    shader->setVec4("giScreenViewport", giScreenViewport);
+                    shader->setVec2("giScreenSize", glm::vec2(static_cast<float>(giScreen.width),
+                                                              static_cast<float>(giScreen.height)));
+                    shader->setVec3("giViewForward", giScreenForward);
+                    shader->setFloat("giUpsampleSharpness", std::max(0.05f, giUniformSky.giUpsampleSharpness));
+                }
+            } else {
+                shader->setBool("giScreenSpace", false);
             }
-            const SkyboxSettings skySettings = skybox ? skybox->getSettings() : SkyboxSettings{};
+            if (Modularity::HardwareProfile::Static().maxTextureImageUnits > 16) {
+                // Always pointed at a 3D unit (unit 16, shared with the live voxel volume, which
+                // is never active in a baked pass): left on unit 0 it would alias texture1.
+                shader->setInt("bakedGiVolume", 16);
+                shader->setBool("bakedGiEnabled", bakedGiPass);
+                if (bakedGiPass) {
+                    glActiveTexture(GL_TEXTURE16);
+                    glBindTexture(GL_TEXTURE_3D, bakedGI.gridTex);
+                    glActiveTexture(GL_TEXTURE0);
+                    const SkyboxSettings& bakedSky = SkySettingsOrDefault(skybox);
+                    shader->setVec3("bakedGiOrigin", bakedGI.origin);
+                    shader->setFloat("bakedGiSpacing", bakedGI.spacing);
+                    shader->setVec3("bakedGiDims", glm::vec3(bakedGI.dims));
+                    shader->setFloat("bakedGiSlabs", bakedGI.hasDirect ? 12.0f : 6.0f);
+                    shader->setBool("bakedGiHasDirect", bakedGI.hasDirect);
+                    shader->setFloat("bakedGiNormalOffset", std::clamp(bakedSky.giBakeNormalOffset, 0.0f, 1.0f));
+                    // GI Intensity drives the bake exactly as it drives the live gather; Baked
+                    // Intensity is a relative trim on top.
+                    shader->setFloat("bakedGiIntensity", std::max(0.0f, bakedSky.giIntensity) *
+                                                         std::max(0.0f, bakedSky.giBakedIntensity));
+                    shader->setFloat("bakedGiAoStrength", std::max(0.0f, bakedSky.giBakedAoStrength));
+                }
+            }
+            const SkyboxSettings& skySettings = SkySettingsOrDefault(skybox);
             shader->setFloat("reflectionFadeStart", skySettings.reflectionDistanceFadeStart);
             shader->setFloat("reflectionFadeEnd", skySettings.reflectionDistanceFadeEnd);
             {
@@ -9269,11 +9297,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             }
         }
 
-        std::optional<SkyboxSettings> legacySkySettings;
-        if (!passSkySettings) {
-            legacySkySettings.emplace(skybox ? skybox->getSettings() : SkyboxSettings{});
-        }
-        const SkyboxSettings& skySettings = passSkySettings ? *passSkySettings : *legacySkySettings;
+        const SkyboxSettings& skySettings = passSkySettings ? *passSkySettings : SkySettingsOrDefault(skybox);
         const bool wantFogEnabled = skybox != nullptr && skySettings.fogEnabled;
         if (!matCache.valid || matCache.reflectionFadeStart != skySettings.reflectionDistanceFadeStart) {
             shader->setFloat("reflectionFadeStart", skySettings.reflectionDistanceFadeStart);
@@ -9334,7 +9358,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                                   !albedoTexturePath.empty() ||
                                   !overlayTexturePath.empty() ||
                                   !normalMapPath.empty();
-        bool missingMaterialAndShader = !hasMaterialAsset && !hasCustomShader && !hasAnySurfaceInput;
+        const bool untexturedDefault = !hasMaterialAsset && !hasCustomShader && !hasAnySurfaceInput;
+        bool missingMaterialAndShader = untexturedDefault && missingMaterialPlaceholder;
 
         bool wantUnlit = item.unlit || missingMaterialAndShader;
         if (!matCache.valid || matCache.unlit != wantUnlit) {
@@ -9507,6 +9532,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         if (!usingUiTargetTex) {
             if (missingMaterialAndShader && missingMaterialFallbackTexture != 0) {
                 bindTexture2D(GL_TEXTURE0, missingMaterialFallbackTexture);
+            } else if (untexturedDefault && debugWhiteTexture != 0) {
+                bindTexture2D(GL_TEXTURE0, debugWhiteTexture);
             } else if (hasRuntimeAlbedoOverride) {
                 bindTexture2D(GL_TEXTURE0, objPtr->runtimeAlbedoTextureOverrideId);
             } else if (projectTextureArrays) {
@@ -9583,15 +9610,37 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             // image-based lighting already reads, so the shader must not add it twice.
             const bool isProbe = reflectionUsed && reflectionCube != skyboxReflectionTarget.cube;
             float wantMaxLod = 0.0f;
+            const ReflectionCastTarget* probeTarget = nullptr;
             if (isProbe) {
                 for (const auto& probeEntry : reflectionCastTargets) {
                     if (probeEntry.second.cube == reflectionCube) {
                         wantMaxLod = probeEntry.second.maxLod;
+                        probeTarget = &probeEntry.second;
                         break;
                     }
                 }
             } else if (reflectionUsed) {
                 wantMaxLod = skyboxReflectionTarget.maxLod;
+            }
+            {
+                // Box projection: parallax-correct the probe lookup against its influence box.
+                const bool wantBox = probeTarget != nullptr && probeTarget->boxProjection;
+                const int wantBoxFlag = wantBox ? 1 : 0;
+                if (!matCache.valid || matCache.reflectionBoxProjection != wantBoxFlag ||
+                    (wantBox && (matCache.reflectionProbePos != probeTarget->probePos ||
+                                 matCache.reflectionBoxMin != probeTarget->boxMin ||
+                                 matCache.reflectionBoxMax != probeTarget->boxMax))) {
+                    shader->setBool("reflectionBoxProjection", wantBox);
+                    if (wantBox) {
+                        shader->setVec3("reflectionProbePos", probeTarget->probePos);
+                        shader->setVec3("reflectionBoxMin", probeTarget->boxMin);
+                        shader->setVec3("reflectionBoxMax", probeTarget->boxMax);
+                        matCache.reflectionProbePos = probeTarget->probePos;
+                        matCache.reflectionBoxMin = probeTarget->boxMin;
+                        matCache.reflectionBoxMax = probeTarget->boxMax;
+                    }
+                    matCache.reflectionBoxProjection = wantBoxFlag;
+                }
             }
             const int wantIsProbe = isProbe ? 1 : 0;
             if (!matCache.valid || matCache.reflectionIsProbe != wantIsProbe) {
@@ -10762,6 +10811,11 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
                             const float texelX = 1.0f / static_cast<float>(std::max(volWidth, 1));
                             const float texelY = 1.0f / static_cast<float>(std::max(volHeight, 1));
+                            // The blur reads scene depth from unit 2. Rebind it: allocating a
+                            // render target above binds that target's colour texture to the
+                            // active unit, and reading colour as depth turns the weights into NaN.
+                            glActiveTexture(GL_TEXTURE2);
+                            glBindTexture(GL_TEXTURE_2D, sceneDepthTextureForPass);
 
                             glBindFramebuffer(GL_FRAMEBUFFER, volumetricBlurTarget.fbo);
                             glViewport(0, 0, volWidth, volHeight);
@@ -10840,6 +10894,13 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         glBindFramebuffer(GL_READ_FRAMEBUFFER, source ? source : eyeTarget.fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, stereoState->destinations[stereoEye]);
         glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+#if MODULARITY_OPENGL_ES
+        // The swapchain layer's depth attachment is never read or submitted to the
+        // compositor (no XR_KHR_composition_layer_depth), so tell the tiler not to
+        // write it back to memory.
+        const GLenum swapchainDepth = GL_DEPTH_ATTACHMENT;
+        glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &swapchainDepth);
+#endif
     }
     } // per-eye screen-space effects
 
@@ -11580,7 +11641,7 @@ unsigned int Renderer::applyPostProcessing(const Camera& camera, const std::vect
         postShader->setFloat("exposure", settings.exposure);
         postShader->setFloat("autoExposure",
                              updateEyeAdaptation(sourceTexture, width, height, settings));
-        const SkyboxSettings& weatherSky = skybox ? skybox->getSettings() : SkyboxSettings{};
+        const SkyboxSettings& weatherSky = SkySettingsOrDefault(skybox);
         // With 3D rain on, the world-space streaks replace these; lightning still applies.
         postShader->setFloat("rainAmount", (weatherDrive.active && !isRain3DActive()) ? weatherDrive.rainAmount : 0.0f);
         postShader->setFloat("rainOpacity", weatherSky.weather.rainOpacity);
@@ -12016,6 +12077,12 @@ void Renderer::renderScene(const Camera &camera,
                            float farPlane, bool drawColliders,
                            const std::vector<int> *selectedIds,
                            SceneRenderMode renderMode, bool applyPostFX) {
+  GiViewScope giViewScope(*this, true, camera.position);
+  struct ViewSpanGuard {
+    Renderer& r;
+    explicit ViewSpanGuard(Renderer& renderer) : r(renderer) { r.gpuSpanBegin(r.primaryViewSpan); }
+    ~ViewSpanGuard() { r.gpuSpanEnd(r.primaryViewSpan); }
+  } viewSpanGuard(*this);
   resetStats(viewportStats);
   activeStats = &viewportStats;
 #if MODULARITY_OPENGL_ES
@@ -12089,6 +12156,15 @@ void Renderer::renderScene(const Camera &camera,
                                : &selectionOutlineSourceScratch);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
   }
+#if !MODULARITY_RUNTIME_ONLY
+  if (!camera.orthographic && !presenceAvatars.empty()) {
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glViewport(0, 0, currentWidth, currentHeight);
+    renderPresenceAvatars(camera, currentWidth, currentHeight, fovDeg,
+                          nearPlane, farPlane);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+#endif
   if (!camera.orthographic) {
     {
       MODU_PROFILE_SCOPE("Selection Outline",
@@ -12097,6 +12173,22 @@ void Renderer::renderScene(const Camera &camera,
                              selectionOutlineSourceScratch, fovDeg, nearPlane,
                              farPlane);
     }
+#if !MODULARITY_RUNTIME_ONLY
+    if (presenceSelectionCount > 0) {
+      MODU_PROFILE_SCOPE("ModuNet Selections",
+                         ProfilerSampleCategory::RenderDetail);
+      const glm::mat4 projection = BuildCameraProjection(
+          camera, currentWidth, currentHeight, fovDeg, nearPlane, farPlane);
+      for (size_t i = 0; i < presenceSelectionCount && i < presenceSelections.size(); ++i) {
+        const PresenceSelectionDraw& sel = presenceSelections[i];
+        if (sel.ids.empty()) continue;
+        renderSelectionOutlinePass(camera, sceneObjects, sel.ids, projection,
+                                   framebuffer, currentWidth, currentHeight,
+                                   nearPlane, 2.7f, 0.95f, false, framebuffer,
+                                   &sel.color);
+      }
+    }
+#endif
   }
   unsigned int result = 0;
   if (renderMode == SceneRenderMode::Normal && applyPostFX) {
@@ -12122,6 +12214,7 @@ bool Renderer::renderStereoSceneToTargets(const Camera* eyes,
     int width, int height, const glm::mat4* projections, float nearPlane, float farPlane) {
     if (!moduRenderContextLive() || !eyes || !targets || !projections ||
         width <= 0 || height <= 0 || eyes[0].orthographic || eyes[1].orthographic) return false;
+    GiViewScope giViewScope(*this, true, eyes[0].position);
     if (!stereoState) stereoState = std::make_unique<StereoState>();
     StereoState& stereo = *stereoState;
     if (stereo.rendering) return false;
@@ -12309,6 +12402,7 @@ void Renderer::renderSceneToTarget(const Camera& camera,
     if (!moduRenderContextLive() || width <= 0 || height <= 0) {
         return;
     }
+    GiViewScope giViewScope(*this, true, camera.position);
 
     GLint previousFramebuffer = 0;
     GLint previousReadFramebuffer = 0;
@@ -12415,6 +12509,7 @@ unsigned int Renderer::renderScenePreview(const Camera& camera, const std::vecto
     if (!moduRenderContextLive()) {
         return 0;
     }
+    GiViewScope giViewScope(*this, false, camera.position);
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
         return 0;
     }
@@ -12659,6 +12754,49 @@ void Renderer::renderCollisionOverlay(const Camera& camera, const std::vector<Sc
 #endif
 }
 
+#if !MODULARITY_RUNTIME_ONLY
+void Renderer::renderPresenceAvatars(const Camera& camera, int width, int height, float fovDeg, float nearPlane, float farPlane) {
+    if (presenceAvatars.empty() || !defaultShader || width <= 0 || height <= 0) return;
+
+    GLboolean depthTest = glIsEnabled(GL_DEPTH_TEST);
+    GLboolean cullFace = glIsEnabled(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);  // imported art may have either winding
+
+    Shader* active = defaultShader;
+    active->use();
+    active->setMat4("view", camera.getViewMatrix());
+    active->setMat4("projection", BuildCameraProjection(camera, width, height, fovDeg, nearPlane, farPlane));
+    active->setVec3("viewPos", camera.position);
+    active->setBool("unlit", true);
+    active->setBool("hasOverlay", false);
+    active->setBool("hasNormalMap", false);
+    active->setInt("lightCount", 0);
+    active->setFloat("mixAmount", 0.0f);
+    active->setFloat("ambientStrength", 1.0f);
+    active->setFloat("specularStrength", 0.0f);
+    active->setFloat("shininess", 1.0f);
+    active->setInt("texture1", 0);
+    active->setInt("overlayTex", 1);
+    active->setInt("normalMap", 2);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, debugWhiteTexture ? debugWhiteTexture : (texture1 ? texture1->GetID() : 0));
+
+    // Solid body in the member's colour.
+    for (const PresenceAvatarDraw& avatar : presenceAvatars) {
+        if (!avatar.meshIndices) continue;
+        active->setMat4("model", avatar.model);
+        active->setVec3("materialColor", avatar.color);
+        for (int meshIndex : *avatar.meshIndices) {
+            if (Mesh* mesh = getModelLoader().getMesh(meshIndex)) mesh->draw();
+        }
+    }
+
+    if (!depthTest) glDisable(GL_DEPTH_TEST);
+    if (cullFace) glEnable(GL_CULL_FACE);
+}
+#endif
+
 bool Renderer::getObjectLocalBounds(const SceneObject& object,glm::vec3& center,glm::vec3& extents) {
     return TryGetObjectLocalBounds(object,center,extents);
 }
@@ -12683,7 +12821,7 @@ void Renderer::renderSelectionOutlineToTarget(const Camera& camera, const std::v
 void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
     const std::vector<int>& selectedIds, const glm::mat4& projection, unsigned int targetFramebuffer,
     int width, int height, float nearPlane, float radiusPx, float opacity, bool animateSelection,
-    unsigned int depthFramebuffer) {
+    unsigned int depthFramebuffer, const glm::vec3* colorOverride) {
     if (camera.orthographic) {
         return;
     }
@@ -13128,7 +13266,7 @@ void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vecto
         outlineShader->use();
         outlineShader->setInt("maskTex", 0);
         outlineShader->setVec2("texelSize", glm::vec2(1.0f / (float)width, 1.0f / (float)height));
-        outlineShader->setVec3("outlineColor", glm::vec3(0.48f, 0.43f, 1.0f));
+        outlineShader->setVec3("outlineColor", colorOverride ? *colorOverride : glm::vec3(0.48f, 0.43f, 1.0f));
         outlineShader->setFloat("outlineRadiusPx", radiusPx);
         outlineShader->setFloat("outlineSoftnessPx", 1.15f);
         outlineShader->setFloat("outlineOpacity", opacity * (animateSelection ? selectionOutlineBlend : 1.f) * passWeight);

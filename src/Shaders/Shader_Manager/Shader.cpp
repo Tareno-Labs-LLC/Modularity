@@ -12,6 +12,8 @@
 #include <iostream>
 #include <regex>
 #include <utility>
+#include <vector>
+#include <cstdlib>
 
 namespace
 {
@@ -170,7 +172,123 @@ namespace
         return source;
     }
 
-    std::string prepareShaderSourceForBackend(const std::string& source)
+    // A uniform initializer stripped for GLSL ES (see prepareShaderSourceForBackend).
+    // Desktop GL applies "uniform float x = 0.2;" at link time; ES 3.00 forbids the
+    // syntax, so without re-applying it every uniform the CPU never sets reads 0
+    // on device (materialAlpha, uvTransform, mixAmount...) and the frame differs
+    // from desktop.
+    struct UniformDefault
+    {
+        std::string type;
+        std::string name;
+        std::string value;
+    };
+
+#if MODULARITY_OPENGL_ES
+    // Evaluates "1.0", "-2", "1.0 / 1280.0", "2.0 * 0.5": the literal forms the
+    // shipped shaders use. Anything else (macros, function calls) fails and the
+    // uniform keeps the old ES behaviour.
+    bool evalUniformScalar(const std::string& expr, float& out)
+    {
+        const char* p = expr.c_str();
+        auto skip = [&]() { while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p; };
+        auto number = [&](float& v) {
+            skip();
+            char* end = nullptr;
+            v = std::strtof(p, &end);
+            if (end == p) return false;
+            p = end;
+            if (*p == 'f' || *p == 'F' || *p == 'u' || *p == 'U') ++p;
+            return true;
+        };
+        float acc = 0.0f;
+        if (!number(acc)) return false;
+        for (;;) {
+            skip();
+            if (*p == '\0') break;
+            const char op = *p++;
+            float rhs = 0.0f;
+            if ((op != '*' && op != '/') || !number(rhs)) return false;
+            if (op == '/') {
+                if (rhs == 0.0f) return false;
+                acc /= rhs;
+            } else {
+                acc *= rhs;
+            }
+        }
+        out = acc;
+        return true;
+    }
+
+    // "vec3(1.0, 0.5, 0.0)" / "vec3(1.0)" / "0.2" / "true" -> components.
+    bool evalUniformValue(const std::string& raw, int components, std::vector<float>& out)
+    {
+        std::string value = trimShaderDirective(raw); // also lower-cases: fine for literals
+        out.clear();
+        if (value == "true" || value == "false") {
+            out.assign(static_cast<size_t>(components), value == "true" ? 1.0f : 0.0f);
+            return components == 1;
+        }
+        const size_t open = value.find('(');
+        if (open == std::string::npos) {
+            float v = 0.0f;
+            if (!evalUniformScalar(value, v)) return false;
+            out.assign(static_cast<size_t>(components), v);
+            return true;
+        }
+        if (value.back() != ')') return false;
+        const std::string args = value.substr(open + 1, value.size() - open - 2);
+        if (args.find('(') != std::string::npos) return false;
+        size_t start = 0;
+        while (start <= args.size()) {
+            size_t end = args.find(',', start);
+            if (end == std::string::npos) end = args.size();
+            float v = 0.0f;
+            if (!evalUniformScalar(args.substr(start, end - start), v)) return false;
+            out.push_back(v);
+            start = end + 1;
+        }
+        if (out.size() == 1 && components > 1) out.assign(static_cast<size_t>(components), out[0]);
+        return static_cast<int>(out.size()) == components;
+    }
+
+    void applyUniformDefaults(unsigned int program, const std::vector<UniformDefault>& defaults)
+    {
+        if (program == 0 || defaults.empty()) return;
+        GLint previousProgram = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &previousProgram);
+        glUseProgram(program);
+        std::vector<float> v;
+        for (const UniformDefault& d : defaults) {
+            const GLint loc = glGetUniformLocation(program, d.name.c_str());
+            if (loc < 0) continue;
+            const std::string& t = d.type;
+            if (t == "bool" || t == "int" || t == "sampler2D" || t == "samplerCube") {
+                if (evalUniformValue(d.value, 1, v)) glUniform1i(loc, static_cast<GLint>(v[0]));
+            } else if (t == "float") {
+                if (evalUniformValue(d.value, 1, v)) glUniform1f(loc, v[0]);
+            } else if (t == "vec2") {
+                if (evalUniformValue(d.value, 2, v)) glUniform2fv(loc, 1, v.data());
+            } else if (t == "vec3") {
+                if (evalUniformValue(d.value, 3, v)) glUniform3fv(loc, 1, v.data());
+            } else if (t == "vec4") {
+                if (evalUniformValue(d.value, 4, v)) glUniform4fv(loc, 1, v.data());
+            } else if (t == "mat3" || t == "mat4") {
+                // Only the scalar (diagonal) constructor form is used by the shaders.
+                const int n = t == "mat3" ? 3 : 4;
+                if (!evalUniformValue(d.value, 1, v)) continue;
+                float m[16] = {};
+                for (int i = 0; i < n; ++i) m[i * n + i] = v[0];
+                if (n == 3) glUniformMatrix3fv(loc, 1, GL_FALSE, m);
+                else glUniformMatrix4fv(loc, 1, GL_FALSE, m);
+            }
+        }
+        glUseProgram(static_cast<GLuint>(previousProgram));
+    }
+#endif
+
+    std::string prepareShaderSourceForBackend(const std::string& source,
+                                              std::vector<UniformDefault>* defaultsOut = nullptr)
     {
 #if MODULARITY_OPENGL_ES
         std::string result = source;
@@ -197,9 +315,17 @@ namespace
 
         replaceAll(result, "noperspective ", "");
         const std::regex uniformInitializer(
-            R"((uniform\s+(?:bool|int|float|vec2|vec3|vec4|mat3|mat4|sampler2D|samplerCube)\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]+\])?)\s*=\s*[^;]+;)");
+            R"((uniform\s+(bool|int|float|vec2|vec3|vec4|mat3|mat4|sampler2D|samplerCube)\s+([A-Za-z_][A-Za-z0-9_]*)(\s*\[[^\]]+\])?)\s*=\s*([^;]+);)");
+        if (defaultsOut) {
+            for (std::sregex_iterator it(result.begin(), result.end(), uniformInitializer), end; it != end; ++it) {
+                const std::smatch& m = *it;
+                if (m[4].matched && m[4].length() > 0) continue; // array initializers: not used
+                defaultsOut->push_back({m[2].str(), m[3].str(), m[5].str()});
+            }
+        }
         return std::regex_replace(result, uniformInitializer, "$1;");
 #else
+        (void)defaultsOut;
         return source;
 #endif
     }
@@ -277,8 +403,9 @@ std::string Shader::readShaderFile(const char* filePath)
 void Shader::compileShaders(const char* vertexSource, const char* fragmentSource,
                             const char* geometrySource)
 {
-    std::string preparedVertexSource = prepareShaderSourceForBackend(vertexSource ? vertexSource : "");
-    std::string preparedFragmentSource = prepareShaderSourceForBackend(fragmentSource ? fragmentSource : "");
+    std::vector<UniformDefault> uniformDefaults;
+    std::string preparedVertexSource = prepareShaderSourceForBackend(vertexSource ? vertexSource : "", &uniformDefaults);
+    std::string preparedFragmentSource = prepareShaderSourceForBackend(fragmentSource ? fragmentSource : "", &uniformDefaults);
     preparedVertexSource = prepareMultiviewSource(std::move(preparedVertexSource), true);
     preparedFragmentSource = prepareMultiviewSource(std::move(preparedFragmentSource), false);
     const char* preparedVertexCStr = preparedVertexSource.c_str();
@@ -361,6 +488,11 @@ void Shader::compileShaders(const char* vertexSource, const char* fragmentSource
         glDeleteProgram(ID);
         ID = 0;
     }
+#if MODULARITY_OPENGL_ES
+    else {
+        applyUniformDefaults(ID, uniformDefaults);
+    }
+#endif
 
     releaseStages();
 }

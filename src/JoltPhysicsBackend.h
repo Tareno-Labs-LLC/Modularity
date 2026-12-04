@@ -80,6 +80,11 @@ private:
         JPH::Quat prevRot = JPH::Quat::sIdentity();
         JPH::Vec3 currPos = JPH::Vec3::sZero();
         JPH::Quat currRot = JPH::Quat::sIdentity();
+        // Solved velocities from the last physics step. Extrapolation uses these rather than
+        // the live body velocity, which scripts may have overwritten since (and which the
+        // solver has not yet clamped against contacts).
+        JPH::Vec3 currLinVel = JPH::Vec3::sZero();
+        JPH::Vec3 currAngVel = JPH::Vec3::sZero();
     };
     struct JoltFilters;
     BodyRecord createBodyFor(const SceneObject& obj);
@@ -89,6 +94,7 @@ private:
     void createTerrainBody(const SceneObject& obj);
     void clearBodies();
     void applySceneGravity();
+    void applySimulationSettings();
     bool mReady = false;
     ProjectPhysicsSettings mProjectSettings;
     float mTimeAccumulator = 0.0f;

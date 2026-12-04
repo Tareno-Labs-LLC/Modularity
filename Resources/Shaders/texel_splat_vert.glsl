@@ -1,6 +1,7 @@
 #version 330 core
 
-// 2.5D Camera (texel splatting). One instance per cubemap texel, four vertices per instance
+// 2.5D Camera (texel splatting). One draw per on-screen texel rectangle of a cubemap face, one
+// instance per texel, four vertices per instance
 // (triangle strip). Positions are rebuilt from the stored axial depth, so no vertex buffers
 // exist: world position p = origin + d * dir(face, u, v), where the face axis component of
 // dir is 1 and d is therefore the Chebyshev distance from the probe origin.
@@ -16,6 +17,10 @@ uniform vec3 uCameraPos;
 uniform vec3 uOrigin;
 uniform int uRes;
 uniform int uLayerBase;
+uniform int uFace;             // cubemap face drawn by this call
+uniform int uTileX;            // first texel (x, y) of the rectangle drawn by this call (on-screen part of the face)
+uniform int uTileY;
+uniform int uTileWidth;        // rectangle width in texels; one instance per texel, row-major
 uniform float uNear;
 uniform float uFar;
 uniform float uDepthBias;      // 0 for grid probes, > 0 pushes the eye probe behind them
@@ -111,10 +116,8 @@ float sideExpand(float invNeighbour, float invOpposite, float invCenter, float c
 
 void main()
 {
-    int perFace = uRes * uRes;
-    int face = gl_InstanceID / perFace;
-    int idx = gl_InstanceID - face * perFace;
-    ivec2 t = ivec2(idx % uRes, idx / uRes);
+    int face = uFace;
+    ivec2 t = ivec2(uTileX, uTileY) + ivec2(gl_InstanceID % uTileWidth, gl_InstanceID / uTileWidth);
 
     vec3 F = kForward[face];
     vec3 U = kUp[face];

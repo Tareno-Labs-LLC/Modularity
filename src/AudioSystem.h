@@ -3,11 +3,14 @@
 #include "SceneObject.h"
 #include "Camera.h"
 #include "AudioFX.h"
+#include "AudioEnvironmentReverb.h"
 #include "../include/ThirdParty/miniaudio.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include <atomic>
+#include <array>
+#include <chrono>
 struct AudioClipPreview {
     bool loaded = false;
     std::string path;
@@ -31,6 +34,9 @@ public:
     bool init();
     void shutdown();
     bool isReady() const { return initialized; }
+    // Whole-mix output gain (0..1) on the miniaudio engine endpoint. Runtime only, not saved.
+    void setMasterVolume(float volume);
+    float getMasterVolume();
     void onPlayStart(const std::vector<SceneObject>& objects);
     void onPlayStop();
     void update(const std::vector<SceneObject>& objects, const Camera& listenerCamera, bool playing);
@@ -105,6 +111,9 @@ public:
         float reflectionsDelaySeconds = 0.01f;
         size_t preDelayMaxFrames = 0;
         size_t reflectionsMaxFrames = 0;
+        // Audio-thread only: set while no legacy zone is audible and the output filter has
+        // settled, so the node skips its comb/allpass work entirely.
+        bool idle = false;
     };
 private:
     struct ReverbSettings {
@@ -134,10 +143,41 @@ private:
         AudioFXNode fxNode{};
         bool fxNodeReady = false;
         std::string fxSignature;
+        // Environmental reverb send tap (created only while an environmental zone is audible).
+        ReverbSendNode sendNode;
+        bool sendNodeReady = false;
     };
     struct OneShotSound {
         ma_sound sound{};
         std::shared_ptr<DecodedAudioData> decodedData;
+        ReverbSendNode sendNode;
+        bool sendNodeReady = false;
+    };
+    // Environmental Reverb Zone, flattened per frame (no pointers into the scene, so one-shots
+    // fired by scripts between frames can still use it safely).
+    struct EnvZoneInfo {
+        int objectId = -1;
+        glm::vec3 center = glm::vec3(0.0f);
+        ReverbZoneShape shape = ReverbZoneShape::Box;
+        glm::vec3 halfSize = glm::vec3(1.0f);
+        float blendDistance = 0.0f;
+        float radius = 1.0f, minDistance = 0.0f, maxDistance = 1.0f;
+        float exteriorLevel = 0.0f;     // 0..1
+        float exteriorDistance = 0.0f;
+        int priority = 0;
+        float volume = 0.0f;
+        float transitionTime = 0.6f;
+        ReverbEnvironmentSettings settings;
+        float listenerWeight = 0.0f;    // composited (overlaps never sum above 1)
+        int slot = -1;
+    };
+    struct EnvSlotState {
+        int zoneId = -1;                // -1 = free
+        float weight = 0.0f;            // smoothed listener weight (power)
+        float transitionTime = 0.6f;
+        float releaseSeconds = 0.0f;
+        float maxTailSeconds = 1.0f;
+        ReverbEnvironmentSettings settings;
     };
     struct VideoStreamSound {
         ma_sound sound{};
@@ -154,6 +194,16 @@ private:
     std::unordered_map<std::string, AudioClipPreview> previewCache;
     std::unordered_set<std::string> missingClips;
     SimpleReverbNode reverbNode{};
+    // Environmental reverb: one shared bank of EnvReverb::kSlotCount acoustic environments.
+    std::unique_ptr<EnvironmentReverbBank> envBank;
+    EnvironmentReverbBankNode envBankNode{};
+    bool envBankReady = false;
+    std::array<EnvSlotState, EnvReverb::kSlotCount> envSlots{};
+    std::vector<EnvZoneInfo> envZones;          // reused every frame (no per-frame allocation)
+    std::array<float, EnvReverb::kSlotCount> envListenerWeights{};
+    int envActiveSlotCount = 0;
+    std::chrono::steady_clock::time_point envLastUpdate{};
+    bool envHasLastUpdate = false;
     ma_splitter_node reverbSplitter{};
     ma_sound_group reverbGroup{};
     bool reverbReady = false;
@@ -222,6 +272,14 @@ private:
     ReverbSettings getReverbTarget(const std::vector<SceneObject>& objects, const glm::vec3& listenerPos, float& outBlend) const;
     void applyReverbSettings(const ReverbSettings& target, float blend);
     void shutdownReverbGraph();
+    void initEnvironmentReverb(ma_uint32 channels, ma_uint32 sampleRate);
+    static float envZoneWeightAt(const EnvZoneInfo& zone, const glm::vec3& position, bool* outInside);
+    void updateEnvironmentReverb(const std::vector<SceneObject>& objects, const glm::vec3& listenerPos);
+    bool computeReverbSendGains(const SceneObject& obj, float* outGains) const;
+    float computeReverbSendCompensation(const SceneObject& obj) const;
+    bool ensureSendNode(ReverbSendNode& node, bool& ready, ma_node* upstream, const float* initialGains);
+    void updateSourceReverbSend(const SceneObject& obj, ActiveSound& snd);
+    ma_node* sourceChainTarget(ActiveSound& snd);
     ma_node* masterBusInputNode() const;
     void initGlobalFXNode(ma_uint32 channels, ma_uint32 sampleRate);
     void updateGlobalFXFromObjects(const std::vector<SceneObject>& objects);

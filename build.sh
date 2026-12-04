@@ -427,7 +427,7 @@ Options:
                           x86-64-v2, x86-64-v3, x86-64-v4, or native
   --native                Shorthand for --cpu-target=native (DEV ONLY; do not ship)
   --generator=<name>      Force CMake generator (e.g. Ninja, "Unix Makefiles", Xcode on macOS)
-  --discord               Enable optional Discord Rich Presence (default: off)
+  --discord               Enable optional Discord Rich Presence (default: on)
   --no-discord            Build without the Discord Social SDK
   --jobs=<N>              Parallel compile jobs (default: nproc - 2, min 1)
   --skip-deps             Skip automatic dependency checks/install
@@ -452,7 +452,7 @@ EOF
 clean_build=0
 build_type="Release"
 build_cpp_standard="c++23"
-discord_sdk="OFF"
+discord_sdk="ON"
 # Default to baseline x86-64 so public Linux releases run on any 64-bit x86 CPU.
 # Higher levels (or --native) are developer-only and must not be shipped.
 cpu_target="baseline"
@@ -766,7 +766,10 @@ update_pkg_index_once() {
             admin_cmd apt-get update
             ;;
         pacman)
-            admin_cmd pacman -Sy --noconfirm
+            # No `pacman -Sy` here. Syncing the database and then installing single packages
+            # is a partial upgrade on Arch: a fresh package can need newer libraries than the
+            # system has (that is how WPE WebKit ended up wanting libjxl 0.13 beside 0.12).
+            # Packages install from the current database; `sudo pacman -Syu` updates it.
             ;;
         xbps)
             admin_cmd xbps-install -S
@@ -802,7 +805,10 @@ install_packages() {
             if [[ "${#unsatisfied[@]}" -eq 0 ]]; then
                 return 0
             fi
-            admin_cmd pacman -S --noconfirm --needed "${unsatisfied[@]}"
+            admin_cmd pacman -S --noconfirm --needed "${unsatisfied[@]}" || {
+                log_warn "pacman could not install ${unsatisfied[*]}; if the package database is out of date, run 'sudo pacman -Syu' first."
+                return 1
+            }
             ;;
         zypper)
             admin_cmd zypper --non-interactive install --no-recommends "${packages[@]}"
@@ -888,6 +894,125 @@ rebuild_local_webkit() {
     cmake --build "${webkit_obj_root}" --parallel "${jobs}" || return 1
     cmake --install "${webkit_obj_root}" --prefix "${webkit_sdk_root}" || return 1
     log_ok "Local WebKit SDK rebuilt and installed."
+}
+
+# The system WPE WebKit can be linked against a newer library than the one installed (a
+# partial upgrade left libjxl 0.12 behind a WebKit built for 0.13), which breaks the embedded
+# web viewer. Repair it without touching the system: fetch the repo's current package for the
+# missing library, verify its signature against pacman's keyring, and unpack only the needed
+# sonames into build/WPEWebKit/deps. The editor preloads that folder before loading WebKit
+# (CodexPluginWebView.h). Once the system resolves on its own again the bundle is removed, so
+# it can never shadow newer system copies. Runs on every build; it is a no-op when healthy.
+webkit_deps_dir="${script_dir}/build/WPEWebKit/deps"
+
+repair_system_webkit_deps() {
+    [[ "${host_system}" == "Linux" && "${build_platform}" == "native" && "${use_local_webkit}" -eq 1 ]] || return 0
+    [[ "${webkit_local_active}" -eq 0 ]] || return 0
+    local libdir lib
+    libdir="$(pkg-config --variable=libdir wpe-webkit-2.0 2>/dev/null)" || return 0
+    lib="${libdir}/libWPEWebKit-2.0.so.1"
+    [[ -n "${libdir}" && -e "${lib}" ]] || return 0
+
+    local -a missing=()
+    local name
+    while IFS= read -r name; do
+        [[ -n "${name}" ]] && missing+=("${name}")
+    done < <(ldd "${lib}" 2>/dev/null | awk '/not found/ {print $1}' | sort -u)
+    if [[ "${#missing[@]}" -eq 0 ]]; then
+        if [[ -d "${webkit_deps_dir}" ]]; then
+            rm -rf -- "${webkit_deps_dir}"
+            log_ok "System WPE WebKit resolves on its own again; removed the bundled libraries."
+        fi
+        return 0
+    fi
+    if [[ -d "${webkit_deps_dir}" ]] && \
+       ! LD_LIBRARY_PATH="${webkit_deps_dir}" ldd "${lib}" 2>/dev/null | grep -q 'not found'; then
+        log_ok "Web viewer: using bundled ${missing[*]} for the system WPE WebKit."
+        return 0
+    fi
+
+    [[ -n "${pkg_manager}" ]] || detect_package_manager
+    if [[ "${pkg_manager}" != "pacman" ]]; then
+        log_warn "System WPE WebKit is missing ${missing[*]}; update your system packages (the embedded web viewer is unavailable until then)."
+        return 0
+    fi
+    local tool
+    for tool in curl bsdtar gpg; do
+        if ! command -v "${tool}" >/dev/null 2>&1; then
+            log_warn "System WPE WebKit is missing ${missing[*]}; '${tool}' is needed to bundle it. Run 'sudo pacman -Syu' instead."
+            return 0
+        fi
+    done
+
+    log_info "System WPE WebKit is missing ${missing[*]} (partial upgrade); bundling it into build/WPEWebKit/deps..."
+    local work
+    work="$(mktemp -d)" || return 0
+    # The package that owns the installed (older) copy of a library provides the new soname.
+    local -a packages=()
+    local soname base owner
+    for soname in "${missing[@]}"; do
+        base="${soname%%.so*}"
+        owner="$(pacman -Qoq "/usr/lib/${base}.so" 2>/dev/null | head -n1)"
+        if [[ -z "${owner}" ]]; then
+            local candidate
+            candidate="$(compgen -G "/usr/lib/${base}.so.*" | head -n1)"
+            [[ -n "${candidate}" ]] && owner="$(pacman -Qoq "${candidate}" 2>/dev/null | head -n1)"
+        fi
+        if [[ -z "${owner}" ]]; then
+            log_warn "No installed package provides ${base}; cannot bundle ${soname}."
+            rm -rf -- "${work}"
+            return 0
+        fi
+        [[ " ${packages[*]} " == *" ${owner} "* ]] || packages+=("${owner}")
+    done
+
+    local pkg url status
+    mkdir -p "${work}/root"
+    for pkg in "${packages[@]}"; do
+        url="$(pacman -Sddp "${pkg}" 2>/dev/null | grep -m1 '://')"
+        if [[ -z "${url}" ]] || ! curl -fsSL -o "${work}/${pkg}.pkg" "${url}" || \
+           ! curl -fsSL -o "${work}/${pkg}.pkg.sig" "${url}.sig"; then
+            log_warn "Could not download ${pkg} for the web viewer; run 'sudo pacman -Syu' instead."
+            rm -rf -- "${work}"
+            return 0
+        fi
+        status="$(gpg --homedir /etc/pacman.d/gnupg --no-permission-warning --batch --status-fd 1 \
+                    --verify "${work}/${pkg}.pkg.sig" "${work}/${pkg}.pkg" 2>/dev/null)"
+        if [[ "${status}" != *"[GNUPG:] GOODSIG"* || ( "${status}" != *"TRUST_FULLY"* && "${status}" != *"TRUST_ULTIMATE"* ) ]]; then
+            log_warn "Signature check failed for ${pkg}; not bundling it."
+            rm -rf -- "${work}"
+            return 0
+        fi
+        bsdtar -xf "${work}/${pkg}.pkg" -C "${work}/root" usr/lib 2>/dev/null || true
+    done
+
+    # Copy each missing soname, then whatever those libraries pull in that the system also
+    # lacks (libjxl needs libjxl_cms of the same version), until WebKit resolves.
+    rm -rf -- "${webkit_deps_dir}"
+    mkdir -p "${webkit_deps_dir}"
+    local round
+    for round in 1 2 3 4 5; do
+        local copied=0
+        for soname in "${missing[@]}"; do
+            [[ -e "${webkit_deps_dir}/${soname}" ]] && continue
+            if [[ -e "${work}/root/usr/lib/${soname}" ]]; then
+                cp -L -- "${work}/root/usr/lib/${soname}" "${webkit_deps_dir}/${soname}"
+                copied=1
+            fi
+        done
+        missing=()
+        while IFS= read -r name; do
+            [[ -n "${name}" ]] && missing+=("${name}")
+        done < <(LD_LIBRARY_PATH="${webkit_deps_dir}" ldd "${lib}" 2>/dev/null | awk '/not found/ {print $1}' | sort -u)
+        [[ "${#missing[@]}" -eq 0 || "${copied}" -eq 0 ]] && break
+    done
+    rm -rf -- "${work}"
+    if [[ "${#missing[@]}" -ne 0 ]]; then
+        rm -rf -- "${webkit_deps_dir}"
+        log_warn "Bundling did not satisfy WPE WebKit (still missing ${missing[*]}); run 'sudo pacman -Syu'."
+        return 0
+    fi
+    log_ok "Web viewer repaired: bundled $(cd "${webkit_deps_dir}" && echo *) (verified ${packages[*]})."
 }
 
 stage_local_webkit() {
@@ -1770,6 +1895,7 @@ run_long_step "Syncing Submodules" sync_submodules
 rebuild_local_webkit
 configure_local_webkit
 stage_local_webkit
+repair_system_webkit_deps
 run_long_step "Configuring Editor" configure_editor_build
 run_long_step "Building Editor" build_editor_targets
 run_long_step "Installing Editor" install_editor_targets

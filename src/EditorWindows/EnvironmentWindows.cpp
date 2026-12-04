@@ -128,12 +128,32 @@ bool envSkySettingsDiffer(const SkyboxSettings& a, const SkyboxSettings& b) {
         envFloatDiffers(a.ssrThickness, b.ssrThickness) ||
         envFloatDiffers(a.ssrMaxRoughness, b.ssrMaxRoughness) ||
         a.ssrHalfResolution != b.ssrHalfResolution ||
+        a.giBakedEnabled != b.giBakedEnabled ||
+        a.giBakePath != b.giBakePath ||
+        envFloatDiffers(a.giBakeProbeSpacing, b.giBakeProbeSpacing) ||
+        a.giBakeResolution != b.giBakeResolution ||
+        envFloatDiffers(a.giBakeNormalOffset, b.giBakeNormalOffset) ||
+        envFloatDiffers(a.giBakedIntensity, b.giBakedIntensity) ||
+        envFloatDiffers(a.giBakedAoStrength, b.giBakedAoStrength) ||
         a.giEnabled != b.giEnabled ||
         envFloatDiffers(a.giIntensity, b.giIntensity) ||
         a.giResolution != b.giResolution ||
         envFloatDiffers(a.giMaxExtent, b.giMaxExtent) ||
         a.giConeSteps != b.giConeSteps ||
-        a.giBounces != b.giBounces;
+        a.giBounces != b.giBounces ||
+        a.giVolumeMode != b.giVolumeMode ||
+        envFloatDiffers(a.giAoStrength, b.giAoStrength) ||
+        envFloatDiffers(a.giSpecular, b.giSpecular) ||
+        envFloatDiffers(a.giUpdateRate, b.giUpdateRate) ||
+        a.giDynamicObjects != b.giDynamicObjects ||
+        a.giVoxelShadows != b.giVoxelShadows ||
+        a.giViewMode != b.giViewMode ||
+        a.giDiffuseCones != b.giDiffuseCones ||
+        a.giScreenSpace != b.giScreenSpace ||
+        envFloatDiffers(a.giScreenScale, b.giScreenScale) ||
+        envFloatDiffers(a.giUpsampleSharpness, b.giUpsampleSharpness) ||
+        a.giCullOffscreen != b.giCullOffscreen ||
+        envFloatDiffers(a.giCullMargin, b.giCullMargin);
 }
 
 } // namespace
@@ -257,6 +277,26 @@ void Engine::renderEnvironmentWindow() {
     static float uiGiMaxExtent = 60.0f;
     static int uiGiConeSteps = 24;
     static int uiGiBounces = 2;
+    static int uiGiVolumeMode = 0;
+    static float uiGiAoStrength = 1.0f;
+    static bool uiGiBakedEnabled = false;
+    static std::string uiGiBakePath;
+    static float uiGiBakeProbeSpacing = 0.5f;
+    static int uiGiBakeResolution = 256;
+    static float uiGiBakeNormalOffset = 0.35f;
+    static float uiGiBakedIntensity = 1.0f;
+    static float uiGiBakedAoStrength = 1.0f;
+    static float uiGiSpecular = 0.0f;
+    static float uiGiUpdateRate = 30.0f;
+    static bool uiGiDynamicObjects = true;
+    static bool uiGiVoxelShadows = true;
+    static int uiGiViewMode = 0;
+    static int uiGiDiffuseCones = 6;
+    static bool uiGiScreenSpace = true;
+    static float uiGiScreenScale = 0.5f;
+    static float uiGiUpsampleSharpness = 1.0f;
+    static bool uiGiCullOffscreen = true;
+    static float uiGiCullMargin = 10.0f;
     static bool skyUiInitialized = false;
     if (!skyUiInitialized || envSkySettingsDiffer(lastUiSkySettings, skySettings)) {
         std::snprintf(sunTexBuf, sizeof(sunTexBuf), "%s", skySettings.sunTexturePath.c_str());
@@ -336,6 +376,26 @@ void Engine::renderEnvironmentWindow() {
         uiGiMaxExtent = skySettings.giMaxExtent;
         uiGiConeSteps = skySettings.giConeSteps;
         uiGiBounces = skySettings.giBounces;
+        uiGiVolumeMode = skySettings.giVolumeMode;
+        uiGiAoStrength = skySettings.giAoStrength;
+        uiGiBakedEnabled = skySettings.giBakedEnabled;
+        uiGiBakePath = skySettings.giBakePath;
+        uiGiBakeProbeSpacing = skySettings.giBakeProbeSpacing;
+        uiGiBakeResolution = skySettings.giBakeResolution;
+        uiGiBakeNormalOffset = skySettings.giBakeNormalOffset;
+        uiGiBakedIntensity = skySettings.giBakedIntensity;
+        uiGiBakedAoStrength = skySettings.giBakedAoStrength;
+        uiGiSpecular = skySettings.giSpecular;
+        uiGiUpdateRate = skySettings.giUpdateRate;
+        uiGiDynamicObjects = skySettings.giDynamicObjects;
+        uiGiVoxelShadows = skySettings.giVoxelShadows;
+        uiGiViewMode = skySettings.giViewMode;
+        uiGiDiffuseCones = skySettings.giDiffuseCones;
+        uiGiScreenSpace = skySettings.giScreenSpace;
+        uiGiScreenScale = skySettings.giScreenScale;
+        uiGiUpsampleSharpness = skySettings.giUpsampleSharpness;
+        uiGiCullOffscreen = skySettings.giCullOffscreen;
+        uiGiCullMargin = skySettings.giCullMargin;
         uiEnvironmentReflections = skySettings.environmentReflections;
         uiEnvironmentReflectionIntensity = skySettings.environmentReflectionIntensity;
         uiReflectionDistanceFade[0] = skySettings.reflectionDistanceFadeStart;
@@ -479,10 +539,30 @@ void Engine::renderEnvironmentWindow() {
         updated.ssrHalfResolution = uiSsrHalfResolution;
         updated.giEnabled = uiGiEnabled;
         updated.giIntensity = std::max(0.0f, uiGiIntensity);
-        updated.giResolution = std::clamp(uiGiResolution, 32, 256);
+        updated.giResolution = std::clamp(uiGiResolution, 32, 512);
         updated.giMaxExtent = std::max(1.0f, uiGiMaxExtent);
         updated.giConeSteps = std::clamp(uiGiConeSteps, 4, 64);
         updated.giBounces = std::clamp(uiGiBounces, 1, 4);
+        updated.giVolumeMode = std::clamp(uiGiVolumeMode, 0, 1);
+        updated.giAoStrength = std::clamp(uiGiAoStrength, 0.0f, 4.0f);
+        updated.giBakedEnabled = uiGiBakedEnabled;
+        updated.giBakePath = uiGiBakePath;
+        updated.giBakeProbeSpacing = std::clamp(uiGiBakeProbeSpacing, 0.1f, 4.0f);
+        updated.giBakeResolution = std::clamp((uiGiBakeResolution + 16) / 32 * 32, 64, 512);
+        updated.giBakeNormalOffset = std::clamp(uiGiBakeNormalOffset, 0.0f, 1.0f);
+        updated.giBakedIntensity = std::max(0.0f, uiGiBakedIntensity);
+        updated.giBakedAoStrength = std::clamp(uiGiBakedAoStrength, 0.0f, 4.0f);
+        updated.giSpecular = std::clamp(uiGiSpecular, 0.0f, 4.0f);
+        updated.giUpdateRate = std::clamp(uiGiUpdateRate, 0.0f, 240.0f);
+        updated.giDynamicObjects = uiGiDynamicObjects;
+        updated.giVoxelShadows = uiGiVoxelShadows;
+        updated.giViewMode = std::clamp(uiGiViewMode, 0, 5);
+        updated.giDiffuseCones = uiGiDiffuseCones <= 4 ? 4 : 6;
+        updated.giScreenSpace = uiGiScreenSpace;
+        updated.giScreenScale = std::clamp(uiGiScreenScale, 0.25f, 1.0f);
+        updated.giUpsampleSharpness = std::clamp(uiGiUpsampleSharpness, 0.05f, 8.0f);
+        updated.giCullOffscreen = uiGiCullOffscreen;
+        updated.giCullMargin = std::clamp(uiGiCullMargin, 0.0f, 500.0f);
         applySceneSkyboxSettings(updated);
         projectManager.currentProject.hasUnsavedChanges = true;
         lastUiSkySettings = updated;
@@ -800,9 +880,9 @@ void Engine::renderEnvironmentWindow() {
                         }
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                             ImGui::SetTooltip("Voxel cone traced bounce light. The scene is rasterized into a\n"
-                                              "radiance volume, and every lit surface gathers indirect light\n"
-                                              "from it. The volume is rebuilt only when geometry, materials\n"
-                                              "or lights change - moving the camera alone costs nothing.\n"
+                                              "voxel volume, lit there, and every lit surface gathers indirect\n"
+                                              "light from it (after VCTRenderer). Static geometry is voxelized\n"
+                                              "once; moving objects and lights refresh it at Update Rate.\n"
                                               "\n"
                                               "Works alongside baked lightmaps rather than replacing them:\n"
                                               "bakes are ordinary textures and are not counted as a separate\n"
@@ -811,27 +891,100 @@ void Engine::renderEnvironmentWindow() {
                         }
                     });
                     ImGui::BeginDisabled(!uiGiEnabled);
+                    drawSettingRow("Quality", [&] {
+                        // Presets only write the rows below; editing any of them afterwards
+                        // shows "Custom". Low is sized for R9 380 / RX 470 class cards.
+                        struct GiPreset { int resolution; int coneSteps; int bounces; float updateRate; int cones; };
+                        static const GiPreset presets[4] = {
+                            {64, 12, 1, 20.0f, 4},
+                            {128, 16, 2, 30.0f, 6},
+                            {192, 24, 2, 30.0f, 6},
+                            {256, 32, 3, 30.0f, 6},
+                        };
+                        int current = 4;
+                        for (int i = 0; i < 4; ++i) {
+                            if (presets[i].resolution == uiGiResolution && presets[i].coneSteps == uiGiConeSteps &&
+                                presets[i].bounces == uiGiBounces && presets[i].cones == uiGiDiffuseCones &&
+                                std::abs(presets[i].updateRate - uiGiUpdateRate) < 0.01f) {
+                                current = i;
+                            }
+                        }
+                        const char* labels[] = { "Low", "Medium", "High", "Ultra", "Custom" };
+                        if (ImGui::Combo("##GiQuality", &current, labels, 5) && current < 4) {
+                            uiGiResolution = presets[current].resolution;
+                            uiGiConeSteps = presets[current].coneSteps;
+                            uiGiBounces = presets[current].bounces;
+                            uiGiUpdateRate = presets[current].updateRate;
+                            uiGiDiffuseCones = presets[current].cones;
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Low: 64 voxels, 4 cones x 12 steps, 1 bounce - older GPUs.\n"
+                                              "Medium: 128 voxels, 6 cones x 16 steps, 2 bounces.\n"
+                                              "High: 192 voxels, 6 cones x 24 steps, 2 bounces.\n"
+                                              "Ultra: 256 voxels, 6 cones x 32 steps, 3 bounces.\n"
+                                              "All refresh moving things at 20-30 Hz.");
+                        }
+                    });
+                    drawSettingRow("View", [&] {
+                        const char* labels[] = { "Direct + Indirect + AO", "Direct + Indirect", "Direct Only",
+                                                 "Indirect Only", "Ambient Occlusion", "Upsample Fallback" };
+                        if (ImGui::Combo("##GiViewMode", &uiGiViewMode, labels, 6)) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("What the GI contributes, after VCTRenderer's modes. The\n"
+                                              "inspection views help find light leaks and AO problems;\n"
+                                              "leave it on the first for a real scene. Upsample Fallback\n"
+                                              "shows red where a pixel traced at full resolution because\n"
+                                              "the screen-space result did not match it (lots of red =\n"
+                                              "lower Upsample Sharpness).");
+                        }
+                    });
                     drawSettingRow("Intensity", [&] {
                         if (ImGui::SliderFloat("##GiIntensity", &uiGiIntensity, 0.0f, 4.0f, "%.2f")) {
                             applySkySettings();
                         }
                     });
                     drawSettingRow("Resolution", [&] {
-                        const char* giResLabels[] = { "32", "64", "128", "256" };
-                        const int giResValues[] = { 32, 64, 128, 256 };
-                        int index = 2;
-                        for (int i = 0; i < 4; ++i) {
-                            if (giResValues[i] == uiGiResolution) index = i;
+                        static const int giResValues[] = { 32, 64, 96, 128, 160, 192, 256, 320, 384, 512 };
+                        constexpr int kGiResCount = static_cast<int>(sizeof(giResValues) / sizeof(giResValues[0]));
+                        static char giResLabelStore[kGiResCount][48];
+                        static const char* giResLabels[kGiResCount];
+                        static int giResLabelBounces = -1;
+                        const bool withDirect = uiGiBounces > 1;
+                        if (giResLabelBounces != (withDirect ? 1 : 0)) {
+                            giResLabelBounces = withDirect ? 1 : 0;
+                            for (int i = 0; i < kGiResCount; ++i) {
+                                const double mb = static_cast<double>(
+                                    Renderer::estimateVoxelGIBytes(giResValues[i], withDirect)) / (1024.0 * 1024.0);
+                                if (mb >= 1024.0) {
+                                    std::snprintf(giResLabelStore[i], sizeof(giResLabelStore[i]), "%d  (~%.1f GB)",
+                                                  giResValues[i], mb / 1024.0);
+                                } else {
+                                    std::snprintf(giResLabelStore[i], sizeof(giResLabelStore[i]), "%d  (~%.0f MB)",
+                                                  giResValues[i], mb);
+                                }
+                                giResLabels[i] = giResLabelStore[i];
+                            }
                         }
-                        if (ImGui::Combo("##GiResolution", &index, giResLabels, 4)) {
-                            uiGiResolution = giResValues[std::clamp(index, 0, 3)];
+                        int index = 3;
+                        int bestDiff = 1 << 30;
+                        for (int i = 0; i < kGiResCount; ++i) {
+                            const int diff = std::abs(giResValues[i] - uiGiResolution);
+                            if (diff < bestDiff) { bestDiff = diff; index = i; }
+                        }
+                        if (ImGui::Combo("##GiResolution", &index, giResLabels, kGiResCount)) {
+                            uiGiResolution = giResValues[std::clamp(index, 0, kGiResCount - 1)];
                             applySkySettings();
                         }
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                            ImGui::SetTooltip("Voxels per axis. The volume is float, so memory is this cubed\n"
-                                              "times eight bytes plus a mip chain: 128 is about 21 MB and\n"
-                                              "256 about 150 MB. Raise it for finer contact between\n"
-                                              "surfaces, not for brightness.");
+                            ImGui::SetTooltip("Voxels per axis; the voxel size is Max Extent divided by this.\n"
+                                              "Smaller voxels mean less light leaking through thin walls and\n"
+                                              "tighter contact shadows. Video memory grows with the cube -\n"
+                                              "the figure beside each option. Lighting cost grows only with\n"
+                                              "the occupied voxels, so the volume itself is cheap to raise;\n"
+                                              "per-pixel cost is set by Cone Steps and Diffuse Cones.");
                         }
                     });
                     drawSettingRow("Max Extent", [&] {
@@ -840,9 +993,9 @@ void Engine::renderEnvironmentWindow() {
                             applySkySettings();
                         }
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                            ImGui::SetTooltip("The volume is centred on the scene and sized to fit it, up to\n"
-                                              "this. A scene larger than this is not covered at the edges -\n"
-                                              "raise it, or accept GI only through the middle.");
+                            ImGui::SetTooltip("Largest volume size in metres. Voxel size is this divided by\n"
+                                              "Resolution, so a smaller extent gives sharper GI. Past it,\n"
+                                              "the volume follows the camera.");
                         }
                     });
                     drawSettingRow("Bounces", [&] {
@@ -850,14 +1003,11 @@ void Engine::renderEnvironmentWindow() {
                             applySkySettings();
                         }
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                            ImGui::SetTooltip("How many times light is allowed to bounce. Each pass\n"
-                                              "rasterizes the scene again gathering from the previous\n"
-                                              "one, so a wall lit on bounce 1 becomes a light source\n"
-                                              "on bounce 2 - this is what fills a room lit only\n"
-                                              "through a window.\n"
-                                              "\n"
-                                              "Paid on rebuild, not per frame. Above 1 allocates a\n"
-                                              "second volume, doubling the memory above.");
+                            ImGui::SetTooltip("How many times light is allowed to bounce. Each extra\n"
+                                              "bounce is one compute pass inside the volume, so a wall\n"
+                                              "lit on bounce 1 becomes a light source on bounce 2 -\n"
+                                              "this is what fills a room lit only through a window.\n"
+                                              "Paid when the volume is re-lit, not per pixel.");
                         }
                     });
                     drawSettingRow("Cone Steps", [&] {
@@ -869,10 +1019,298 @@ void Engine::renderEnvironmentWindow() {
                                               "cost of GI; the volume bake is separate and far rarer.");
                         }
                     });
+                    drawSettingRow("Diffuse Cones", [&] {
+                        int coneIndex = uiGiDiffuseCones <= 4 ? 0 : 1;
+                        const char* labels[] = { "4 (faster)", "6 (smoother)" };
+                        if (ImGui::Combo("##GiDiffuseCones", &coneIndex, labels, 2)) {
+                            uiGiDiffuseCones = coneIndex == 0 ? 4 : 6;
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Cones traced per pixel for bounce light. This and Cone Steps\n"
+                                              "are the per-pixel cost of GI at your screen resolution.");
+                        }
+                    });
+                    drawSettingRow("Screen-Space Gather", [&] {
+                        const bool screenOk = renderer.voxelGIScreenSupportedPublic();
+                        ImGui::BeginDisabled(!screenOk);
+                        if (ImGui::Checkbox("##GiScreenSpace", &uiGiScreenSpace)) {
+                            applySkySettings();
+                        }
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+                            ImGui::SetTooltip("Trace the GI cones once per pixel of a depth/normal pre-pass\n"
+                                              "at Resolution Scale, then upsample with depth/normal-aware\n"
+                                              "filtering. Only visible surfaces are traced and overdraw no\n"
+                                              "longer multiplies the cost. Pixels the upsample cannot match\n"
+                                              "(silhouettes, cut-outs) trace at full resolution.%s",
+                                              screenOk ? "" : "\n\nNeeds 26 texture units; this GPU has fewer.");
+                        }
+                    });
+                    ImGui::BeginDisabled(!uiGiScreenSpace);
+                    drawSettingRow("Resolution Scale", [&] {
+                        float percent = uiGiScreenScale * 100.0f;
+                        if (ImGui::SliderFloat("##GiScreenScale", &percent, 25.0f, 100.0f, "%.0f%%")) {
+                            uiGiScreenScale = std::clamp(percent / 100.0f, 0.25f, 1.0f);
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Resolution of the GI trace relative to the view. 50%% traces a\n"
+                                              "quarter of the pixels; 25%% a sixteenth. Bounce light is soft,\n"
+                                              "so 50%% is usually indistinguishable from 100%%.");
+                        }
+                    });
+                    drawSettingRow("Upsample Sharpness", [&] {
+                        if (ImGui::SliderFloat("##GiUpsampleSharpness", &uiGiUpsampleSharpness, 0.1f, 4.0f, "%.2f")) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("How strictly the upsample keeps to the same surface. Higher\n"
+                                              "stops GI bleeding across depth edges but sends more edge\n"
+                                              "pixels to the full-resolution fallback.");
+                        }
+                    });
+                    ImGui::EndDisabled();
+                    drawSettingRow("Cull Off-screen Updates", [&] {
+                        if (ImGui::Checkbox("##GiCullOffscreen", &uiGiCullOffscreen)) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Moving objects and changing lights outside the view (plus\n"
+                                              "Cull Margin) do not trigger volume updates. They stay in the\n"
+                                              "volume - light from behind the camera still bounces into\n"
+                                              "view - and the next update brings them up to date.");
+                        }
+                    });
+                    ImGui::BeginDisabled(!uiGiCullOffscreen);
+                    drawSettingRow("Cull Margin", [&] {
+                        if (ImGui::DragFloat("##GiCullMargin", &uiGiCullMargin, 0.25f, 0.0f, 500.0f, "%.1f m")) {
+                            uiGiCullMargin = std::clamp(uiGiCullMargin, 0.0f, 500.0f);
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("How far outside the view changes still count. Raise it if\n"
+                                              "bounce light from just off-screen updates too late.");
+                        }
+                    });
+                    ImGui::EndDisabled();
+                    drawSettingRow("Volume", [&] {
+                        const char* labels[] = { "Fit Scene", "Follow Camera" };
+                        if (ImGui::Combo("##GiVolumeMode", &uiGiVolumeMode, labels, 2)) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Fit Scene: sized to the static scene, up to Max Extent; a\n"
+                                              "larger scene is covered around the camera instead.\n"
+                                              "Follow Camera: always a Max Extent volume around the camera,\n"
+                                              "for big levels. It moves in eighths of its size, and each\n"
+                                              "move re-voxelizes the static scene once.");
+                        }
+                    });
+                    drawSettingRow("Ambient Occlusion", [&] {
+                        if (ImGui::SliderFloat("##GiAoStrength", &uiGiAoStrength, 0.0f, 4.0f, "%.2f")) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Cone-traced occlusion applied to ambient and sky light.\n"
+                                              "Free: it comes out of the same cones as the bounce.");
+                        }
+                    });
+                    drawSettingRow("Reflections", [&] {
+                        if (ImGui::SliderFloat("##GiSpecular", &uiGiSpecular, 0.0f, 2.0f, "%.2f")) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Traces one more cone along the reflection for glossy\n"
+                                              "reflections of nearby lit geometry. 0 skips it entirely;\n"
+                                              "above 0 it costs about a third more per pixel.");
+                        }
+                    });
+                    drawSettingRow("Update Rate", [&] {
+                        if (ImGui::SliderFloat("##GiUpdateRate", &uiGiUpdateRate, 0.0f, 120.0f,
+                                               uiGiUpdateRate <= 0.0f ? "Every frame" : "%.0f Hz")) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("How often moving objects and changed lights refresh the\n"
+                                              "volume. Changes to static geometry always apply at once.");
+                        }
+                    });
+                    drawSettingRow("Dynamic Objects", [&] {
+                        if (ImGui::Checkbox("##GiDynamicObjects", &uiGiDynamicObjects)) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Moving, skinned and physics objects bounce light and cast\n"
+                                              "GI occlusion. Off: they only receive it.");
+                        }
+                    });
+                    drawSettingRow("Voxel Shadows", [&] {
+                        if (ImGui::Checkbox("##GiVoxelShadows", &uiGiVoxelShadows)) {
+                            applySkySettings();
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Lights without a shadow map are occluded by marching the\n"
+                                              "voxel grid, so they do not light the far side of walls in\n"
+                                              "the bounce. Costs only when the volume is re-lit.");
+                        }
+                    });
+                    drawSettingRow("GPU Update", [&] {
+                        const Renderer::VoxelGIStats giStats = renderer.voxelGIStats();
+                        if (giStats.gpuMs < 0.0) {
+                            ImGui::TextDisabled("-");
+                        } else {
+                            ImGui::Text("%.2f ms x %d/s  (%.0f MB)", giStats.gpuMs, giStats.updatesPerSecond,
+                                        static_cast<double>(giStats.vramBytes) / (1024.0 * 1024.0));
+                        }
+                    });
+                    drawSettingRow("GPU Per Frame", [&] {
+                        const Renderer::VoxelGIStats giStats = renderer.voxelGIStats();
+                        ImGui::Text("pre %.2f  trace %.2f  view %.2f ms",
+                                    std::max(0.0, giStats.prepassMs), std::max(0.0, giStats.traceMs),
+                                    std::max(0.0, giStats.viewMs));
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("GPU time of the screen-space GI pre-pass and cone trace, and of\n"
+                                              "the whole editor viewport / player view for comparison. The\n"
+                                              "full-resolution fallback trace runs inside the surface pass and\n"
+                                              "counts toward view only.");
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("GPU time of the last volume update (voxelize, light, mips,\n"
+                                              "bounces), how many ran in the last second, and the volume's\n"
+                                              "video memory. The per-pixel gather is not included.");
+                        }
+                    });
                     ImGui::EndDisabled();
                     ImGui::EndTable();
                 }
                 ImGui::EndDisabled();
+            }
+
+            drawSection("Baked GI");
+            if (beginSettingsTable("##EnvironmentBakedGiTable")) {
+                drawSettingRow("Use Baked GI", [&] {
+                    if (ImGui::Checkbox("##GiBakedEnabled", &uiGiBakedEnabled)) {
+                        applySkySettings();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Light invariable objects from a baked probe grid instead of the\n"
+                                          "live voxel GI. Works in the player and on Quest. Falls back to\n"
+                                          "the live behaviour when no valid bake is loaded.");
+                    }
+                });
+                drawSettingRow("Probe Spacing", [&] {
+                    if (ImGui::DragFloat("##GiBakeSpacing", &uiGiBakeProbeSpacing, 0.01f, 0.1f, 4.0f, "%.2f m")) {
+                        uiGiBakeProbeSpacing = std::clamp(uiGiBakeProbeSpacing, 0.1f, 4.0f);
+                        applySkySettings();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Distance between probes. Smaller is sharper and larger on disk.");
+                    }
+                });
+                drawSettingRow("Bake Resolution", [&] {
+                    const int resolutions[] = { 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512 };
+                    int index = 0;
+                    for (int i = 0; i < IM_ARRAYSIZE(resolutions); ++i) {
+                        if (resolutions[i] == uiGiBakeResolution) index = i;
+                    }
+                    char label[16];
+                    std::snprintf(label, sizeof(label), "%d", resolutions[index]);
+                    if (ImGui::BeginCombo("##GiBakeResolution", label)) {
+                        for (int i = 0; i < IM_ARRAYSIZE(resolutions); ++i) {
+                            std::snprintf(label, sizeof(label), "%d", resolutions[i]);
+                            if (ImGui::Selectable(label, i == index)) {
+                                uiGiBakeResolution = resolutions[i];
+                                applySkySettings();
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Voxel resolution used while baking (not at runtime).");
+                    }
+                });
+                drawSettingRow("Normal Offset", [&] {
+                    if (ImGui::SliderFloat("##GiBakeNormalOffset", &uiGiBakeNormalOffset, 0.0f, 1.0f, "%.2f")) {
+                        applySkySettings();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Runtime sample offset along the surface normal, as a fraction of\n"
+                                          "the probe spacing. Raise it to fix light leaking / darkening.");
+                    }
+                });
+                drawSettingRow("Baked Intensity", [&] {
+                    if (ImGui::SliderFloat("##GiBakedIntensity", &uiGiBakedIntensity, 0.0f, 4.0f, "%.2f")) {
+                        applySkySettings();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Multiplies GI Intensity for the bake only. 1 matches the live GI.");
+                    }
+                });
+                drawSettingRow("Baked AO Strength", [&] {
+                    if (ImGui::SliderFloat("##GiBakedAoStrength", &uiGiBakedAoStrength, 0.0f, 4.0f, "%.2f")) {
+                        applySkySettings();
+                    }
+                });
+                drawSettingRow("Bake", [&] {
+                    const bool canBake = renderer.giSupported();
+                    ImGui::BeginDisabled(!canBake);
+                    if (ImGui::Button("Bake GI")) {
+                        renderer.requestGIBake();
+                    }
+                    ImGui::EndDisabled();
+                    if (!canBake && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("Baking needs compute shaders: %s", renderer.giUnsupportedReason().c_str());
+                    } else if (canBake && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Bakes GI for objects marked Invariable into a probe grid, plus\n"
+                                          "Reflection Cast probes, and saves it next to the project.");
+                    }
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(uiGiBakePath.empty());
+                    if (ImGui::Button("Clear Bake")) {
+                        uiGiBakePath.clear();
+                        uiGiBakedEnabled = false;
+                        applySkySettings();
+                    }
+                    ImGui::EndDisabled();
+                });
+                drawSettingRow("Status", [&] {
+                    if (uiGiBakePath.empty()) {
+                        ImGui::TextDisabled("No bake");
+                    } else {
+                        std::error_code ec;
+                        const fs::path abs = projectManager.currentProject.projectPath / fs::path(uiGiBakePath);
+                        const bool exists = fs::exists(abs, ec);
+                        ImGui::TextWrapped("%s  [%s]", uiGiBakePath.c_str(), exists ? "Found" : "Missing");
+                    }
+                    const Renderer::BakedGIInfo bakeInfo = renderer.bakedGIInfo();
+                    if (bakeInfo.valid) {
+                        ImGui::Text("%dx%dx%d probes, %.1f MB, %d reflection(s)%s", bakeInfo.dims.x,
+                                    bakeInfo.dims.y, bakeInfo.dims.z,
+                                    static_cast<double>(bakeInfo.gpuBytes) / (1024.0 * 1024.0),
+                                    static_cast<int>(bakeInfo.reflections),
+                                    bakeInfo.hasDirect ? ", baked lights" : "");
+                        // Hashing walks the scene; a few times a second is plenty for a status line.
+                        static uint64_t cachedInputHash = 0;
+                        static int hashCountdown = 0;
+                        if (--hashCountdown <= 0) {
+                            cachedInputHash = renderer.giBakeInputHash(sceneObjects, skySettings);
+                            hashCountdown = 20;
+                        }
+                        if (cachedInputHash == bakeInfo.inputHash) {
+                            ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "Up to date");
+                        } else {
+                            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.3f, 1.0f),
+                                               "Stale: invariable objects, lights or bake settings changed");
+                        }
+                    } else if (!bakeInfo.error.empty() && !uiGiBakePath.empty()) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.4f, 0.4f, 1.0f), "Load failed: %s", bakeInfo.error.c_str());
+                    }
+                    if (!renderer.giBakeStatusText.empty()) {
+                        ImGui::TextWrapped("%s", renderer.giBakeStatusText.c_str());
+                    }
+                });
+                ImGui::EndTable();
             }
 
             drawSection("Screen Space Reflections");

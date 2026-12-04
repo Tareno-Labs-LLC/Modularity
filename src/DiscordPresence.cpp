@@ -226,6 +226,8 @@ private:
                 if (!result.Successful()) {
                     std::cerr << "[Discord] Rich Presence update failed: "
                               << result.ToString() << '\n';
+                } else {
+                    std::cerr << "[Discord] Rich Presence updated.\n";
                 }
             });
         lastSignature_ = signature;

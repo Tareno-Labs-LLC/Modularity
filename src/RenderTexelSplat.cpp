@@ -62,6 +62,82 @@ glm::vec3 SnapProbeOrigin(const glm::vec3& cameraPos, const glm::vec3& currentOr
     return origin;
 }
 
+// The camera view volume, for face and tile culling: its eight corners and its four side
+// planes (normalized, positive inside).
+struct SplatViewVolume {
+    glm::vec3 corners[8];
+    glm::vec4 sidePlanes[4];
+};
+
+// Whether the part of a face between face coordinates u0..u1 (along right) and v0..v1 (along
+// up), in the [-1, 1] range of the face's 90 degree view, can reach the camera view volume.
+// That part of the face is a pyramid from `origin`. Two separating tests, both conservative so
+// nothing on screen is ever dropped:
+//   * every view corner lies outside the same pyramid side, or
+//   * the whole pyramid (apex and its four edge rays) lies outside the same view side plane.
+// The first alone keeps faces the view only straddles (e.g. a camera pitched down sees the
+// forward and down faces, and its corners never sit fully past a side face's edge); the
+// second rejects those.
+bool ConeRectVisible(const SplatViewVolume& vol, const glm::vec3& origin, int face,
+                     float u0, float u1, float v0, float v1) {
+    const glm::vec3& F = kFaceForward[face];
+    const glm::vec3& U = kFaceUp[face];
+    const glm::vec3 R = glm::cross(F, U);
+    for (int plane = 0; plane < 4; ++plane) {
+        bool allOutside = true;
+        for (const glm::vec3& corner : vol.corners) {
+            const glm::vec3 d = corner - origin;
+            const float a = glm::dot(d, F);
+            float outside = 0.0f;
+            switch (plane) {
+                case 0: outside = glm::dot(d, R) - u1 * a; break;
+                case 1: outside = u0 * a - glm::dot(d, R); break;
+                case 2: outside = glm::dot(d, U) - v1 * a; break;
+                default: outside = v0 * a - glm::dot(d, U); break;
+            }
+            if (outside <= 0.0f) {
+                allOutside = false;
+                break;
+            }
+        }
+        if (allOutside) return false;
+    }
+    const glm::vec3 edges[4] = {F + R * u0 + U * v0, F + R * u1 + U * v0,
+                                F + R * u0 + U * v1, F + R * u1 + U * v1};
+    for (const glm::vec4& plane : vol.sidePlanes) {
+        const glm::vec3 n(plane);
+        // The eye probe's apex is the camera, which lies on every side plane.
+        if (glm::dot(n, origin) + plane.w > 1e-4f) continue;
+        bool allOutside = true;
+        for (const glm::vec3& e : edges) {
+            if (glm::dot(n, e) > 0.0f) {
+                allOutside = false;
+                break;
+            }
+        }
+        if (allOutside) return false;
+    }
+    return true;
+}
+
+// Bitmask of the cube faces around `origin` that can reach the view. `slope` > 1 widens each
+// face to cover quads that grow past their texel at a face border.
+uint32_t VisibleProbeFaces(const SplatViewVolume& vol, const glm::vec3& origin, float slope) {
+    uint32_t mask = 0;
+    for (int face = 0; face < kFacesPerProbe; ++face) {
+        if (ConeRectVisible(vol, origin, face, -slope, slope, -slope, slope)) {
+            mask |= 1u << face;
+        }
+    }
+    return mask;
+}
+
+constexpr uint32_t kAllFaces = (1u << kFacesPerProbe) - 1u;
+
+uint32_t ProbeFaceBits(uint32_t valid, int probe) {
+    return (valid >> (probe * kFacesPerProbe)) & kAllFaces;
+}
+
 } // namespace
 
 bool Renderer::ensureTexelSplatTargets(int resolution) {
@@ -104,6 +180,7 @@ bool Renderer::ensureTexelSplatTargets(int resolution) {
     st.gridValid = false;
     st.previousValid = false;
     st.transition = 1.0f;
+    st.faceValid = 0;
 
     glBindFramebuffer(GL_FRAMEBUFFER, st.fbo);
     glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, st.colorArray, 0, 0);
@@ -204,6 +281,7 @@ bool Renderer::renderTexelSplatScene(const Camera& camera,
         st.gridValid = true;
         st.previousValid = false;
         st.transition = 1.0f;
+        st.faceValid = 0;
         renderGrid = true;
     } else {
         const glm::vec3 wanted = SnapProbeOrigin(camera.position, st.gridOrigin, cell, true);
@@ -216,6 +294,8 @@ bool Renderer::renderTexelSplatScene(const Camera& camera,
                 st.transition = 0.0f;
             }
             st.gridOrigin = wanted;
+            // The slot now belongs to the new origin; none of its faces are current.
+            st.faceValid &= ~(kAllFaces << (st.gridSlot * kFacesPerProbe));
             renderGrid = true;
         } else if (++st.framesSinceGridRender >= static_cast<uint32_t>(std::max(cfg.updateInterval, 1))) {
             renderGrid = true;
@@ -226,14 +306,72 @@ bool Renderer::renderTexelSplatScene(const Camera& camera,
     const bool drawEye = cfg.eyeProbe &&
         (st.previousValid || glm::length(camera.position - st.gridOrigin) > 1e-3f);
 
+    const glm::mat4 view = camera.getViewMatrix();
+    const glm::mat4 projection = BuildCameraProjection(camera, width, height, fovDeg, nearPlane, farPlane);
+
+    // --- Face visibility ---------------------------------------------------------------
+    // With a normal field of view only two or three cube directions reach the screen. The
+    // rest are neither captured (each face is a full scene render) nor splatted. Sky texels
+    // are placed around the camera rather than the probe origin, so a face counts as visible
+    // when its cone from either point reaches the frustum.
+    SplatViewVolume viewVolume;
+    {
+        const glm::mat4 viewProj = projection * view;
+        const glm::mat4 invViewProj = glm::inverse(viewProj);
+        const glm::vec4 row0(viewProj[0][0], viewProj[1][0], viewProj[2][0], viewProj[3][0]);
+        const glm::vec4 row1(viewProj[0][1], viewProj[1][1], viewProj[2][1], viewProj[3][1]);
+        const glm::vec4 row3(viewProj[0][3], viewProj[1][3], viewProj[2][3], viewProj[3][3]);
+        const glm::vec4 sides[4] = {row3 + row0, row3 - row0, row3 + row1, row3 - row1};
+        for (int p = 0; p < 4; ++p) {
+            const float len = glm::length(glm::vec3(sides[p]));
+            viewVolume.sidePlanes[p] = len > 1e-8f ? sides[p] / len : glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+        int i = 0;
+        for (int z = 0; z <= 1; ++z)
+            for (int y = 0; y <= 1; ++y)
+                for (int x = 0; x <= 1; ++x) {
+                    const glm::vec4 p = invViewProj * glm::vec4(x ? 1.0f : -1.0f, y ? 1.0f : -1.0f,
+                                                                z ? 1.0f : -1.0f, 1.0f);
+                    viewVolume.corners[i++] = glm::vec3(p) / (std::fabs(p.w) > 1e-6f ? p.w : 1e-6f);
+                }
+    }
+    // Quads at a face border grow past their own cone: by up to ~1.35 texels normally, and by
+    // up to ~26 texels when silhouette bleed is on (no eye probe, see uBleed below).
+    const float marginTexels = drawEye ? 3.0f : 32.0f;
+    const float coneSlope = 1.0f + marginTexels / static_cast<float>(resolution);
+    const uint32_t eyeFaces = VisibleProbeFaces(viewVolume, camera.position, coneSlope);
+    auto probeFaces = [&](const glm::vec3& origin) {
+        return VisibleProbeFaces(viewVolume, origin, coneSlope) | eyeFaces;
+    };
+    const uint32_t gridFaces = probeFaces(st.gridOrigin);
+    const uint32_t previousFaces = st.previousValid
+        ? probeFaces(st.previousOrigin) & ProbeFaceBits(st.faceValid, 1 - st.gridSlot)
+        : 0u;
+
+    // Faces the grid probe has to capture this frame: all visible ones on an update tick,
+    // otherwise only visible faces that hold no current capture (just turned into view, or
+    // the origin just moved). Faces out of view lose their capture so they are refreshed the
+    // moment they come back.
+    const uint32_t gridValidBefore = ProbeFaceBits(st.faceValid, st.gridSlot);
+    const uint32_t gridCapture = renderGrid ? gridFaces : (gridFaces & ~gridValidBefore);
+    const uint32_t eyeCapture = drawEye ? eyeFaces : 0u;
+    {
+        const uint32_t gridShift = static_cast<uint32_t>(st.gridSlot * kFacesPerProbe);
+        const uint32_t eyeShift = static_cast<uint32_t>(kEyeProbe * kFacesPerProbe);
+        st.faceValid &= ~((kAllFaces << gridShift) | (kAllFaces << eyeShift));
+        st.faceValid |= ((gridValidBefore | gridCapture) & gridFaces) << gridShift;
+        st.faceValid |= eyeCapture << eyeShift;
+    }
+
     // --- Capture -----------------------------------------------------------------------
-    auto renderProbe = [&](int probe, const glm::vec3& origin) {
+    auto renderProbe = [&](int probe, const glm::vec3& origin, uint32_t faces) {
         glBindFramebuffer(GL_FRAMEBUFFER, st.fbo);
         glViewport(0, 0, resolution, resolution);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);
         for (int face = 0; face < kFacesPerProbe; ++face) {
+            if ((faces & (1u << face)) == 0) continue;
             const int layer = probe * kFacesPerProbe + face;
             glBindFramebuffer(GL_FRAMEBUFFER, st.fbo);
             glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, st.colorArray, 0, layer);
@@ -259,8 +397,14 @@ bool Renderer::renderTexelSplatScene(const Camera& camera,
         }
         texelSplatPass = TexelSplatPass::None;
     };
-    if (renderGrid) renderProbe(st.gridSlot, st.gridOrigin);
-    if (drawEye) renderProbe(kEyeProbe, camera.position);
+    {
+        MODU_PROFILE_SCOPE("Texel Splat Grid Capture", ProfilerSampleCategory::RenderDetail);
+        if (gridCapture) renderProbe(st.gridSlot, st.gridOrigin, gridCapture);
+    }
+    {
+        MODU_PROFILE_SCOPE("Texel Splat Eye Capture", ProfilerSampleCategory::RenderDetail);
+        if (eyeCapture) renderProbe(kEyeProbe, camera.position, eyeCapture);
+    }
 
     // --- Splat -------------------------------------------------------------------------
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(destFramebuffer));
@@ -279,9 +423,6 @@ bool Renderer::renderTexelSplatScene(const Camera& camera,
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
-
-    const glm::mat4 view = camera.getViewMatrix();
-    const glm::mat4 projection = BuildCameraProjection(camera, width, height, fovDeg, nearPlane, farPlane);
 
     splatShader->use();
     splatShader->setMat4("uViewProj", projection * view);
@@ -306,26 +447,75 @@ bool Renderer::renderTexelSplatScene(const Camera& camera,
     glBindTexture(GL_TEXTURE_2D_ARRAY, st.depthArray);
     glBindVertexArray(st.vao);
 
-    const GLsizei instances = static_cast<GLsizei>(kFacesPerProbe * resolution * resolution);
-    auto drawProbe = [&](int probe, const glm::vec3& origin, int role, float depthBias) {
+    splatShader->setFloat("uBlend", st.transition);
+    const GLsizei vertices = blockDepth > 0.0f ? 14 : 4;
+    // Visible faces are usually only partly on screen. Each face is split into tiles of
+    // kTileTexels; every row of tiles draws one rectangle spanning its on-screen tiles, so a
+    // face costs at most `tilesPerEdge` draws and texels far off screen are never instanced.
+    // The tiles use the same widened cones as the face test (`coneSlope - 1` of margin).
+    constexpr int kTileTexels = 32;
+    const int tilesPerEdge = std::max(1, std::min(16, resolution / kTileTexels));
+    const float tileMargin = coneSlope - 1.0f;
+    auto faceCoord = [&](int texel) { return static_cast<float>(texel) * 2.0f / static_cast<float>(resolution) - 1.0f; };
+    auto tileEdge = [&](int tile) { return tile * resolution / tilesPerEdge; };
+    // `crossfadeFaces` marks the faces drawn with the dither role; the rest are opaque.
+    // `skyFromCamera` also tests the cones from the camera, where sky texels are placed.
+    auto drawProbe = [&](int probe, const glm::vec3& origin, uint32_t faces, int role,
+                         uint32_t crossfadeFaces, float depthBias, bool skyFromCamera) {
+        if (faces == 0) return;
         splatShader->setVec3("uOrigin", origin);
         splatShader->setInt("uLayerBase", probe * kFacesPerProbe);
         splatShader->setFloat("uDepthBias", depthBias);
-        splatShader->setInt("uRole", role);
-        splatShader->setFloat("uBlend", st.transition);
-        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, blockDepth > 0.0f ? 14 : 4, instances);
-        recordDrawCall();
+        for (int face = 0; face < kFacesPerProbe; ++face) {
+            const uint32_t bit = 1u << face;
+            if ((faces & bit) == 0) continue;
+            splatShader->setInt("uFace", face);
+            splatShader->setInt("uRole", (crossfadeFaces & bit) ? role : 0);
+            for (int row = 0; row < tilesPerEdge; ++row) {
+                const int y0 = tileEdge(row);
+                const int y1 = tileEdge(row + 1);
+                const float v0 = faceCoord(y0) - tileMargin;
+                const float v1 = faceCoord(y1) + tileMargin;
+                int firstCol = -1;
+                int lastCol = -1;
+                for (int col = 0; col < tilesPerEdge; ++col) {
+                    const float u0 = faceCoord(tileEdge(col)) - tileMargin;
+                    const float u1 = faceCoord(tileEdge(col + 1)) + tileMargin;
+                    const bool visible =
+                        ConeRectVisible(viewVolume, origin, face, u0, u1, v0, v1) ||
+                        (skyFromCamera && ConeRectVisible(viewVolume, camera.position, face, u0, u1, v0, v1));
+                    if (!visible) continue;
+                    if (firstCol < 0) firstCol = col;
+                    lastCol = col;
+                }
+                if (firstCol < 0) continue;
+                const int x0 = tileEdge(firstCol);
+                const int x1 = tileEdge(lastCol + 1);
+                splatShader->setInt("uTileX", x0);
+                splatShader->setInt("uTileY", y0);
+                splatShader->setInt("uTileWidth", x1 - x0);
+                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, vertices,
+                                      static_cast<GLsizei>((x1 - x0) * (y1 - y0)));
+                recordDrawCall();
+            }
+        }
     };
     // Eye first and furthest back, then the fading-out probe, then the current grid probe.
-    if (drawEye) drawProbe(kEyeProbe, camera.position, 0, std::max(cfg.eyeProbeBias, 0.0f));
-    if (st.previousValid) drawProbe(1 - st.gridSlot, st.previousOrigin, 2, 0.0f);
-    drawProbe(st.gridSlot, st.gridOrigin, st.previousValid ? 1 : 0, 0.0f);
+    // A current face whose fading-out counterpart was never captured is drawn opaque, so the
+    // dither does not punch holes into it.
+    {
+        MODU_PROFILE_SCOPE("Texel Splat Draw", ProfilerSampleCategory::RenderDetail);
+        if (drawEye) drawProbe(kEyeProbe, camera.position, eyeFaces, 0, 0u, std::max(cfg.eyeProbeBias, 0.0f), false);
+        if (st.previousValid) drawProbe(1 - st.gridSlot, st.previousOrigin, previousFaces, 2, kAllFaces, 0.0f, true);
+        drawProbe(st.gridSlot, st.gridOrigin, gridFaces, 1, st.previousValid ? previousFaces : 0u, 0.0f, true);
+    }
 
     // --- 2.5D objects ------------------------------------------------------------------
     // Sprites were left out of the capture; draw them now at full resolution. The main view's
     // depth already holds the splatted scene, so they sort against it correctly. Their
     // materials are unlit, so no shadow maps are needed for this pass.
     if (cfg.excludeSprites) {
+        MODU_PROFILE_SCOPE("Texel Splat Sprites", ProfilerSampleCategory::RenderDetail);
         Camera spriteCamera = camera;
         spriteCamera.texelSplat.enabled = false;
         spriteCamera.renderShadows = false;

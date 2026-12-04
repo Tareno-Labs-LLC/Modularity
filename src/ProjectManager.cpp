@@ -459,8 +459,7 @@ bool Project::load(const fs::path& projectFilePath) {
             } else if (line.find("renderer=") == 0) {
                 rendererBackend = Modularity::GraphicsBackendFromString(value);
             } else if (key == "physicsBackend") {
-                if (value == "PhysX") physicsSettings.backend = PhysicsBackendType::PhysX;
-                else physicsSettings.backend = PhysicsBackendType::Jolt;
+                physicsSettings.backend = value.empty() ? std::string("Jolt") : value;
             } else if (line.find("physicsMassUnit=") == 0) {
                 physicsSettings.massUnit = ParseProjectMassUnit(value);
             } else if (line.find("physicsGlobalGravityScale=") == 0) {
@@ -469,6 +468,9 @@ bool Project::load(const fs::path& projectFilePath) {
                 physicsSettings.fixedTimestep = std::clamp(std::stof(value), 0.001f, 0.1f);
             } else if (key == "physicsSolverIterations") {
                 physicsSettings.solverIterations = std::clamp(std::stoi(value), 1, 64);
+            } else if (key == "physicsCollisionAccuracy") {
+                physicsSettings.collisionAccuracy =
+                    static_cast<PhysicsCollisionAccuracy>(std::clamp(std::stoi(value), 0, 2));
             } else if (key == "physicsEnable3D") {
                 physicsSettings.enable3DPhysics = ParseProjectBool(value);
             } else if (key == "physicsEnable2D") {
@@ -538,6 +540,8 @@ bool Project::load(const fs::path& projectFilePath) {
                 graphicsSettings.shadowLodDistance = std::max(0.0f, std::stof(value));
             } else if (key == "graphicsShadowContactHardening") {
                 graphicsSettings.shadowContactHardening = ParseProjectBool(value);
+            } else if (key == "graphicsMissingMaterialPlaceholder") {
+                graphicsSettings.missingMaterialPlaceholder = ParseProjectBool(value);
             } else if (key == "graphicsMaxTextureSize") {
                 const int parsed = std::stoi(value);
                 graphicsSettings.maxTextureSize = (parsed <= 0) ? 0 : std::clamp(parsed, 64, 16384);
@@ -784,11 +788,12 @@ void Project::saveProjectFile() const {
     file << "lastScene=" << currentSceneName << "\n";
     file << "pipeline=" << SerializeProjectPipeline(pipeline) << "\n";
     file << "renderer=" << Modularity::ToString(rendererBackend) << "\n";
-    file << "physicsBackend=" << PhysicsBackendLabel(physicsSettings.backend) << "\n";
+    file << "physicsBackend=" << (physicsSettings.backend.empty() ? std::string("Jolt") : physicsSettings.backend) << "\n";
     file << "physicsMassUnit=" << SerializeProjectMassUnit(physicsSettings.massUnit) << "\n";
     file << "physicsGlobalGravityScale=" << std::max(0.0f, physicsSettings.globalGravityScale) << "\n";
     file << "physicsFixedTimestep=" << std::clamp(physicsSettings.fixedTimestep, 0.001f, 0.1f) << "\n";
     file << "physicsSolverIterations=" << std::clamp(physicsSettings.solverIterations, 1, 64) << "\n";
+    file << "physicsCollisionAccuracy=" << std::clamp(static_cast<int>(physicsSettings.collisionAccuracy), 0, 2) << "\n";
     file << "physicsEnable3D=" << (physicsSettings.enable3DPhysics ? 1 : 0) << "\n";
     file << "physicsEnable2D=" << (physicsSettings.enable2DPhysics ? 1 : 0) << "\n";
     file << "physicsDefaultRaycastDistance=" << std::max(0.01f, physicsSettings.defaultRaycastDistance) << "\n";
@@ -823,6 +828,7 @@ void Project::saveProjectFile() const {
     file << "graphicsColorResolution=" << static_cast<int>(graphicsSettings.colorResolution) << "\n";
     file << "graphicsDefaultTextureFormat=" << (graphicsSettings.defaultTextureFormat.empty() ? "Auto" : graphicsSettings.defaultTextureFormat) << "\n";
     file << "graphicsMaxTextureSize=" << graphicsSettings.maxTextureSize << "\n";
+    file << "graphicsMissingMaterialPlaceholder=" << (graphicsSettings.missingMaterialPlaceholder ? 1 : 0) << "\n";
     file << "graphicsCanvas3DAutoResolution=" << (graphicsSettings.canvas3DAutoResolution ? 1 : 0) << "\n";
     file << "graphicsCanvas3DMaxResolution=" << graphicsSettings.canvas3DMaxResolution << "\n";
     file << "graphicsOptimizationStrategy=" << static_cast<int>(graphicsSettings.optimizationStrategy) << "\n";
@@ -1324,6 +1330,26 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
         file << "skyboxGiMaxExtent=" << skyboxSettings.giMaxExtent << "\n";
         file << "skyboxGiConeSteps=" << skyboxSettings.giConeSteps << "\n";
         file << "skyboxGiBounces=" << skyboxSettings.giBounces << "\n";
+        file << "skyboxGiVolumeMode=" << skyboxSettings.giVolumeMode << "\n";
+        file << "skyboxGiAoStrength=" << skyboxSettings.giAoStrength << "\n";
+        file << "skyboxGiSpecular=" << skyboxSettings.giSpecular << "\n";
+        file << "skyboxGiUpdateRate=" << skyboxSettings.giUpdateRate << "\n";
+        file << "skyboxGiDynamicObjects=" << (skyboxSettings.giDynamicObjects ? 1 : 0) << "\n";
+        file << "skyboxGiVoxelShadows=" << (skyboxSettings.giVoxelShadows ? 1 : 0) << "\n";
+        file << "skyboxGiViewMode=" << skyboxSettings.giViewMode << "\n";
+        file << "skyboxGiDiffuseCones=" << skyboxSettings.giDiffuseCones << "\n";
+        file << "skyboxGiScreenSpace=" << (skyboxSettings.giScreenSpace ? 1 : 0) << "\n";
+        file << "skyboxGiScreenScale=" << skyboxSettings.giScreenScale << "\n";
+        file << "skyboxGiUpsampleSharpness=" << skyboxSettings.giUpsampleSharpness << "\n";
+        file << "skyboxGiCullOffscreen=" << (skyboxSettings.giCullOffscreen ? 1 : 0) << "\n";
+        file << "skyboxGiCullMargin=" << skyboxSettings.giCullMargin << "\n";
+        if (skyboxSettings.giBakedEnabled) file << "skyboxGiBakedEnabled=1\n";
+        if (!skyboxSettings.giBakePath.empty()) file << "skyboxGiBakePath=" << skyboxSettings.giBakePath << "\n";
+        if (skyboxSettings.giBakeProbeSpacing != 0.5f) file << "skyboxGiBakeProbeSpacing=" << skyboxSettings.giBakeProbeSpacing << "\n";
+        if (skyboxSettings.giBakeResolution != 256) file << "skyboxGiBakeResolution=" << skyboxSettings.giBakeResolution << "\n";
+        if (skyboxSettings.giBakeNormalOffset != 0.35f) file << "skyboxGiBakeNormalOffset=" << skyboxSettings.giBakeNormalOffset << "\n";
+        if (skyboxSettings.giBakedIntensity != 1.0f) file << "skyboxGiBakedIntensity=" << skyboxSettings.giBakedIntensity << "\n";
+        if (skyboxSettings.giBakedAoStrength != 1.0f) file << "skyboxGiBakedAoStrength=" << skyboxSettings.giBakedAoStrength << "\n";
         file << "skyboxSunTexture=" << skyboxSettings.sunTexturePath << "\n";
         file << "skyboxMoonTexture=" << skyboxSettings.moonTexturePath << "\n";
         file << "skyboxScrollTexture=" << skyboxSettings.scrollingTexturePath << "\n";
@@ -1547,6 +1573,8 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "audioCustomMidDistance=" << obj.audioSource.customMidDistance << "\n";
                 file << "audioCustomMidGain=" << obj.audioSource.customMidGain << "\n";
                 file << "audioCustomEndGain=" << obj.audioSource.customEndGain << "\n";
+                file << "audioReverbZoneMix=" << obj.audioSource.reverbZoneMix << "\n";
+                file << "audioBypassReverbZones=" << (obj.audioSource.bypassReverbZones ? 1 : 0) << "\n";
             }
             file << "hasAudioFX=" << (obj.hasAudioFX ? 1 : 0) << "\n";
             if (obj.hasAudioFX) {
@@ -1654,6 +1682,29 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "reverbRoomRolloffFactor=" << obj.reverbZone.roomRolloffFactor << "\n";
                 file << "reverbDiffusion=" << obj.reverbZone.diffusion << "\n";
                 file << "reverbDensity=" << obj.reverbZone.density << "\n";
+                // Environmental reverb. "reverbFormat" is the explicit migration marker: files
+                // without it predate this mode and load as legacy zones (see LoadLegacySceneStream).
+                const ReverbZoneComponent& rz = obj.reverbZone;
+                file << "reverbFormat=" << static_cast<int>(ReverbZoneComponent::kCurrentFormatVersion) << "\n";
+                file << "reverbLegacy=" << (rz.legacyMode ? 1 : 0) << "\n";
+                file << "reverbEnvPreset=" << static_cast<int>(rz.environmentPreset) << "\n";
+                file << "reverbPriority=" << rz.priority << "\n";
+                file << "reverbTransitionTime=" << rz.transitionTime << "\n";
+                file << "reverbExteriorLevel=" << rz.exteriorLevel << "\n";
+                file << "reverbExteriorDistance=" << rz.exteriorDistance << "\n";
+                file << "reverbEnvRoomSize=" << rz.environment.roomSize << "\n";
+                file << "reverbEnvDecayTime=" << rz.environment.decayTime << "\n";
+                file << "reverbEnvPreDelay=" << rz.environment.preDelayMs << "\n";
+                file << "reverbEnvReflectionsLevel=" << rz.environment.reflectionsLevelDb << "\n";
+                file << "reverbEnvReflectionDensity=" << rz.environment.reflectionDensity << "\n";
+                file << "reverbEnvLateLevel=" << rz.environment.lateLevelDb << "\n";
+                file << "reverbEnvDiffusion=" << rz.environment.diffusion << "\n";
+                file << "reverbEnvHFDamping=" << rz.environment.hfDamping << "\n";
+                file << "reverbEnvHFCrossover=" << rz.environment.hfCrossoverHz << "\n";
+                file << "reverbEnvLFDamping=" << rz.environment.lfDamping << "\n";
+                file << "reverbEnvLFCrossover=" << rz.environment.lfCrossoverHz << "\n";
+                file << "reverbEnvWetLevel=" << rz.environment.wetLevelDb << "\n";
+                file << "reverbEnvStereoWidth=" << rz.environment.stereoWidth << "\n";
             }
             file << "hasXROrigin=" << (obj.hasXROrigin ? 1 : 0) << "\n";
             if (obj.hasXROrigin) {
@@ -1996,6 +2047,9 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
             file << "lightShadowOpacityFadeIn=" << obj.light.shadowOpacityFadeIn << "\n";
             file << "lightShadowOpacityFadeOut=" << obj.light.shadowOpacityFadeOut << "\n";
             file << "lightEnabled=" << (obj.light.enabled ? 1 : 0) << "\n";
+            if (obj.light.bakeMode != LightBakeMode::Mixed) {
+                file << "lightBakeMode=" << static_cast<int>(obj.light.bakeMode) << "\n";
+            }
             if (obj.hasInstancer) {
                 const InstancerComponent& inst = obj.instancer;
                 file << "hasInstancer=1\n";
@@ -2101,6 +2155,7 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "reflectionCastBlend=" << obj.reflectionCast.blendDistance << "\n";
                 file << "reflectionCastIntensity=" << obj.reflectionCast.intensity << "\n";
                 file << "reflectionCastResolution=" << obj.reflectionCast.resolution << "\n";
+                if (obj.reflectionCast.boxProjection) file << "reflectionCastBoxProjection=1\n";
             }
             if (obj.hasLight2D) {
                 file << "light2dEnabled=" << (obj.light2D.enabled ? 1 : 0) << "\n";
@@ -3095,6 +3150,8 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"audioCustomMidDistance", +[](SceneObject& obj, const std::string& value) { obj.audioSource.customMidDistance = std::stof(value); }},
         {"audioCustomMidGain", +[](SceneObject& obj, const std::string& value) { obj.audioSource.customMidGain = std::stof(value); }},
         {"audioCustomEndGain", +[](SceneObject& obj, const std::string& value) { obj.audioSource.customEndGain = std::stof(value); }},
+        {"audioReverbZoneMix", +[](SceneObject& obj, const std::string& value) { obj.audioSource.reverbZoneMix = std::stof(value); }},
+        {"audioBypassReverbZones", +[](SceneObject& obj, const std::string& value) { obj.audioSource.bypassReverbZones = std::stoi(value) != 0; }},
         {"hasAudioFX", +[](SceneObject& obj, const std::string& value) { obj.hasAudioFX = std::stoi(value) != 0; }},
         {"afxEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasAudioFX = true; obj.audioFX.enabled = std::stoi(value) != 0; }},
         {"afxGlobal", +[](SceneObject& obj, const std::string& value) { obj.hasAudioFX = true; obj.audioFX.global = std::stoi(value) != 0; }},
@@ -3200,6 +3257,30 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"reverbRoomRolloffFactor", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.roomRolloffFactor = std::stof(value); }},
         {"reverbDiffusion", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.diffusion = std::stof(value); }},
         {"reverbDensity", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.density = std::stof(value); }},
+        {"reverbFormat", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.formatVersion = std::stoi(value); }},
+        {"reverbLegacy", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.legacyMode = std::stoi(value) != 0; }},
+        {"reverbEnvPreset", +[](SceneObject& obj, const std::string& value) {
+            const int preset = std::stoi(value);
+            obj.reverbZone.environmentPreset = (preset >= 0 && preset <= static_cast<int>(ReverbEnvironmentPreset::Custom))
+                ? static_cast<ReverbEnvironmentPreset>(preset) : ReverbEnvironmentPreset::Custom;
+        }},
+        {"reverbPriority", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.priority = std::stoi(value); }},
+        {"reverbTransitionTime", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.transitionTime = std::stof(value); }},
+        {"reverbExteriorLevel", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.exteriorLevel = std::stof(value); }},
+        {"reverbExteriorDistance", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.exteriorDistance = std::stof(value); }},
+        {"reverbEnvRoomSize", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.roomSize = std::stof(value); }},
+        {"reverbEnvDecayTime", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.decayTime = std::stof(value); }},
+        {"reverbEnvPreDelay", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.preDelayMs = std::stof(value); }},
+        {"reverbEnvReflectionsLevel", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.reflectionsLevelDb = std::stof(value); }},
+        {"reverbEnvReflectionDensity", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.reflectionDensity = std::stof(value); }},
+        {"reverbEnvLateLevel", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.lateLevelDb = std::stof(value); }},
+        {"reverbEnvDiffusion", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.diffusion = std::stof(value); }},
+        {"reverbEnvHFDamping", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.hfDamping = std::stof(value); }},
+        {"reverbEnvHFCrossover", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.hfCrossoverHz = std::stof(value); }},
+        {"reverbEnvLFDamping", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.lfDamping = std::stof(value); }},
+        {"reverbEnvLFCrossover", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.lfCrossoverHz = std::stof(value); }},
+        {"reverbEnvWetLevel", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.wetLevelDb = std::stof(value); }},
+        {"reverbEnvStereoWidth", +[](SceneObject& obj, const std::string& value) { obj.reverbZone.environment.stereoWidth = std::stof(value); }},
         {"hasGroundBakedType", +[](SceneObject& obj, const std::string& value) { obj.hasGroundBakedType = std::stoi(value) != 0; }},
         {"groundBakedEnabled", +[](SceneObject& obj, const std::string& value) { obj.groundBakedType.enabled = std::stoi(value) != 0; }},
         {"groundBakedInclude", +[](SceneObject& obj, const std::string& value) { obj.groundBakedType.includeInBake = std::stoi(value) != 0; }},
@@ -3522,6 +3603,7 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"lightShadowOpacityFadeIn", +[](SceneObject& obj, const std::string& value) { obj.light.shadowOpacityFadeIn = std::stof(value); }},
         {"lightShadowOpacityFadeOut", +[](SceneObject& obj, const std::string& value) { obj.light.shadowOpacityFadeOut = std::stof(value); }},
         {"lightEnabled", +[](SceneObject& obj, const std::string& value) { obj.light.enabled = (std::stoi(value) != 0); }},
+        {"lightBakeMode", +[](SceneObject& obj, const std::string& value) { obj.light.bakeMode = static_cast<LightBakeMode>(std::clamp(std::stoi(value), 0, 2)); }},
         {"reflectionCastEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.enabled = std::stoi(value) != 0; }},
         {"reflectionCastUpdateMode", +[](SceneObject& obj, const std::string& value) {
              obj.hasReflectionCast = true;
@@ -3533,6 +3615,7 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"reflectionCastBlend", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.blendDistance = std::max(0.0f, std::stof(value)); }},
         {"reflectionCastIntensity", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.intensity = std::clamp(std::stof(value), 0.0f, 2.0f); }},
         {"reflectionCastResolution", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.resolution = std::clamp(std::stoi(value), 32, 1024); }},
+        {"reflectionCastBoxProjection", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.boxProjection = std::stoi(value) != 0; }},
         {"hasTerrain", +[](SceneObject& obj, const std::string& value) { obj.hasTerrain = std::stoi(value) != 0; }},
         {"hasInstancer", +[](SceneObject& obj, const std::string& value) { obj.hasInstancer = std::stoi(value) != 0; }},
         {"instancerEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasInstancer = true; obj.instancer.enabled = std::stoi(value) != 0; }},
@@ -4102,6 +4185,9 @@ bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
             if (line == "[Object]") {
                 objects.push_back(SceneObject("", ObjectType::Empty, 0));
                 currentObj = &objects.back();
+                // Loaded data has no reverb format until a "reverbFormat" key says otherwise
+                // (resolved after parsing, so key order does not matter).
+                currentObj->reverbZone.formatVersion = ReverbZoneComponent::kFormatLegacyOnly;
                 continue;
             }
 
@@ -4270,13 +4356,53 @@ bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
             } else if (key == "skyboxGiIntensity") {
                 sceneSkyboxSettings.giIntensity = std::max(0.0f, std::stof(value));
             } else if (key == "skyboxGiResolution") {
-                sceneSkyboxSettings.giResolution = std::clamp(std::stoi(value), 32, 256);
+                sceneSkyboxSettings.giResolution = std::clamp(std::stoi(value), 32, 512);
             } else if (key == "skyboxGiMaxExtent") {
                 sceneSkyboxSettings.giMaxExtent = std::max(1.0f, std::stof(value));
             } else if (key == "skyboxGiConeSteps") {
                 sceneSkyboxSettings.giConeSteps = std::clamp(std::stoi(value), 4, 64);
             } else if (key == "skyboxGiBounces") {
                 sceneSkyboxSettings.giBounces = std::clamp(std::stoi(value), 1, 4);
+            } else if (key == "skyboxGiVolumeMode") {
+                sceneSkyboxSettings.giVolumeMode = std::clamp(std::stoi(value), 0, 1);
+            } else if (key == "skyboxGiAoStrength") {
+                sceneSkyboxSettings.giAoStrength = std::clamp(std::stof(value), 0.0f, 4.0f);
+            } else if (key == "skyboxGiSpecular") {
+                sceneSkyboxSettings.giSpecular = std::clamp(std::stof(value), 0.0f, 4.0f);
+            } else if (key == "skyboxGiUpdateRate") {
+                sceneSkyboxSettings.giUpdateRate = std::clamp(std::stof(value), 0.0f, 240.0f);
+            } else if (key == "skyboxGiDynamicObjects") {
+                sceneSkyboxSettings.giDynamicObjects = std::stoi(value) != 0;
+            } else if (key == "skyboxGiVoxelShadows") {
+                sceneSkyboxSettings.giVoxelShadows = std::stoi(value) != 0;
+            } else if (key == "skyboxGiViewMode") {
+                sceneSkyboxSettings.giViewMode = std::clamp(std::stoi(value), 0, 5);
+            } else if (key == "skyboxGiDiffuseCones") {
+                sceneSkyboxSettings.giDiffuseCones = std::stoi(value) <= 4 ? 4 : 6;
+            } else if (key == "skyboxGiScreenSpace") {
+                sceneSkyboxSettings.giScreenSpace = std::stoi(value) != 0;
+            } else if (key == "skyboxGiScreenScale") {
+                sceneSkyboxSettings.giScreenScale = std::clamp(std::stof(value), 0.25f, 1.0f);
+            } else if (key == "skyboxGiUpsampleSharpness") {
+                sceneSkyboxSettings.giUpsampleSharpness = std::clamp(std::stof(value), 0.05f, 8.0f);
+            } else if (key == "skyboxGiCullOffscreen") {
+                sceneSkyboxSettings.giCullOffscreen = std::stoi(value) != 0;
+            } else if (key == "skyboxGiCullMargin") {
+                sceneSkyboxSettings.giCullMargin = std::clamp(std::stof(value), 0.0f, 500.0f);
+            } else if (key == "skyboxGiBakedEnabled") {
+                sceneSkyboxSettings.giBakedEnabled = std::stoi(value) != 0;
+            } else if (key == "skyboxGiBakePath") {
+                sceneSkyboxSettings.giBakePath = value;
+            } else if (key == "skyboxGiBakeProbeSpacing") {
+                sceneSkyboxSettings.giBakeProbeSpacing = std::clamp(std::stof(value), 0.1f, 4.0f);
+            } else if (key == "skyboxGiBakeResolution") {
+                sceneSkyboxSettings.giBakeResolution = std::clamp((std::stoi(value) + 16) / 32 * 32, 64, 512);
+            } else if (key == "skyboxGiBakeNormalOffset") {
+                sceneSkyboxSettings.giBakeNormalOffset = std::clamp(std::stof(value), 0.0f, 1.0f);
+            } else if (key == "skyboxGiBakedIntensity") {
+                sceneSkyboxSettings.giBakedIntensity = std::max(0.0f, std::stof(value));
+            } else if (key == "skyboxGiBakedAoStrength") {
+                sceneSkyboxSettings.giBakedAoStrength = std::clamp(std::stof(value), 0.0f, 4.0f);
             } else if (key == "skyboxSunTexture") {
                 sceneSkyboxSettings.sunTexturePath = value;
             } else if (key == "skyboxMoonTexture") {
@@ -4546,6 +4672,20 @@ bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
                 if (!TerrainRuntime::LoadSidecar(obj.terrain, &terrainError)) {
                     std::cerr << "[Terrain] '" << obj.name << "': " << terrainError << " (using a flat terrain)\n";
                 }
+            }
+            if (obj.hasReverbZone) {
+                // Reverb Zone migration: a zone saved before environmental reverb existed has no
+                // "reverbFormat" key. Keep its original per-listener sound by enabling Legacy
+                // mode; its legacy parameters are untouched and the environmental ones keep
+                // their (Medium Room) defaults for when the user switches it off.
+                if (obj.reverbZone.formatVersion < ReverbZoneComponent::kFormatEnvironmental) {
+                    obj.reverbZone.legacyMode = true;
+                }
+                obj.reverbZone.formatVersion = ReverbZoneComponent::kCurrentFormatVersion;
+            } else {
+                // No zone on this object: drop the load-time marker so a zone added later in
+                // the editor starts as a fresh (environmental) component.
+                obj.reverbZone = ReverbZoneComponent{};
             }
             EnsureInspectorComponentMetadata(obj);
             if (!obj.hasAnimation) {

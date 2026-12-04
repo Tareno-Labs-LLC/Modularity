@@ -10,7 +10,7 @@ how to actually build an installable `.apk` from the command line.
 ./build.sh --Android                          # bare player APK (boots to no-project state)
 ./build.sh --Android --project=Game.modu      # your game, packaged into an APK
 ./build.sh --Android --project=Game.modu -o ~/Game.apk --debug
-./build.sh --Android --editor -o ~/Modularity.apk
+./build.sh --Android --editor -o ~/Projects/Modularity.apk
 ```
 
 On Windows, install the command-line SDK/NDK once, then use the same exporter:

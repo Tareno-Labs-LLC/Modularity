@@ -15,9 +15,12 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as package:
         package.write(source / "Manifest.modu", "Manifest.modu")
-        for name in ("README.md", "requirements.txt", "codex_plugin.py", "index.html"):
-            relative = Path("Editor") / "Codex Plugin" / name
-            package.write(source / relative, relative.as_posix())
+        plugin = source / "Editor" / "Codex Plugin"
+        files = [path for path in sorted(plugin.rglob("*"))
+                 if path.is_file() and path.suffix in {".md", ".txt", ".py", ".html", ".js", ".css"}
+                 and "__pycache__" not in path.parts]
+        for path in files:
+            package.write(path, path.relative_to(source).as_posix())
     print(output)
 
 

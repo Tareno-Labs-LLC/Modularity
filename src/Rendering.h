@@ -6,6 +6,7 @@
 #include "../include/Shaders/Shader.h"
 #include "../include/Textures/Texture.h"
 #include "../include/Skybox/Skybox.h"
+#include "GIBakeFile.h"
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
@@ -378,17 +379,185 @@ private:
         int height = 0;
     };
     SurfaceBufferTarget surfaceTarget;
-    struct VoxelVolume {
-        unsigned int texture[2] = {0, 0};
-        unsigned int fbo = 0;
+    // Voxel cone traced GI (RenderVoxelGI.cpp), after jose-villegas/VCTRenderer.
+    struct VoxelGILight {
+        int type = 0;
+        glm::vec3 dir = glm::vec3(0.0f, -1.0f, 0.0f);
+        glm::vec3 pos = glm::vec3(0.0f);
+        glm::vec3 color = glm::vec3(1.0f);
+        float intensity = 0.0f;
+        float range = 0.0f;
+        float inner = 0.0f;
+        float outer = 0.0f;
+        int shadowMapIndex = -1;
+        int shadowKind = 0;
+        float shadowBias = 0.0f;
+        float shadowFar = 0.0f;
+        glm::mat4 shadowMatrix = glm::mat4(1.0f);
+    };
+    struct VoxelGIDraw {
+        const SceneObject* obj = nullptr;
+        Mesh* mesh = nullptr;
+        glm::mat4 model = glm::mat4(1.0f);
+    };
+    struct VoxelGIMotion {
+        uint64_t hash = 0;
+        uint64_t lastChangeFrame = 0;
+        uint64_t lastSeenFrame = 0;
+    };
+    struct VoxelGIState {
+        unsigned int albedo = 0;     // r32ui, packed RGBA8 running average (gamma albedo)
+        unsigned int normal = 0;     // r32ui, packed RGBA8 running average (encoded normal)
+        unsigned int emission = 0;   // r32ui, packed RGBA8 running average (sqrt-encoded)
+        unsigned int flags = 0;      // r8ui, 1 = written by the static pass
+        unsigned int direct = 0;     // rgba16f, injected direct light (only with bounces)
+        unsigned int radiance = 0;   // rgba16f, what surfaces gather (unit 16)
+        unsigned int aniso = 0;      // rgba16f atlas of six-direction mips (unit 23)
+        unsigned int fbo = 0;        // attachment-less, for the voxelization raster
+        unsigned int coarse = 0;     // r8ui, res/4: any voxel occupied in that 4^3 cell
+        unsigned int brickLights = 0;// r32ui, res/16: bit i = light i can reach that brick
+        unsigned int voxelList = 0;  // SSBO: indirect dispatch args, count, packed occupied voxels
+        unsigned int lightBuffer = 0;// SSBO: GiLight[32]
+        unsigned int listCapacity = 0;
+        unsigned int dynamicList = 0;   // SSBO like voxelList, moving objects' voxels only
+        unsigned int dynamicCapacity = 0;
+        // Voxel box the moving objects occupied at the last update; a dynamic update
+        // clears and rebuilds the union of that and their new box.
+        glm::ivec3 prevDynamicLo = glm::ivec3(0);
+        glm::ivec3 prevDynamicHi = glm::ivec3(0);
+        bool prevDynamicValid = false;
+        int coarseResolution = 0;
+        int bricksPerAxis = 0;
         int resolution = 0;
-        int allocated = 0;
-        int resultIndex = 0;
+        int anisoLevels = 0;
+        size_t vramBytes = 0;
+        std::vector<uint32_t> brickScratch;
+        // GPU time of an update, read back two updates later so it never stalls.
+        unsigned int timerQueries[4] = {0, 0, 0, 0};
+        bool timerPending[2] = {false, false};
+        int timerSlot = 0;
+        double lastGpuMs = -1.0;
+        int updatesInWindow = 0;
+        int updatesPerSecond = 0;
+        double rateWindowStart = -1.0;
+        bool hasDirect = false;
+        bool hasAniso = false;
         glm::vec3 boundsMin = glm::vec3(0.0f);
         float extent = 0.0f;
         bool hasData = false;
+        uint64_t staticSignature = 0;
+        uint64_t dynamicSignature = 0;
+        uint64_t lightSignature = 0;
+        bool lightingPending = false;
+        uint64_t updatedFrame = ~0ull;
+        double lastPrimaryTime = 0.0;
+        bool hasPrimaryFrame = false;
+        double lastLightingTime = -1.0;
+        glm::vec3 focus = glm::vec3(0.0f);   // camera of the view that drives the volume
+        std::unordered_map<int, VoxelGIMotion> motion;
+        std::vector<VoxelGIDraw> staticDraws;
+        std::vector<VoxelGIDraw> dynamicDraws;
+        std::vector<VoxelGILight> lights;
+        unsigned int clearProgram = 0;
+        unsigned int compactProgram = 0;
+        unsigned int injectProgram = 0;
+        unsigned int mipBaseProgram = 0;
+        unsigned int mipVolumeProgram = 0;
+        unsigned int bounceProgram = 0;
+        bool programsTried = false;
+        std::string programError;
+        // Set by the GI bake while it drives the volume: invariable objects only, all static,
+        // placed at center/extent at the given resolution, always a full rebuild.
+        struct BakeOverride {
+            bool active = false;
+            glm::vec3 center = glm::vec3(0.0f);
+            float extent = 0.0f;
+            int resolution = 0;
+        } bake;
+        unsigned int probeBakeProgram = 0;
+        bool probeBakeTried = false;
     };
-    VoxelVolume voxelVolume;
+    VoxelGIState voxelGI;
+    // Baked GI (probe grid + baked reflection captures, see GIBakeFile.h). Runtime-safe:
+    // sampled by frag.glsl on desktop GL and GLES alike; produced by RenderGIBake.cpp.
+    struct BakedGIState {
+        unsigned int gridTex = 0;       // RGBA16F 3D: (dims.x, dims.y, dims.z * slabs)
+        glm::vec3 origin = glm::vec3(0.0f);
+        float spacing = 0.5f;
+        glm::ivec3 dims = glm::ivec3(0);
+        bool hasDirect = false;
+        bool valid = false;
+        std::string loadedPath;         // giBakePath the texture came from ("" = installed in memory)
+        std::string failedPath;         // last path that failed to load (not retried)
+        bool installedFromMemory = false;
+        uint64_t inputHash = 0;
+        std::vector<GIBakeReflection> reflections;
+        uint64_t reflectionRevision = 0; // bumped when reflections change, so targets re-upload
+        size_t gpuBytes = 0;
+    };
+    BakedGIState bakedGI;
+    std::string bakedGIError;
+    void ensureBakedGI(const SkyboxSettings& settings);
+    void releaseBakedGI();
+    bool uploadBakedGI(const GIBakeData& data);
+    const GIBakeReflection* findBakedReflection(int objectId, int resolution) const;
+    // Screen-space GI targets (RenderVoxelGI.cpp): pre-pass normal/depth and the traced
+    // indirect light, both at the GI resolution of the view being rendered.
+    struct GIScreenState {
+        unsigned int geomFbo = 0;
+        unsigned int geomTex = 0;     // rgba16f: normal xyz, linear depth w
+        unsigned int depthRbo = 0;
+        unsigned int giFbo = 0;
+        unsigned int giTex = 0;       // rgba16f: indirect rgb, cone AO a
+        int width = 0;
+        int height = 0;
+    };
+    GIScreenState giScreen;
+    // Non-blocking GPU timestamp span: three slots in flight, each read once the GPU
+    // has finished it, so measuring never stalls the frame.
+    struct GpuSpan {
+        unsigned int queries[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+        bool pending[3] = {false, false, false};
+        int writeSlot = 0;
+        bool open = false;
+        double ms = -1.0;
+    };
+    GpuSpan giPrepassSpan;
+    GpuSpan giTraceSpan;
+    GpuSpan primaryViewSpan;
+    void gpuSpanBegin(GpuSpan& span);
+    void gpuSpanEnd(GpuSpan& span);
+    void gpuSpanRelease(GpuSpan& span);
+    bool giScreenActiveThisPass = false;
+    glm::vec4 giScreenViewport = glm::vec4(0.0f);
+    glm::vec3 giScreenForward = glm::vec3(0.0f, 0.0f, -1.0f);
+    std::string giPrepassVertPath = "Resources/Shaders/gi_prepass_vert.glsl";
+    std::string giPrepassFragPath = "Resources/Shaders/gi_prepass_frag.glsl";
+    std::string giScreenFragPath = "Resources/Shaders/gi_screen_frag.glsl";
+    // Which view is rendering, for the GI: only the top-level camera of a primary view
+    // (editor viewport, player, XR) updates the shared volume; previews sample it, and
+    // drive it only when no primary view has rendered for a couple of frames. Mirror and
+    // probe captures inside a view have other cameras and never drive it.
+    bool giViewScopeActive = false;
+    bool giPrimaryView = false;
+    glm::vec3 giViewCameraPos = glm::vec3(0.0f);
+    struct GiViewScope {
+        Renderer& renderer;
+        bool prevActive, prevPrimary;
+        glm::vec3 prevPos;
+        GiViewScope(Renderer& r, bool primary, const glm::vec3& cameraPos)
+            : renderer(r), prevActive(r.giViewScopeActive), prevPrimary(r.giPrimaryView),
+              prevPos(r.giViewCameraPos) {
+            r.giViewScopeActive = true;
+            r.giPrimaryView = primary;
+            r.giViewCameraPos = cameraPos;
+        }
+        ~GiViewScope() {
+            renderer.giViewScopeActive = prevActive;
+            renderer.giPrimaryView = prevPrimary;
+            renderer.giViewCameraPos = prevPos;
+        }
+    };
     struct XREyePreview {
         RenderTarget target;
         unsigned int startQuery[2] = {0, 0};
@@ -398,7 +567,6 @@ private:
         double lastGpuMs = -1.0;
     };
     XREyePreview xrEyePreview[2];
-    uint64_t voxelSceneSignature = 0;
     // Bloom runs on a mip chain starting at half the post size: down[0..n) are the
     // filtered downsamples, up[i] combines down[i] with everything below it, and
     // up[0] (down[0] when n == 1) is what the composite samples. The viewport and
@@ -473,7 +641,17 @@ private:
         // Highest mip level of cube (0 when it has no mip chain). Roughness picks
         // a level from this in frag.glsl.
         float maxLod = 0.0f;
+        // Box projection (parallax-corrected lookups), refreshed every frame from the
+        // component: world-space probe origin and axis-aligned influence box.
+        glm::vec3 probePos = glm::vec3(0.0f);
+        glm::vec3 boxMin = glm::vec3(0.0f);
+        glm::vec3 boxMax = glm::vec3(0.0f);
+        bool boxProjection = false;
+        // Filled from the baked GI file instead of a live capture.
+        bool fromBake = false;
+        uint64_t bakeRevision = 0;
     };
+    bool uploadBakedReflection(ReflectionCastTarget& target, const GIBakeReflection& baked);
     struct SkyboxReflectionTarget {
         unsigned int fbo = 0;
         unsigned int cube = 0;
@@ -677,6 +855,7 @@ private:
     bool additionalLightsEnabled = true;
     bool additionalLightsShadows = true;
     bool specularEnabled = true;
+    bool missingMaterialPlaceholder = false;   // project Graphics > Missing Material Placeholder
     bool softShadowsAllowed = true;
     float shadowMaxDistance = 0.0f;
     RendererColorPrecision colorPrecision = RendererColorPrecision::Auto;
@@ -714,6 +893,10 @@ private:
         float transition = 1.0f; // 0 = all previous probe, 1 = all current probe
         double lastTime = -1.0;
         uint32_t framesSinceGridRender = 0;
+        // Bit (probe * 6 + face) is set while that face holds a capture taken from the probe's
+        // current origin. Only faces the camera can see are captured, so a face that turns into
+        // view is captured on the spot instead of being drawn stale.
+        uint32_t faceValid = 0;
     };
     TexelSplatState texelSplatState;
     // Which objects the current renderSceneInternal call draws while a 2.5D Camera isolates
@@ -850,8 +1033,47 @@ private:
     void releaseRenderTarget(RenderTarget& target);
     void ensureSurfaceTarget(int w, int h, unsigned int depthTexture);
     void releaseSurfaceTarget();
-    bool ensureVoxelVolume(int resolution, int volumeCount);
-    void releaseVoxelVolume();
+    bool ensureVoxelGI(int resolution, bool needDirect);
+    void releaseVoxelGI();
+    bool ensureVoxelGIPrograms();
+    // Brings the GI volume up to date (at most once per frame) and binds it to
+    // units 16 / 23. Returns whether surfaces should sample it this pass.
+    bool updateVoxelGI(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+                       const SkyboxSettings& settings, int viewWidth, int viewHeight,
+                       const glm::mat4& viewProj);
+    bool ensureGIScreenTargets(int width, int height);
+    void releaseGIScreenTargets();
+    bool voxelGIScreenSupported() const;
+    // Traces the screen-space GI from the pre-pass in giScreen.geomTex into giScreen.giTex.
+    void traceGIScreen(Shader* traceShader, const glm::mat4& viewProj, const glm::vec3& viewPos,
+                       const glm::vec3& viewForward, const SkyboxSettings& settings);
+    void voxelizeGIDraws(const std::vector<VoxelGIDraw>& draws, bool staticPass);
+    bool voxelGIAnisotropicSupported() const;
+public:
+    struct VoxelGIStats {
+        double gpuMs = -1.0;        // last measured update, -1 before the first
+        int updatesPerSecond = 0;
+        int resolution = 0;
+        size_t vramBytes = 0;
+        double prepassMs = -1.0;     // screen-space pre-pass, last primary view
+        double traceMs = -1.0;       // screen-space cone trace
+        double viewMs = -1.0;        // whole primary view (everything renderScene draws)
+    };
+    VoxelGIStats voxelGIStats() const {
+        VoxelGIStats s;
+        s.gpuMs = voxelGI.lastGpuMs;
+        s.updatesPerSecond = voxelGI.updatesPerSecond;
+        s.resolution = voxelGI.resolution;
+        s.vramBytes = voxelGI.vramBytes;
+        s.prepassMs = giPrepassSpan.ms;
+        s.traceMs = giTraceSpan.ms;
+        s.viewMs = primaryViewSpan.ms;
+        return s;
+    }
+    bool voxelGIScreenSupportedPublic() const { return voxelGIScreenSupported(); }
+    // Estimated video memory of the GI volume at a resolution, for the editor.
+    static size_t estimateVoxelGIBytes(int resolution, bool withDirect);
+private:
     void releaseReflectionCastTarget(ReflectionCastTarget& target);
     void releaseSkyboxReflectionTarget(SkyboxReflectionTarget& target);
     void updateMirrorTargets(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane);
@@ -960,6 +1182,7 @@ public:
     void setAdditionalLightsShadows(bool enabled) { additionalLightsShadows = enabled; }
     bool areAdditionalLightShadowsEnabled() const { return additionalLightsShadows; }
     void setSpecularEnabled(bool enabled) { specularEnabled = enabled; }
+    void setMissingMaterialPlaceholder(bool enabled) { missingMaterialPlaceholder = enabled; }
     bool isSpecularEnabled() const { return specularEnabled; }
     void setSoftShadowsAllowed(bool allowed) { softShadowsAllowed = allowed; }
     bool areSoftShadowsAllowed() const { return softShadowsAllowed; }
@@ -1019,10 +1242,11 @@ public:
     void renderScene(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int selectedId = -1, float fovDeg = FOV, float nearPlane = NEAR_PLANE, float farPlane = FAR_PLANE, bool drawColliders = false, const std::vector<int>* selectedIds = nullptr, SceneRenderMode renderMode = SceneRenderMode::Normal, bool applyPostFX = true);
     void renderSelectionOutline(const Camera& camera, const std::vector<SceneObject>& sceneObjects, const std::vector<int>& selectedIds, float fovDeg, float nearPlane, float farPlane);
     static bool getObjectLocalBounds(const SceneObject& object, glm::vec3& center, glm::vec3& extents);
+    // colorOverride: null keeps the editor's selection colour (ModuNet tints collaborators' selections).
     void renderSelectionOutlinePass(const Camera& camera, const std::vector<SceneObject>& objects,
         const std::vector<int>& ids, const glm::mat4& projection, unsigned int targetFramebuffer,
         int width, int height, float nearPlane, float radiusPx, float opacity, bool animateSelection,
-        unsigned int depthFramebuffer);
+        unsigned int depthFramebuffer, const glm::vec3* colorOverride = nullptr);
 #if !MODULARITY_RUNTIME_ONLY
     void renderSelectionOutlineToTarget(const Camera& camera, const std::vector<SceneObject>& objects,
         const std::vector<int>& ids, const glm::mat4& projection, unsigned int targetFramebuffer,
@@ -1045,6 +1269,24 @@ public:
                              float nearPlane, float farPlane,
                              bool clearTarget, bool applyPostFX, int temporalView = -1);
     void renderCollisionOverlay(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane, const std::vector<int>* previewIds = nullptr);
+#if !MODULARITY_RUNTIME_ONLY
+    // ModuNet collaborator avatars. The editor fills this right before rendering the scene
+    // view and clears it straight after, so the game view and the player never draw them.
+    struct PresenceAvatarDraw {
+        glm::mat4 model = glm::mat4(1.0f);
+        glm::vec3 color = glm::vec3(1.0f);
+        const std::vector<int>* meshIndices = nullptr;  // ModelLoader meshes; owned by the editor
+    };
+    std::vector<PresenceAvatarDraw> presenceAvatars;
+    // Collaborators' selections, outlined in their colour. Same lifetime as presenceAvatars.
+    struct PresenceSelectionDraw {
+        std::vector<int> ids;
+        glm::vec3 color = glm::vec3(1.0f);
+    };
+    std::vector<PresenceSelectionDraw> presenceSelections;
+    size_t presenceSelectionCount = 0;  // entries of presenceSelections in use (keeps their buffers)
+    void renderPresenceAvatars(const Camera& camera, int width, int height, float fovDeg, float nearPlane, float farPlane);
+#endif
     void endRender();
     // Both cameras use their runtime's asymmetric projection. Returns false when
     // multiview is unavailable, so the caller can render the same targets per eye.
@@ -1080,6 +1322,34 @@ public:
     unsigned int getViewportTexture() const { return displayTexture ? displayTexture : viewportTexture; }
     unsigned int getSceneDepthTexture() const { return sceneDepthTexture; }
     bool giSupported() const;
+    // Baked GI: the Environment panel's Bake button. Slice C consumes the flag at a safe point
+    // at the start of the next frame's scene render. giBakeStatusText is shown in the panel.
+    void requestGIBake() { giBakeRequested = true; }
+    bool giBakeRequested = false;
+    bool giBakeRunning = false;     // set by the bake while it drives the voxel volume
+    std::string giBakeStatusText;
+    // True when the material pass samples the baked probe grid instead of the live voxel GI.
+    bool bakedGIActive(const SkyboxSettings& settings) const {
+        return settings.giBakedEnabled && bakedGI.valid && bakedGI.gridTex != 0;
+    }
+    // Install freshly baked data (editor bake) without a file round trip; it stays active
+    // until giBakePath changes.
+    bool installBakedGI(const GIBakeData& data, const std::string& path);
+    // Editor bake (RenderGIBake.cpp, desktop GL 4.3 only): fills the probe grid of `out` from the
+    // invariable objects, using the voxel cone tracer. Returns false with `status` explaining.
+    bool bakeGI(const std::vector<SceneObject>& sceneObjects, const SkyboxSettings& settings,
+                GIBakeData& out, std::string& status);
+    // Recaptures every enabled ReflectionCast with the installed bake active and reads the
+    // cubes back into `out`.
+    // Hash of everything the bake depends on (invariable geometry, Mixed/Baked lights, bake
+    // settings); a loaded bake whose stored hash differs is stale. Editor only.
+    uint64_t giBakeInputHash(const std::vector<SceneObject>& sceneObjects, const SkyboxSettings& settings) const;
+    bool bakeGIReflections(const std::vector<SceneObject>& sceneObjects, float nearPlane, float farPlane,
+                           std::vector<GIBakeReflection>& out, std::string& status);
+    struct BakedGIInfo { bool valid = false; glm::ivec3 dims = glm::ivec3(0); float spacing = 0.0f;
+                         bool hasDirect = false; size_t gpuBytes = 0; size_t reflections = 0;
+                         uint64_t inputHash = 0; std::string error; };
+    BakedGIInfo bakedGIInfo() const;
     std::string giUnsupportedReason() const;
     unsigned int getRawViewportTexture() const { return viewportTexture; }
     const RenderStats& getLastViewportStats() const { return viewportStats; }

@@ -93,7 +93,7 @@ void main() {
 
     vec4 presentedWorldPos = inverse(u_view) * viewPos;
     vWorldPos = presentedWorldPos.xyz;
-    vNormal = mat3(transpose(inverse(u_model))) * aNormal;
+    vNormal = transpose(inverse(mat3(u_model))) * aNormal;
     vec2 uv = (aTexCoord * u_uvTiling) + u_uvOffset;
     vUv = uv;
 

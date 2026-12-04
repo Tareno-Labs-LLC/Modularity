@@ -1,7 +1,7 @@
 #pragma once
 
 // Parlex - CSVRStudios' game backend (accounts, bans, friends, economy, server gate)
-// for ModuCPP. Port of the Parlex for Unity runtime SDK (com.csvrstudios.parlex 1.13.0).
+// for ModuCPP. Port of the Parlex for Unity runtime SDK (com.csvrstudios.parlex 1.22.0).
 //
 //     add ModuCPP;
 //     add Parlex;
@@ -24,11 +24,14 @@
 //     response; other scripts can watch ParlexServerGate.Revision() instead.
 //   - Everything is reset when play mode starts or stops (Unity's domain reload).
 //   - The Unity UI panels, Photon helpers and editor tooling are not part of this
-//     header; Scripts/ParlexBootstrap.moducpp covers ParlexBootstrap/ServerGate.
+//     header; Scripts/ParlexManager.moducpp is the all-in-one scene component and
+//     ParlexServicesScriptApi.h (included below) adds accounts, economy, parties,
+//     events, localization, badges and standing.
 //   - The Title secret is never needed at runtime, exactly as in the Unity SDK.
 
 #include "ModuCPPScriptApi.h"
 #include "ModuHttpScriptApi.h"
+#include "ModuNetworkScriptApi.h"
 
 #include <chrono>
 #include <cmath>
@@ -45,7 +48,7 @@
 
 namespace ModuCPP {
 
-constexpr const char* ParlexVersion = "1.13.0";
+constexpr const char* ParlexVersion = "1.22.0";
 
 // ---------------------------------------------------------------------------
 // Result
@@ -249,6 +252,10 @@ struct ParlexStatus {
     bool Muted = false;
     std::string AnnouncementId, AnnouncementText, AnnouncementFrom, MuteEnds;
     bool AnnouncementOnce = false;
+    // Scheduled maintenance: seconds until it starts when fetched (-1 = none planned).
+    double MaintenanceSeconds = -1.0, MaintenanceFetchedUnix = 0.0;
+    std::string MaintenanceMessage;
+    bool Unbranded = false, VoiceClips = false;
     std::vector<std::string> LockedRooms, ShadowMuted;
     std::vector<ParlexServerInfo> Servers;
 
@@ -295,6 +302,15 @@ struct ParlexClient {
     std::string DisplayName() const;
     std::string SessionTicket() const;
     bool LoggedIn() const;
+    // True when a call failed because Parlex itself is unavailable: maintenance, or the
+    // service answering 5xx / ServiceUnavailable. False for a refusal (ban, bad input) and
+    // for NoConnection (this device is offline, not the server).
+    bool IsServerDown(const ParlexResult& r) const {
+        if (r.Ok) return false;
+        if (r.ErrorName == "MaintenanceMode" || r.ErrorName == "ServiceUnavailable" ||
+            r.ErrorName == "InternalServerError") return true;
+        return r.Code >= 500 && r.Code < 600;
+    }
     void Logout() const;
 
     // Sign-in.
@@ -429,6 +445,78 @@ struct ParlexClient {
         Call("PrivateSetMode", Json::Map({{"PrivateId", privateId}, {"Mode", inviteOnly ? "whitelist" : "open"}}), std::move(done));
     }
 
+    // --- Added in Parlex 1.22 -------------------------------------------------
+    // Economy extras.
+    void GetCatalog(const std::string& catalog, ParlexCallback done) const { Call("GetCatalogItems", Json::Map({{"Catalog", catalog}}), std::move(done)); }
+    void GetDeveloperItems(ParlexCallback done) const { Call("GetDeveloperItems", Json::Object(), std::move(done)); }
+    void ClaimDeveloperItems(ParlexCallback done) const { Call("ClaimDeveloperItems", Json::Object(), std::move(done)); }
+    void SetEquipped(const std::vector<std::string>& itemIds, ParlexCallback done) const { Call("SetEquipped", Json::Map({{"Items", Json(itemIds)}}), std::move(done)); }
+    void GetEquipped(const std::vector<std::string>& playerIds, ParlexCallback done) const { Call("GetEquipped", Json::Map({{"Ids", Json(playerIds)}}), std::move(done)); }
+    void RedeemPurchase(const std::string& sku, ParlexCallback done) const { Call("RedeemPurchase", Json::Map({{"Sku", sku}}), std::move(done)); }
+    void CreateGiftCode(const std::string& currency, int amount, ParlexCallback done) const {
+        Call("CreateGiftCode", Json::Map({{"VirtualCurrency", currency}, {"Amount", amount}}), std::move(done));
+    }
+    void CreateItemGiftCode(const std::string& itemInstanceId, ParlexCallback done) const {
+        Call("CreateGiftCode", Json::Map({{"ItemInstanceId", itemInstanceId}}), std::move(done));
+    }
+    void RedeemGiftCode(const std::string& code, ParlexCallback done) const { Call("RedeemGiftCode", Json::Map({{"Code", code}}), std::move(done)); }
+    void CancelGiftCode(const std::string& code, ParlexCallback done) const { Call("CancelGiftCode", Json::Map({{"Code", code}}), std::move(done)); }
+    void ListMyGiftCodes(ParlexCallback done) const { Call("ListMyGiftCodes", Json::Object(), std::move(done)); }
+    void TrackEvent(const std::string& name, ParlexCallback done = ParlexCallback()) const { Call("TrackEvent", Json::Map({{"Name", name}}), std::move(done)); }
+    void GetInviteCode(ParlexCallback done) const { Call("GetInviteCode", Json::Object(), std::move(done)); }
+    void RedeemInvite(const std::string& code, ParlexCallback done) const { Call("RedeemInvite", Json::Map({{"Code", code}}), std::move(done)); }
+
+    // Events, localization, policies, data rights, chat filter.
+    void GetActiveEvents(ParlexCallback done) const { Call("GetActiveEvents", Json::Object(), std::move(done)); }
+    void GetLocalizedText(const std::string& language, ParlexCallback done) const {
+        Call("GetLocalizedText", language.empty() ? Json::Object() : Json::Map({{"Language", language}}), std::move(done));
+    }
+    void SetPlayerLanguage(const std::string& code, ParlexCallback done) const { Call("SetPlayerLanguage", Json::Map({{"Language", code}}), std::move(done)); }
+    void GetPendingPolicies(ParlexCallback done) const { Call("GetPendingPolicies", Json::Object(), std::move(done)); }
+    void AcceptPolicies(const Json& versions, ParlexCallback done) const { Call("AcceptPolicies", Json::Map({{"Versions", versions}}), std::move(done)); }
+    void DeclinePolicies(const Json& versions, ParlexCallback done) const { Call("DeclinePolicies", Json::Map({{"Versions", versions}}), std::move(done)); }
+    void ExportMyData(ParlexCallback done) const { Call("ExportMyData", Json::Object(), std::move(done)); }
+    void DeleteMyAccount(ParlexCallback done) const { Call("DeleteMyAccount", Json::Map({{"Confirm", "DELETE"}}), std::move(done)); }
+    void FilterText(const std::string& text, ParlexCallback done) const { Call("FilterText", Json::Map({{"Text", text}}), std::move(done)); }
+    void GetAgePolicy(ParlexCallback done) const { Call("GetAgePolicy", Json::Object(), std::move(done)); }
+    void SubmitAge(int birthYear, int birthMonth, ParlexCallback done) const {
+        Call("SubmitAge", Json::Map({{"BirthYear", birthYear}, {"BirthMonth", birthMonth}}), std::move(done));
+    }
+    void GetPhotonAuthenticationToken(ParlexCallback done) const { Call("GetPhotonAuthenticationToken", Json::Object(), std::move(done)); }
+
+    // Ban appeals work without a session (a banned player cannot sign in). An empty
+    // message only reads the ban status and any staff reply.
+    void SubmitBanAppeal(const std::string& message, ParlexCallback done) const {
+        Json body = Json::Map({{"CustomId", "device:" + Http.DeviceId()}});
+        if (!message.empty()) body["Message"] = message;
+        Send("/Client/SubmitBanAppeal", body, false, std::move(done));
+    }
+    void GetBanAppealStatus(ParlexCallback done) const { SubmitBanAppeal(std::string(), std::move(done)); }
+
+    // Friends online, blocks, reputation, badges.
+    void GetMyFriends(ParlexCallback done) const { Call("GetMyFriends", Json::Object(), std::move(done)); }
+    void SetOnlinePrivacy(bool hidden, ParlexCallback done) const { Call("SetOnlinePrivacy", Json::Map({{"Hidden", hidden}}), std::move(done)); }
+    void JoinFriend(const std::string& friendId, ParlexCallback done) const { Call("JoinFriend", Json::Map({{"FriendPlayFabId", friendId}}), std::move(done)); }
+    void BlockPlayer(const std::string& playerId, ParlexCallback done) const { Call("BlockPlayer", Json::Map({{"TargetPlayFabId", playerId}}), std::move(done)); }
+    void UnblockPlayer(const std::string& playerId, ParlexCallback done) const { Call("UnblockPlayer", Json::Map({{"TargetPlayFabId", playerId}}), std::move(done)); }
+    void GetMyBlocks(ParlexCallback done) const { Call("GetMyBlocks", Json::Object(), std::move(done)); }
+    void CommendPlayer(const std::string& playerId, ParlexCallback done) const { Call("CommendPlayer", Json::Map({{"TargetPlayFabId", playerId}}), std::move(done)); }
+    void GetReputation(const std::string& playerId, ParlexCallback done) const { Call("GetReputation", Json::Map({{"TargetPlayFabId", playerId}}), std::move(done)); }
+    void GetMyBadges(ParlexCallback done) const { Call("GetMyBadges", Json::Object(), std::move(done)); }
+
+    // Parties (see ParlexParty for the cached, auto-following version).
+    void CreateParty(ParlexCallback done) const { Call("CreateParty", Json::Object(), std::move(done)); }
+    void GetMyParty(ParlexCallback done) const { Call("GetMyParty", Json::Object(), std::move(done)); }
+    void InviteToParty(const std::string& playerId, ParlexCallback done) const { Call("InviteToParty", Json::Map({{"TargetPlayFabId", playerId}}), std::move(done)); }
+    void GetPartyInvites(ParlexCallback done) const { Call("GetPartyInvites", Json::Object(), std::move(done)); }
+    void AcceptPartyInvite(const std::string& partyId, ParlexCallback done) const { Call("AcceptPartyInvite", Json::Map({{"PartyId", partyId}}), std::move(done)); }
+    void DeclinePartyInvite(const std::string& partyId, ParlexCallback done) const { Call("DeclinePartyInvite", Json::Map({{"PartyId", partyId}}), std::move(done)); }
+    void LeaveParty(ParlexCallback done) const { Call("LeaveParty", Json::Object(), std::move(done)); }
+    void KickFromParty(const std::string& playerId, ParlexCallback done) const { Call("KickFromParty", Json::Map({{"TargetPlayFabId", playerId}}), std::move(done)); }
+    void SetPartyRoom(const std::string& room, const std::string& serverId, const std::string& area, ParlexCallback done) const {
+        Call("SetPartyRoom", Json::Map({{"Room", room}, {"ServerId", serverId}, {"Area", area}}), std::move(done));
+    }
+
     // Low-level: POST {BaseUrl}{path}. `authed` adds X-Parlex-Session.
     void Send(const std::string& path, const Json& body, bool authed, ParlexCallback done,
               const HttpHeaders& extraHeaders = HttpHeaders(), int timeoutSeconds = 20) const;
@@ -515,6 +603,14 @@ struct ParlexFriendsFacade {
     // Friend ids the server reports as online (empty if the reply carries no presence).
     std::vector<std::string> Online() const;
     std::string NameOf(const std::string& id) const;
+    // Presence from GetMyFriends (Parlex 1.22): online, joinable, room, area, last seen.
+    bool IsOnline(const std::string& id) const;
+    bool IsJoinable(const std::string& id) const;
+    std::string RoomOf(const std::string& id) const;
+    std::string AreaOf(const std::string& id) const;
+    std::string LastSeenOf(const std::string& id) const;
+    // Sends the player to the friend's Photon room (Net.JoinOrCreateRoom).
+    void Join(const std::string& id, ParlexCallback done = ParlexCallback()) const;
     // True when signed in, idle, and the last load is at least `everySeconds` old.
     bool Due(float everySeconds) const;
     void Request(const std::string& id, const std::string& name, std::function<void()> done = {}) const;
@@ -591,6 +687,7 @@ struct ModuleState {
     // Friends cache.
     std::map<std::string, std::string> friends, sent, received;
     std::set<std::string> friendsOnline;
+    std::map<std::string, Json> friendsInfo;
     std::string friendsOwner;
     bool friendsLoading = false;
     bool friendsLoaded = false;
@@ -692,6 +789,17 @@ inline void ParlexClient::Send(const std::string& path, const Json& body, bool a
 
 inline void ParlexClient::SignIn(const std::string& path, Json body, ParlexCallback done) const {
     body["ClientVersion"] = ClientVersion();
+#if defined(_WIN32)
+    const char* platform = "WindowsPlayer";
+#elif defined(__ANDROID__)
+    const char* platform = "Android";
+#else
+    const char* platform = "LinuxPlayer";
+#endif
+    std::string app;
+    if (ScriptContext* c = ctxPtr()) app = c->GetProjectName();
+    body["ClientInfo"] = Json::Map({{"Platform", platform}, {"Engine", "Modularity"}, {"App", app},
+                                    {"Package", ParlexVersion}});
     parlex_detail::Write("lastPath", path);
     parlex_detail::Write("lastBody", body.Dump());
     Send(path, body, false, [done](const ParlexResult& r) {
@@ -702,6 +810,11 @@ inline void ParlexClient::SignIn(const std::string& path, Json body, ParlexCallb
             ParlexErrorReporter.Flush();
         } else if (r.ErrorName == "MaintenanceMode") {
             ParlexServerGate.NotifyClosed(r.Error);
+        } else if (Parlex.IsServerDown(r)) {
+            // The service itself is down: close the game like maintenance (default text)
+            // so every script sees it through ParlexServerGate. The status poll after the
+            // next successful sign-in opens it again.
+            ParlexServerGate.NotifyClosed(std::string());
         }
         if (done) done(r);
     });
@@ -893,6 +1006,14 @@ inline ParlexStatus ParlexServerGateFacade::Parse(const Json& d) {
     s.AnnouncementFrom = d.Get("Announcement.From").AsString();
     s.AnnouncementOnce = d.Get("Announcement.Once").AsBool(false);
     s.MuteEnds = d.Get("MuteEnds").AsString();
+    const Json& soon = d.Get("Maintenance.SecondsToStart");
+    if (soon.IsNumber() || (soon.IsString() && !soon.AsString().empty())) {
+        s.MaintenanceSeconds = soon.IsNumber() ? soon.AsNumber() : std::strtod(soon.AsString().c_str(), nullptr);
+        s.MaintenanceFetchedUnix = parlex_detail::NowUnix();
+    }
+    s.MaintenanceMessage = d.Get("Maintenance.Message").AsString();
+    s.Unbranded = d.Get("RemoveBranding").AsBool(false);
+    s.VoiceClips = d.Get("VoiceClips").AsBool(false);
     for (const Json& o : d["LockedRooms"].Items()) s.LockedRooms.push_back(o.AsString());
     for (const Json& o : d["ShadowMuted"].Items()) s.ShadowMuted.push_back(o.AsString());
     for (const Json& o : d["Servers"].Items()) {
@@ -1133,10 +1254,45 @@ inline void ParlexFriendsFacade::Refresh(ParlexCallback done) const {
                     }
                 }
             }
-            parlex_detail::Fire(m2.friendsChanged);
-            if (done) done(q.Ok ? r : q);
+            Parlex.GetMyFriends([r, q, done](const ParlexResult& f) {
+                auto& m3 = parlex_detail::Module();
+                if (f.Ok) {
+                    m3.friendsInfo.clear();
+                    for (const Json& o : f.GetList("Friends")) {
+                        const std::string id = o["PlayFabId"].AsString();
+                        if (id.empty()) continue;
+                        m3.friendsInfo[id] = o;
+                        if (o["Online"].AsBool(false)) m3.friendsOnline.insert(id);
+                        else m3.friendsOnline.erase(id);
+                    }
+                }
+                parlex_detail::Fire(m3.friendsChanged);
+                if (done) done(q.Ok ? r : q);
+            });
         });
     });
+}
+
+inline bool ParlexFriendsFacade::IsOnline(const std::string& id) const { return parlex_detail::Module().friendsOnline.count(id) != 0; }
+inline bool ParlexFriendsFacade::IsJoinable(const std::string& id) const {
+    const auto& m = parlex_detail::Module().friendsInfo;
+    const auto it = m.find(id);
+    return it != m.end() && it->second["Joinable"].AsBool(false);
+}
+inline std::string ParlexFriendsFacade::RoomOf(const std::string& id) const {
+    const auto& m = parlex_detail::Module().friendsInfo;
+    const auto it = m.find(id);
+    return it == m.end() ? std::string() : it->second["Room"].AsString();
+}
+inline std::string ParlexFriendsFacade::AreaOf(const std::string& id) const {
+    const auto& m = parlex_detail::Module().friendsInfo;
+    const auto it = m.find(id);
+    return it == m.end() ? std::string() : it->second["Area"].AsString();
+}
+inline std::string ParlexFriendsFacade::LastSeenOf(const std::string& id) const {
+    const auto& m = parlex_detail::Module().friendsInfo;
+    const auto it = m.find(id);
+    return it == m.end() ? std::string() : it->second["LastSeen"].AsString();
 }
 
 inline bool ParlexFriendsFacade::Due(float everySeconds) const {
@@ -1433,6 +1589,9 @@ inline void WriteFile(const std::string& path, const std::string& value) {
 struct ParlexNotifyFacade {
     void Push(const std::string& title, const std::string& body = std::string(), const std::string& kind = "info",
               float seconds = 5.0f) const {
+        // Do not disturb (ParlexAccount.SetAppearance) holds back social / info pop-ups;
+        // warnings, updates and announcements still show.
+        if (parlex_detail::Read("account.appearance") == "dnd" && (kind == "friend" || kind == "info" || kind == "success")) return;
         Json queue = Json::Parse(parlex_detail::Read("notify.queue"));
         if (!queue.IsArray()) queue = Json::Array();
         if (queue.Size() >= 20) return;
@@ -1533,3 +1692,6 @@ inline const ParlexModeratorFacade ParlexModerator{};
 inline const ParlexAnnouncementsFacade ParlexAnnouncements{};
 
 }  // namespace ModuCPP
+
+// Accounts, economy, parties, events, localization, badges, standing (Parlex 1.22).
+#include "ParlexServicesScriptApi.h"

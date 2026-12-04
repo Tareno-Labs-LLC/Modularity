@@ -532,6 +532,22 @@ void Engine::renderMainMenuBar(bool embedded) {
       if (prevVersionControl != showVersionControlWindow) {
         saveEditorUserSettings();
       }
+      bool prevParlex = showParlexWindow;
+      ImGui::MenuItem("Parlex", nullptr, &showParlexWindow);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Parlex dashboard: players, servers, errors and title data for your game");
+      }
+      if (prevParlex != showParlexWindow) {
+        saveEditorUserSettings();
+      }
+      bool prevModuNet = showModuNetWindow;
+      ImGui::MenuItem("ModuNet", nullptr, &showModuNetWindow);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Live collaboration: edit this project together with others");
+      }
+      if (prevModuNet != showModuNetWindow) {
+        saveEditorUserSettings();
+      }
 #endif
       bool prevProfilerWindow = showGameProfilerWindow;
       ImGui::MenuItem("Profiler", nullptr, &showGameProfilerWindow);

@@ -634,6 +634,8 @@ void Engine::renderViewport() {
     ImGui::EndPopup();
   }
 
+  sceneViewportCursorWindow =
+      static_cast<GLFWwindow *>(ImGui::GetWindowViewport()->PlatformHandle);
   ImVec2 panelMin = ImGui::GetCursorScreenPos();
   ImVec2 panelSize = ImGui::GetContentRegionAvail();
   panelSize.x = std::max(1.0f, panelSize.x);
@@ -870,11 +872,18 @@ void Engine::renderViewport() {
         const int dropHoverId = activeAssetDropHover();
         dropHoverOutlineIds[0] = dropHoverId;
         renderer.beginRender(view, proj, camera.position);
+#if !MODULARITY_RUNTIME_ONLY
+        prepareModuNetAvatars();  // scene view only; cleared right after
+#endif
         renderer.renderScene(
             camera, sceneObjects, selectedObjectId,
             editorFov, buildSettings.editorCameraNear,
             buildSettings.editorCameraFar, showSelected3DColliderPreview && dropHoverId < 0,
             dropHoverId >= 0 ? &dropHoverOutlineIds : &selectedObjectIds, sceneViewportRenderMode);
+#if !MODULARITY_RUNTIME_ONLY
+        renderer.presenceAvatars.clear();
+        renderer.presenceSelectionCount = 0;
+#endif
         tex = renderer.getViewportTexture();
       }
       ImGui::SetNextItemAllowOverlap();
@@ -896,6 +905,11 @@ void Engine::renderViewport() {
         const std::string label = buildTMOverlayLabel(tmStats, tmError);
         drawList->AddText(ImVec2(sceneLayout.displayMin.x + 10.0f, sceneLayout.displayMin.y + 10.0f), IM_COL32(236, 240, 246, 255), label.c_str());
       }
+#if !MODULARITY_RUNTIME_ONLY
+      if (!pure2DSceneView && !camera.orthographic) {
+        drawModuNetViewportOverlay(drawList, sceneLayout.displayMin, sceneLayout.displayMax, view, proj);
+      }
+#endif
 
       ImVec2 imageMin = sceneLayout.displayMin;
       ImVec2 imageMax = sceneLayout.displayMax;
@@ -1174,8 +1188,9 @@ void Engine::renderViewport() {
     };
 
     // Draw small axis widget in top-right of viewport
+    const float axisWidgetSize = 94.0f;
     if (!worldUiEditing) {
-      const float widgetSize = 94.0f;
+      const float widgetSize = axisWidgetSize;
       const float padding = 12.0f;
       ImVec2 center = ImVec2(imageMax.x - padding - widgetSize * 0.5f,
                              imageMin.y + padding + widgetSize * 0.5f);
@@ -1256,33 +1271,106 @@ void Engine::renderViewport() {
     ImGuiWindow *sceneViewportRootWindow =
         sceneViewportWindow ? sceneViewportWindow->RootWindowDockTree : nullptr;
     bool windowActive = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
-    const float toolbarWidthEstimate = 520.0f;
-    const float toolbarHeightEstimate = 42.0f;
     const float toolbarInsetX = 12.0f;
     const float toolbarInsetY = 12.0f;
-    static ImVec2 toolbarSizeCache(toolbarWidthEstimate, toolbarHeightEstimate);
-    ImVec2 toolbarRectMin(imageMin.x, imageMin.y);
-    ImVec2 toolbarRectMax(imageMin.x, imageMin.y);
-    auto computeToolbarRect = [&]() {
-      float minX = imageMin.x + toolbarInsetX;
-      float maxX = imageMax.x - toolbarInsetX;
-      float minY = imageMin.y + toolbarInsetY;
-      float maxY = imageMax.y - toolbarInsetY;
-      float toolbarLeft = (sceneViewportToolbarCorner == ViewportToolbarCorner::BottomRight || sceneViewportToolbarCorner == ViewportToolbarCorner::TopRight) ? (maxX - toolbarSizeCache.x) : minX;
-      if (toolbarLeft + toolbarSizeCache.x > maxX) toolbarLeft = maxX - toolbarSizeCache.x;
-      if (toolbarLeft < minX)                      toolbarLeft = minX;
-      float toolbarTop = (sceneViewportToolbarCorner == ViewportToolbarCorner::BottomLeft || sceneViewportToolbarCorner == ViewportToolbarCorner::BottomRight) ? (maxY - toolbarSizeCache.y) : minY;
-      if (toolbarTop + toolbarSizeCache.y > maxY)  toolbarTop = maxY - toolbarSizeCache.y;
-      if (toolbarTop < minY)                       toolbarTop = minY;
-      toolbarRectMin = ImVec2(toolbarLeft, toolbarTop);
-      toolbarRectMax = ImVec2(toolbarLeft + toolbarSizeCache.x, toolbarTop + toolbarSizeCache.y);
-    };
-    computeToolbarRect();
+    const float toolbarPadding = 6.0f;
+    const float toolbarFrameBleed = 2.0f;
+    const bool toolbarVertical = sceneViewportToolbarVertical;
+    static ImVec2 toolbarSizes[] = {ImVec2(520.0f, 42.0f),
+                                   ImVec2(52.0f, 390.0f)};
+    ImVec2 &toolbarSizeCache = toolbarSizes[toolbarVertical];
     static float toolbarHideAnim = 0.0f;
-    float toolbarHideOffset = toolbarSizeCache.y + 14.0f;
-    const float toolbarHideDirection = (sceneViewportToolbarCorner == ViewportToolbarCorner::TopLeft || sceneViewportToolbarCorner == ViewportToolbarCorner::TopRight) ? -1.0f : 1.0f;
-    ImVec2 toolbarRectMinAnim = ImVec2(toolbarRectMin.x, toolbarRectMin.y + toolbarHideOffset * toolbarHideAnim * toolbarHideDirection);
-    ImVec2 toolbarRectMaxAnim = ImVec2(toolbarRectMax.x, toolbarRectMax.y + toolbarHideOffset * toolbarHideAnim * toolbarHideDirection);
+    static int toolbarGestureFrame = -1;
+    static bool toolbarRightHeld = false;
+    static bool toolbarDragging = false;
+    static bool toolbarPressedOnEmpty = false;
+    static bool toolbarSettingsOpen = false;
+    static ImVec2 toolbarGrabOffset;
+    bool toolbarSettingsRequested = false;
+    const int frame = ImGui::GetFrameCount();
+    const char *toolbarPopup = "##SceneViewportToolbarSettings";
+    const bool toolbarAllowed =
+        !cursorLocked && !gameViewportFocused && !(isPlaying && showGameViewport);
+    if (!toolbarAllowed || toolbarGestureFrame != frame - 1 ||
+        !ImGui::IsMousePosValid()) {
+      toolbarRightHeld = toolbarDragging = false;
+    }
+    toolbarGestureFrame = frame;
+
+    const ImVec2 mouse = ImGui::GetMousePos();
+    const bool toolbarReleased =
+        toolbarRightHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    if (toolbarRightHeld) {
+      const ImVec2 press = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Right];
+      const float dx = mouse.x - press.x;
+      const float dy = mouse.y - press.y;
+      const float threshold = ImGui::GetIO().MouseDragThreshold;
+      toolbarDragging |= ImGui::IsMouseDragging(ImGuiMouseButton_Right) ||
+                         dx * dx + dy * dy >= threshold * threshold;
+      if (toolbarReleased) {
+        if (toolbarDragging && ImGui::IsMouseHoveringRect(imageMin, imageMax)) {
+          const bool right = mouse.x >= (imageMin.x + imageMax.x) * 0.5f;
+          const bool bottom = mouse.y >= (imageMin.y + imageMax.y) * 0.5f;
+          const auto corner = bottom
+              ? (right ? ViewportToolbarCorner::BottomRight : ViewportToolbarCorner::BottomLeft)
+              : (right ? ViewportToolbarCorner::TopRight : ViewportToolbarCorner::TopLeft);
+          if (sceneViewportToolbarCorner != corner) {
+            sceneViewportToolbarCorner = corner;
+            saveEditorUserSettings();
+          }
+        } else if (!toolbarDragging && toolbarPressedOnEmpty) {
+          toolbarSettingsRequested = true;
+        }
+        toolbarRightHeld = toolbarDragging = false;
+      } else if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+        toolbarRightHeld = toolbarDragging = false;
+      }
+    }
+
+    const bool toolbarRight =
+        sceneViewportToolbarCorner == ViewportToolbarCorner::TopRight ||
+        sceneViewportToolbarCorner == ViewportToolbarCorner::BottomRight;
+    const bool toolbarBottom =
+        sceneViewportToolbarCorner == ViewportToolbarCorner::BottomLeft ||
+        sceneViewportToolbarCorner == ViewportToolbarCorner::BottomRight;
+    const float minX = imageMin.x + toolbarInsetX;
+    const float maxX = imageMax.x - toolbarInsetX;
+    float minY = imageMin.y + toolbarInsetY;
+    float maxY = imageMax.y - toolbarInsetY;
+    if (!toolbarDragging && toolbarRight) {
+      if (!toolbarBottom && !worldUiEditing)
+        minY += axisWidgetSize + toolbarPadding;
+      if (toolbarBottom && showConsole &&
+          projectManager.currentProject.consoleSettings.mode != ProjectConsoleMode::FloatingWindow) {
+        const auto &chrome = getEditorChromeMetrics(uiChromeScale);
+        maxY = std::min(maxY, sceneViewportWindow->InnerRect.Max.y -
+                                chrome.consoleMargin - chrome.consoleTabSize.y - toolbarPadding);
+      }
+    }
+    const float visibleHeight = std::min(toolbarSizeCache.y, std::max(1.0f, maxY - minY));
+    const bool scrollToolbar = toolbarVertical && visibleHeight < toolbarSizeCache.y;
+    const float visibleWidth = toolbarSizeCache.x +
+        (scrollToolbar ? ImGui::GetStyle().ScrollbarSize : 0.0f);
+    const ImVec2 toolbarSize(visibleWidth,
+                            toolbarVertical ? visibleHeight : toolbarSizeCache.y);
+    ImVec2 toolbarRectMin(
+        toolbarRight ? std::max(minX, maxX - toolbarSize.x) : minX,
+        toolbarBottom ? std::max(minY, maxY - toolbarSize.y) : minY);
+    if (toolbarDragging) {
+      toolbarRectMin.x = std::clamp(mouse.x - toolbarGrabOffset.x, minX,
+                                    std::max(minX, maxX - toolbarSize.x));
+      toolbarRectMin.y = std::clamp(mouse.y - toolbarGrabOffset.y, minY,
+                                    std::max(minY, maxY - toolbarSize.y));
+    }
+    ImVec2 toolbarRectMax(toolbarRectMin.x + toolbarSize.x,
+                         toolbarRectMin.y + toolbarSize.y);
+    const ImVec2 toolbarHideOffset(
+        toolbarVertical ? (toolbarRight ? 1.0f : -1.0f) * (toolbarSize.x + 14.0f) : 0.0f,
+        toolbarVertical ? 0.0f : (toolbarBottom ? 1.0f : -1.0f) * (toolbarSize.y + 14.0f));
+    auto animatedToolbarPos = [&](const ImVec2 &pos) {
+      return ImVec2(pos.x + toolbarHideOffset.x * toolbarHideAnim,
+                    pos.y + toolbarHideOffset.y * toolbarHideAnim);
+    };
     bool mouseInViewportRect =
         ImGui::IsMouseHoveringRect(imageMin, imageMax, true);
     auto isToolbarHoverWindow = [&](ImGuiWindow *hoveredWindow) {
@@ -1305,22 +1393,23 @@ void Engine::renderViewport() {
       const bool overToolbarGuard = ImGui::IsMouseHoveringRect(toolbarGuardMin, toolbarGuardMax, true);
       return overToolbarRect || overToolbarGuard;
     };
-    bool mouseInToolbarGuard =
-        isMouseInToolbarZone(toolbarRectMinAnim, toolbarRectMaxAnim);
-    bool mouseInToolbar = mouseInToolbarGuard;
-    bool toolbarAllowed = !cursorLocked && !gameViewportFocused && !(isPlaying && showGameViewport);
-    bool showViewportToolbar =
-        toolbarAllowed && (windowActive || mouseInViewportRect || mouseInToolbar || toolbarHideAnim < 0.999f);
-    bool toolbarHover = toolbarAllowed && (mouseInViewportRect || mouseInToolbar);
-    float toolbarAnimSpeed = 10.0f;
-    float toolbarTarget = toolbarHover ? 0.0f : 1.0f;
-    if (worldUiEditing && toolbarAllowed && mouseInViewportRect) toolbarTarget = 0.0f;
-    float toolbarAnimStep = 1.0f - std::exp(-toolbarAnimSpeed * ImGui::GetIO().DeltaTime);
-    toolbarHideAnim += (toolbarTarget - toolbarHideAnim) * toolbarAnimStep;
-    toolbarRectMin.y += toolbarHideOffset * toolbarHideAnim * toolbarHideDirection;
-    toolbarRectMax.y += toolbarHideOffset * toolbarHideAnim * toolbarHideDirection;
-    mouseInToolbar = isMouseInToolbarZone(toolbarRectMin, toolbarRectMax);
-    if (showViewportToolbar && mouseInToolbar) blockSelection = true;
+    const bool mouseInToolbarGuard = isMouseInToolbarZone(
+        animatedToolbarPos(toolbarRectMin), animatedToolbarPos(toolbarRectMax));
+    const bool toolbarInUse = toolbarRightHeld || toolbarReleased || toolbarSettingsOpen;
+    const bool showViewportToolbar = toolbarAllowed &&
+        (windowActive || mouseInViewportRect || mouseInToolbarGuard ||
+         toolbarInUse || toolbarHideAnim < 0.999f);
+    const float toolbarTarget =
+        (mouseInViewportRect || mouseInToolbarGuard || toolbarInUse) ? 0.0f : 1.0f;
+    const float toolbarAnimStep = 1.0f - std::exp(-10.0f * ImGui::GetIO().DeltaTime);
+    toolbarHideAnim = toolbarDragging ? 0.0f :
+        toolbarHideAnim + (toolbarTarget - toolbarHideAnim) * toolbarAnimStep;
+    toolbarRectMin = animatedToolbarPos(toolbarRectMin);
+    toolbarRectMax = animatedToolbarPos(toolbarRectMax);
+    if (showViewportToolbar &&
+        (toolbarInUse || isMouseInToolbarZone(toolbarRectMin, toolbarRectMax))) {
+      blockSelection = true;
+    }
 
     SpriteTextureResolver spriteTextureResolver(rendererInitialized ? &renderer : nullptr);
     auto drawProjected25DSceneSprites = [&]() {
@@ -3028,7 +3117,7 @@ void Engine::renderViewport() {
 
       SceneObject *selected = getSelectedObject();
       if (worldUiEditing && selected && isUIType(*selected) &&
-          !selected->IsInvariable) {
+          !isTransformLocked(*selected)) {
         auto anchorToPivotUI = [](UIAnchor anchor, const ImVec2 &size) {
           switch (anchor) {
           case UIAnchor::TopLeft:
@@ -3069,7 +3158,7 @@ void Engine::renderViewport() {
         for (int id : candidateIds) {
           SceneObject *candidate = findObjectById(id);
           if (!candidate || !IsObjectEnabledInHierarchy(*candidate) ||
-              candidate->IsInvariable)
+              isTransformLocked(*candidate))
             continue;
           if (!isUIType(*candidate))
             continue;
@@ -3501,7 +3590,7 @@ void Engine::renderViewport() {
     const bool terrainBrushArmed = terrainBrushTarget() != nullptr;
     const bool sceneGizmoEligible =
         !terrainBrushArmed && !worldUiEditing && selectedObj && IsObjectEnabledInHierarchy(*selectedObj) &&
-        !selectedObj->IsInvariable &&
+        !isTransformLocked(*selectedObj) &&
         !selectedObj->hasPostFX &&
         (!HasUIComponent(*selectedObj) || selectedIsUiCanvas3D ||
          selectedIsSprite25D);
@@ -7346,10 +7435,29 @@ void Engine::renderViewport() {
           modelMatrix = gizmoDragLiveModel;
         }
 
+#if !MODULARITY_RUNTIME_ONLY
+        // ModuNet: a collaborator mid-edit on this selection holds it. The gizmo still draws
+        // (greyed) but cannot be grabbed; trying explains why. An edit already under way here
+        // is never cut off.
+        std::string gizmoLockOwner;
+        if (!ImGuizmo::IsUsing()) {
+          gizmoLockOwner = moduNetLockOwner(selectedObjectIds.empty() ? std::vector<int>{selectedObjectId}
+                                                                      : selectedObjectIds);
+        }
+        if (!gizmoLockOwner.empty()) ImGuizmo::Enable(false);
+#endif
         ImGuizmo::Manipulate(glm::value_ptr(view), glm::value_ptr(proj),
                              mCurrentGizmoOperation, mCurrentGizmoMode,
                              glm::value_ptr(modelMatrix), nullptr, snapPtr,
                              boundsPtr, boundsSnapPtr);
+#if !MODULARITY_RUNTIME_ONLY
+        if (!gizmoLockOwner.empty()) {
+          if (ImGuizmo::IsOver() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            notifyModuNetLocked(gizmoLockOwner);
+          }
+          ImGuizmo::Enable(true);
+        }
+#endif
 
         if (mCurrentGizmoOperation == ImGuizmo::BOUNDS) {
           std::array<glm::vec3, 8> corners = {
@@ -7465,7 +7573,7 @@ void Engine::renderViewport() {
           };
 
           auto applyDelta = [&](SceneObject &o) {
-            if (o.IsInvariable) return;
+            if (isTransformLocked(o)) return;
             const GizmoDragTransform start = dragStartOf(o);
             glm::mat4 m = ComposeTransform(start.position, start.rotation, start.scale);
             glm::mat4 newM = delta * m;
@@ -7519,7 +7627,7 @@ void Engine::renderViewport() {
             std::unordered_set<int> selectedSet;
             for (int id : selectedObjectIds) {
               SceneObject *candidate = findObjectById(id);
-              if (candidate && !candidate->IsInvariable) {
+              if (candidate && !isTransformLocked(*candidate)) {
                 selectedSet.insert(id);
               }
             }
@@ -7543,7 +7651,7 @@ void Engine::renderViewport() {
             };
             for (int id : selectedObjectIds) {
               SceneObject *candidate = findObjectById(id);
-              if (!candidate || candidate->IsInvariable) continue;
+              if (!candidate || isTransformLocked(*candidate)) continue;
               if (!hasSelectedAncestor(id)) {
                 selectedRoots.push_back(id);
               }
@@ -7612,7 +7720,7 @@ void Engine::renderViewport() {
                 continue;
 
               SceneObject &o = *itObj;
-              if (o.IsInvariable)
+              if (isTransformLocked(o))
                 continue;
               const GizmoDragTransform objectStart = dragStartOf(o);
               bool changed = false;
@@ -8601,7 +8709,6 @@ void Engine::renderViewport() {
       }
     };
 
-    const float toolbarPadding = 6.0f;
     const float toolbarSpacing = 5.0f;
     const ImVec2 gizmoIconButtonSize(32.0f, 24.0f);
     std::unordered_map<int, const SceneObject *> idLookup;
@@ -8740,24 +8847,22 @@ void Engine::renderViewport() {
     ImU32 iconColor = ImGui::GetColorU32(ImVec4(0.95f, 0.98f, 1.0f, 0.95f));
     ImU32 toolbarBg = ImGui::GetColorU32(bgCol);
     ImU32 toolbarOutline = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.0f));
-    const float toolbarFrameBleed = 2.0f;
-
     if (showViewportToolbar) {
       const ImGuiWindowFlags toolbarWindowFlags =
           ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-          ImGuiWindowFlags_NoScrollWithMouse |
-          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
-          ImGuiWindowFlags_NoNav;
+          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
+          (scrollToolbar ? ImGuiWindowFlags_AlwaysVerticalScrollbar :
+                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
       ImGui::SetCursorScreenPos(ImVec2(toolbarRectMin.x - toolbarFrameBleed,
                                        toolbarRectMin.y - toolbarFrameBleed));
       ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                           ImVec2(toolbarPadding + toolbarFrameBleed,
                                  toolbarPadding + toolbarFrameBleed));
       ImGui::BeginChild("##SceneViewportToolbar",
-                        ImVec2(toolbarSizeCache.x + toolbarFrameBleed * 2.0f,
-                               toolbarSizeCache.y + toolbarFrameBleed * 2.0f),
-                        false, toolbarWindowFlags);
+                        ImVec2(toolbarSize.x + toolbarFrameBleed * 2.0f,
+                               toolbarSize.y + toolbarFrameBleed * 2.0f),
+                        ImGuiChildFlags_AlwaysUseWindowPadding, toolbarWindowFlags);
       ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
                           ImVec2(toolbarSpacing, toolbarSpacing));
       // The custom buttons below flatten their fills over the panel tone; the stock widgets
@@ -8773,7 +8878,7 @@ void Engine::renderViewport() {
       ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, GizmoToolbar::ScaleColor(hoverCol, 0.86f));
       ImGui::PushStyleColor(ImGuiCol_FrameBgActive, GizmoToolbar::ScaleColor(activeCol, 0.92f));
       ImGui::PushStyleColor(ImGuiCol_Text, textCol);
-      ImGui::PushClipRect(imageMin, imageMax, false);
+      ImGui::PushClipRect(imageMin, imageMax, true);
 
       ImDrawList *toolbarDrawList = ImGui::GetWindowDrawList();
       ImDrawListSplitter splitter;
@@ -8847,21 +8952,24 @@ void Engine::renderViewport() {
         mCurrentGizmoMode = ImGuizmo::LOCAL;
       }
 
+      auto nextToolbarItem = [&](float spacing = -1.0f) {
+        if (!toolbarVertical) ImGui::SameLine(0.0f, spacing);
+      };
       gizmoButton("##gizmo_move", GizmoToolbar::Icon::Translate,
                   ImGuizmo::TRANSLATE, "Translate");
-      ImGui::SameLine(0.0f, toolbarSpacing);
+      nextToolbarItem(toolbarSpacing);
       gizmoButton("##gizmo_rotate", GizmoToolbar::Icon::Rotate,
                   ImGuizmo::ROTATE, "Rotate");
-      ImGui::SameLine(0.0f, toolbarSpacing);
+      nextToolbarItem(toolbarSpacing);
       gizmoButton("##gizmo_scale", GizmoToolbar::Icon::Scale, ImGuizmo::SCALE,
                   "Scale");
       if (use2DGizmos) {
-        ImGui::SameLine(0.0f, toolbarSpacing);
+        nextToolbarItem(toolbarSpacing);
         gizmoButton("##gizmo_bounds_2d", GizmoToolbar::Icon::Bounds,
                     ImGuizmo::BOUNDS, "Rect scale");
       }
       if (!use2DGizmos) {
-        ImGui::SameLine(0.0f, toolbarSpacing);
+        nextToolbarItem(toolbarSpacing);
         if (meshEditMode) {
           if (GizmoToolbar::ModeButton(
                   "UV", meshEditSelectionMode == MeshEditSelectionMode::UV,
@@ -8869,7 +8977,7 @@ void Engine::renderViewport() {
             meshEditSelectionMode = MeshEditSelectionMode::UV;
             meshEditTriangleSelection = false;
           }
-          ImGui::SameLine(0.0f, toolbarSpacing * 0.6f);
+          nextToolbarItem(toolbarSpacing * 0.6f);
           if (GizmoToolbar::ModeButton("Extrude", meshEditExtrudeMode,
                                        ImVec2(68, 24), baseCol, accentCol,
                                        textCol)) {
@@ -8879,12 +8987,12 @@ void Engine::renderViewport() {
             ImGui::SetTooltip(
                 "Toggle extrude mode (Shift to extrude, Shift+Ctrl for seams)");
           }
-          ImGui::SameLine(0.0f, toolbarSpacing * 0.8f);
+          nextToolbarItem(toolbarSpacing * 0.8f);
           if (GizmoToolbar::ModeButton("AutoUV", meshEditAutoUV, ImVec2(62, 24),
                                        baseCol, accentCol, textCol)) {
             meshEditAutoUV = !meshEditAutoUV;
           }
-          ImGui::SameLine(0.0f, toolbarSpacing * 0.6f);
+          nextToolbarItem(toolbarSpacing * 0.6f);
           if (GizmoToolbar::TextButton("Mats", false, ImVec2(46, 24), baseBtn,
                                        hoverBtn, activeBtn, accent,
                                        iconColor)) {
@@ -9022,7 +9130,7 @@ void Engine::renderViewport() {
             ImGui::EndPopup();
           }
           if (meshEditSelectionMode == MeshEditSelectionMode::UV) {
-            ImGui::SameLine(0.0f, toolbarSpacing * 0.6f);
+            nextToolbarItem(toolbarSpacing * 0.6f);
             if (GizmoToolbar::TextButton("UV Move", false, ImVec2(62, 24),
                                          baseBtn, hoverBtn, activeBtn, accent,
                                          iconColor)) {
@@ -9042,7 +9150,7 @@ void Engine::renderViewport() {
               ImGui::EndPopup();
             }
           }
-          ImGui::SameLine(0.0f, toolbarSpacing * 0.8f);
+          nextToolbarItem(toolbarSpacing * 0.8f);
           ImGui::BeginDisabled(!meshEditLoaded || meshEditPath.empty());
           if (GizmoToolbar::TextButton("Save", meshEditDirty, ImVec2(52, 24),
                                        baseBtn, hoverBtn, activeBtn, accent,
@@ -9064,14 +9172,14 @@ void Engine::renderViewport() {
         }
       }
       if (!use2DGizmos) {
-        ImGui::SameLine(0.0f, toolbarSpacing);
+        nextToolbarItem(toolbarSpacing);
         gizmoButton("##gizmo_bounds", GizmoToolbar::Icon::Bounds,
                     ImGuizmo::BOUNDS, "Rect scale");
-        ImGui::SameLine(0.0f, toolbarSpacing);
+        nextToolbarItem(toolbarSpacing);
         gizmoButton("##gizmo_universal", GizmoToolbar::Icon::Universal,
                     ImGuizmo::UNIVERSAL, "Universal");
 
-        ImGui::SameLine(0.0f, toolbarSpacing * 1.25f);
+        nextToolbarItem(toolbarSpacing * 1.25f);
         if (toolbarIconButton("##mode_local", GizmoToolbar::Icon::LocalMode,
                               mCurrentGizmoMode == ImGuizmo::LOCAL)) {
           mCurrentGizmoMode = ImGuizmo::LOCAL;
@@ -9079,7 +9187,7 @@ void Engine::renderViewport() {
         if (ImGui::IsItemHovered()) {
           ImGui::SetTooltip("Local");
         }
-        ImGui::SameLine(0.0f, toolbarSpacing * 0.8f);
+        nextToolbarItem(toolbarSpacing * 0.8f);
         if (toolbarIconButton("##mode_world", GizmoToolbar::Icon::WorldMode,
                               mCurrentGizmoMode == ImGuizmo::WORLD)) {
           mCurrentGizmoMode = ImGuizmo::WORLD;
@@ -9090,7 +9198,7 @@ void Engine::renderViewport() {
       }
 
       if (use2DGizmos) {
-        ImGui::SameLine(0.0f, toolbarSpacing * 1.25f);
+        nextToolbarItem(toolbarSpacing * 1.25f);
         const bool freeform = world2DEditMode == World2DEditMode::Freeform;
         if (toolbarIconButton("##mode_freeform",
                               GizmoToolbar::Icon::FreeformMode, freeform)) {
@@ -9099,7 +9207,7 @@ void Engine::renderViewport() {
         if (ImGui::IsItemHovered()) {
           ImGui::SetTooltip("Freeform: place and transform sprites and SceneOBJs anywhere.");
         }
-        ImGui::SameLine(0.0f, toolbarSpacing * 0.8f);
+        nextToolbarItem(toolbarSpacing * 0.8f);
         if (toolbarIconButton("##mode_assemblage",
                               GizmoToolbar::Icon::AssemblageMode, !freeform)) {
           world2DEditMode = World2DEditMode::Assemblage;
@@ -9110,7 +9218,7 @@ void Engine::renderViewport() {
         }
       }
 
-      ImGui::SameLine(0.0f, toolbarSpacing);
+      nextToolbarItem(toolbarSpacing);
       bool snapActive = use2DGizmos ? pixelGridSnapEnabled : useSnap;
       if (toolbarIconButton("##snap_toggle", GizmoToolbar::Icon::SnapToggle,
                             snapActive)) {
@@ -9125,14 +9233,14 @@ void Engine::renderViewport() {
       }
 
       if (use2DGizmos && pixelGridSnapEnabled) {
-        ImGui::SameLine();
+        nextToolbarItem();
         ImGui::SetNextItemWidth(86.0f);
         if (ImGui::DragInt("##pixelSnapStep", &pixelGridSnapStep, 0.5f, 1, 64,
                            "%d px")) {
           pixelGridSnapStep = std::clamp(pixelGridSnapStep, 1, 64);
         }
       } else if (!use2DGizmos && useSnap) {
-        ImGui::SameLine();
+        nextToolbarItem();
         ImGui::SetNextItemWidth(100);
         if (mCurrentGizmoOperation == ImGuizmo::ROTATE) {
           ImGui::DragFloat("##snapAngle", &rotationSnapValue, 1.0f, 1.0f, 90.0f,
@@ -9145,7 +9253,7 @@ void Engine::renderViewport() {
       }
 
       bool toolbarEditorSettingsChanged = false;
-      ImGui::SameLine(0.0f, toolbarSpacing * 1.25f);
+      nextToolbarItem(toolbarSpacing * 1.25f);
       if (toolbarIconButton("##gizmo_toggle", GizmoToolbar::Icon::GizmoToggle,
                             showSceneGizmos)) {
         showSceneGizmos = !showSceneGizmos;
@@ -9154,7 +9262,7 @@ void Engine::renderViewport() {
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Toggle light/camera scene symbols");
       }
-      ImGui::SameLine(0.0f, toolbarSpacing * 0.35f);
+      nextToolbarItem(toolbarSpacing * 0.35f);
       if (ImGui::ArrowButton("##scene_gizmo_settings_arrow", ImGuiDir_Down)) {
         ImGui::OpenPopup("##scene_gizmo_settings_popup");
       }
@@ -9238,7 +9346,7 @@ void Engine::renderViewport() {
 
         ImGui::EndPopup();
       }
-      ImGui::SameLine(0.0f, toolbarSpacing * 0.8f);
+      nextToolbarItem(toolbarSpacing * 0.8f);
       if (use2DGizmos) {
         if (toolbarIconButton("##grid_toggle_2d",
                               GizmoToolbar::Icon::GridToggle,
@@ -9259,7 +9367,7 @@ void Engine::renderViewport() {
           ImGui::SetTooltip("Toggle 3D grid");
         }
       }
-      ImGui::SameLine(0.0f, toolbarSpacing * 0.8f);
+      nextToolbarItem(toolbarSpacing * 0.8f);
       const bool uiWorldToggleActive =
           project2DPipeline ? uiCanvasPreviewEnabled
                             : (uiCanvasPreviewEnabled && uiWorldMode);
@@ -9288,38 +9396,56 @@ void Engine::renderViewport() {
 
       ImGui::EndGroup();
 
-      ImVec2 groupMin = ImGui::GetItemRectMin();
-      ImVec2 groupMax = ImGui::GetItemRectMax();
-      ImVec2 bgMin =
-          ImVec2(groupMin.x - toolbarPadding, groupMin.y - toolbarPadding);
-      ImVec2 bgMax =
-          ImVec2(groupMax.x + toolbarPadding, groupMax.y + toolbarPadding);
-
-      splitter.SetCurrentChannel(toolbarDrawList, 0);
-      float rounding = 10.0f;
-      ImGui::ShadeRect(toolbarDrawList, bgMin, bgMax, toolbarBg,
-                       ImGuiShadeClass_MenuBar, ImGuiShadeState_Normal, rounding,
-                       ImDrawFlags_RoundCornersAll);
-      toolbarDrawList->AddRect(bgMin, bgMax, toolbarOutline, rounding,
-                               ImDrawFlags_RoundCornersAll, 1.5f);
-
-      splitter.Merge(toolbarDrawList);
-
-      toolbarSizeCache = ImVec2(bgMax.x - bgMin.x, bgMax.y - bgMin.y);
-      toolbarRectMin = bgMin;
-      toolbarRectMax = bgMax;
+      const ImVec2 groupMin = ImGui::GetItemRectMin();
+      const ImVec2 groupMax = ImGui::GetItemRectMax();
+      if (groupMax.x > groupMin.x && groupMax.y > groupMin.y) {
+        toolbarSizeCache = ImVec2(groupMax.x - groupMin.x + toolbarPadding * 2.0f,
+                                  groupMax.y - groupMin.y + toolbarPadding * 2.0f);
+      }
 
       const bool toolbarWindowHovered = ImGui::IsWindowHovered(
           ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
       if (toolbarWindowHovered) {
         blockSelection = true;
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+          toolbarRightHeld = true;
+          toolbarPressedOnEmpty = ImGui::GetCurrentContext()->HoveredId == 0 &&
+              mouse.x < toolbarRectMin.x + toolbarSizeCache.x;
+          toolbarGrabOffset = ImVec2(mouse.x - toolbarRectMin.x,
+                                    mouse.y - toolbarRectMin.y);
+        }
       }
+      if (toolbarDragging)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+
       ImGui::PopClipRect();
+      splitter.SetCurrentChannel(toolbarDrawList, 0);
+      toolbarDrawList->PushClipRect(imageMin, imageMax, false);
+      const float rounding = 10.0f;
+      ImGui::ShadeRect(toolbarDrawList, toolbarRectMin, toolbarRectMax, toolbarBg,
+                       ImGuiShadeClass_MenuBar, ImGuiShadeState_Normal, rounding,
+                       ImDrawFlags_RoundCornersAll);
+      toolbarDrawList->AddRect(toolbarRectMin, toolbarRectMax, toolbarOutline,
+                               rounding, ImDrawFlags_RoundCornersAll, 1.5f);
+      toolbarDrawList->PopClipRect();
+      splitter.Merge(toolbarDrawList);
+
       ImGui::PopStyleColor(7);
       ImGui::PopStyleVar();
       ImGui::EndChild();
       ImGui::PopStyleVar();
     }
+    if (toolbarSettingsRequested) {
+      ImGui::OpenPopup(toolbarPopup);
+    }
+    if (ImGui::BeginPopup(toolbarPopup)) {
+      blockSelection = true;
+      if (ImGui::MenuItem("Vertical", nullptr, &sceneViewportToolbarVertical)) {
+        saveEditorUserSettings();
+      }
+      ImGui::EndPopup();
+    }
+    toolbarSettingsOpen = ImGui::IsPopupOpen(toolbarPopup);
 
     if (toolbarAllowed && selectedRMeshObject) {
       struct RMeshModeIcon {
@@ -9806,11 +9932,6 @@ void Engine::renderViewport() {
       ImGui::EndPopup();
     }
 
-    if (cursorLocked && !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-      cursorLocked = false;
-      camera.velocity = glm::vec3(0.0f);
-      camera.firstMouse = true;
-    }
     if (cursorLocked) {
       viewportController.setFocused(true);
     }

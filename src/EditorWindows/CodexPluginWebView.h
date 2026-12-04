@@ -3,6 +3,10 @@
 #if defined(MODULARITY_HAS_WPE_WEBKIT)
 #include <glad/glad.h>
 #include <dlfcn.h>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
 #include <wpe/webkit.h>
 #include <wpe/headless/wpe-headless.h>
 
@@ -47,6 +51,37 @@ struct CodexWebKitApi {
     MODU_WPE_SYMBOLS(MODU_DECLARE_WPE)
 #undef MODU_DECLARE_WPE
 
+    // build.sh bundles libraries the system WebKit links against but the system lacks (a
+    // partial upgrade) into WPEWebKit/deps. Load them globally first so the system WebKit binds
+    // to them, and put the folder on LD_LIBRARY_PATH for WebKit's helper processes.
+    static void PreloadBundledDeps(const std::filesystem::path& dir) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec)) return;
+        std::vector<std::string> pending;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec)) pending.push_back(entry.path().string());
+        }
+        if (pending.empty()) return;
+        // One bundled library can need another (libjxl needs libjxl_cms): retry until no progress.
+        bool progress = true;
+        while (!pending.empty() && progress) {
+            progress = false;
+            for (auto it = pending.begin(); it != pending.end();) {
+                if (dlopen(it->c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+                    it = pending.erase(it);
+                    progress = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        std::string value = dir.string();
+        if (const char* old = std::getenv("LD_LIBRARY_PATH")) {
+            if (*old) { value += ':'; value += old; }
+        }
+        setenv("LD_LIBRARY_PATH", value.c_str(), 1);
+    }
+
     bool Load() {
         if (library) return true;
         // Prefer the WebKit bundled next to the executable, then the working directory, then the system.
@@ -56,7 +91,11 @@ struct CodexWebKitApi {
         ec.clear();
         const auto cwd = std::filesystem::current_path(ec);
         if (!library && !ec) library = dlopen((cwd / "WPEWebKit/lib/libWPEWebKit-2.0.so.1").c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!library) library = dlopen("libWPEWebKit-2.0.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!library) {
+            if (!exeDir.empty()) PreloadBundledDeps(exeDir / "WPEWebKit/deps");
+            if (!cwd.empty() && cwd != exeDir) PreloadBundledDeps(cwd / "WPEWebKit/deps");
+            library = dlopen("libWPEWebKit-2.0.so.1", RTLD_NOW | RTLD_LOCAL);
+        }
         if (!library) {
             const char* detail = dlerror();
             error = detail ? detail : "WPE WebKit is unavailable.";

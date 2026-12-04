@@ -1,0 +1,18 @@
+add ModuCPP;
+add ModuEngine;
+public class Fatfuck : ModuNode {
+    [ObjectRef] public SceneObj Player;
+    [ObjectRef] public SceneObj Canvas;
+    public float interval = 1.0f;
+    public float stamina = 20;
+    public float staminaDecreaseAmount = 4;
+    private float timer = 0.0f;
+    private float currentStamina = 0;
+    private Vector3 lastPosition;
+    void Begin() {
+        lastPosition = Player.Transform.Position;
+    }
+    void TickUpdate() {
+        
+    }
+}

@@ -961,6 +961,9 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
         ImGui::SetNextItemOpen(true, ImGuiCond_Always);
     bool nodeOpen = ImGui::TreeNodeEx((void*)(intptr_t)obj.id, flags, "%s", "");
     ImGui::PopItemFlag();
+#if !MODULARITY_RUNTIME_ONLY
+    drawModuNetRowMark(obj.id);  // collaborators' selections, in their colour
+#endif
 
     if (gHierarchyNavCaptureSuppress == 0) {
         HierarchyNavRow navRow;

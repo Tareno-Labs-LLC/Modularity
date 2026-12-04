@@ -1067,7 +1067,7 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
             "ReflectionCast",
             "hasReflectionCast",
             "reflectionCastEnabled",
-            {"reflectionCastUpdateMode", "reflectionCastBox", "reflectionCastBlend", "reflectionCastIntensity", "reflectionCastResolution"},
+            {"reflectionCastUpdateMode", "reflectionCastBox", "reflectionCastBlend", "reflectionCastIntensity", "reflectionCastResolution", "reflectionCastBoxProjection"},
             {},
             {},
             {
@@ -1076,6 +1076,7 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
                 {"reflectionCastBlend", "blend"},
                 {"reflectionCastIntensity", "intensity"},
                 {"reflectionCastResolution", "resolution"},
+                {"reflectionCastBoxProjection", "boxProjection"},
             },
             {
                 {"updateMode", "reflectionCastUpdateMode"},
@@ -1083,6 +1084,7 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
                 {"blend", "reflectionCastBlend"},
                 {"intensity", "reflectionCastIntensity"},
                 {"resolution", "reflectionCastResolution"},
+                {"boxProjection", "reflectionCastBoxProjection"},
             }
         },
         {
@@ -1386,6 +1388,26 @@ bool WriteModularScene(std::ostream& out,
     WriteField(out, 4, "skyboxGiMaxExtent", doc.settings.count("skyboxGiMaxExtent") ? doc.settings["skyboxGiMaxExtent"] : "60");
     WriteField(out, 4, "skyboxGiConeSteps", doc.settings.count("skyboxGiConeSteps") ? doc.settings["skyboxGiConeSteps"] : "24");
     WriteField(out, 4, "skyboxGiBounces", doc.settings.count("skyboxGiBounces") ? doc.settings["skyboxGiBounces"] : "2");
+    WriteField(out, 4, "skyboxGiVolumeMode", doc.settings.count("skyboxGiVolumeMode") ? doc.settings["skyboxGiVolumeMode"] : "0");
+    WriteField(out, 4, "skyboxGiAoStrength", doc.settings.count("skyboxGiAoStrength") ? doc.settings["skyboxGiAoStrength"] : "1");
+    WriteField(out, 4, "skyboxGiSpecular", doc.settings.count("skyboxGiSpecular") ? doc.settings["skyboxGiSpecular"] : "0");
+    WriteField(out, 4, "skyboxGiUpdateRate", doc.settings.count("skyboxGiUpdateRate") ? doc.settings["skyboxGiUpdateRate"] : "30");
+    WriteField(out, 4, "skyboxGiDynamicObjects", doc.settings.count("skyboxGiDynamicObjects") ? doc.settings["skyboxGiDynamicObjects"] : "1");
+    WriteField(out, 4, "skyboxGiVoxelShadows", doc.settings.count("skyboxGiVoxelShadows") ? doc.settings["skyboxGiVoxelShadows"] : "1");
+    WriteField(out, 4, "skyboxGiViewMode", doc.settings.count("skyboxGiViewMode") ? doc.settings["skyboxGiViewMode"] : "0");
+    WriteField(out, 4, "skyboxGiDiffuseCones", doc.settings.count("skyboxGiDiffuseCones") ? doc.settings["skyboxGiDiffuseCones"] : "6");
+    WriteField(out, 4, "skyboxGiScreenSpace", doc.settings.count("skyboxGiScreenSpace") ? doc.settings["skyboxGiScreenSpace"] : "1");
+    WriteField(out, 4, "skyboxGiScreenScale", doc.settings.count("skyboxGiScreenScale") ? doc.settings["skyboxGiScreenScale"] : "0.5");
+    WriteField(out, 4, "skyboxGiUpsampleSharpness", doc.settings.count("skyboxGiUpsampleSharpness") ? doc.settings["skyboxGiUpsampleSharpness"] : "1");
+    WriteField(out, 4, "skyboxGiCullOffscreen", doc.settings.count("skyboxGiCullOffscreen") ? doc.settings["skyboxGiCullOffscreen"] : "1");
+    WriteField(out, 4, "skyboxGiCullMargin", doc.settings.count("skyboxGiCullMargin") ? doc.settings["skyboxGiCullMargin"] : "10");
+    WriteField(out, 4, "skyboxGiBakedEnabled", doc.settings.count("skyboxGiBakedEnabled") ? doc.settings["skyboxGiBakedEnabled"] : "0");
+    WriteField(out, 4, "skyboxGiBakePath", doc.settings.count("skyboxGiBakePath") ? doc.settings["skyboxGiBakePath"] : "", true);
+    WriteField(out, 4, "skyboxGiBakeProbeSpacing", doc.settings.count("skyboxGiBakeProbeSpacing") ? doc.settings["skyboxGiBakeProbeSpacing"] : "0.5");
+    WriteField(out, 4, "skyboxGiBakeResolution", doc.settings.count("skyboxGiBakeResolution") ? doc.settings["skyboxGiBakeResolution"] : "256");
+    WriteField(out, 4, "skyboxGiBakeNormalOffset", doc.settings.count("skyboxGiBakeNormalOffset") ? doc.settings["skyboxGiBakeNormalOffset"] : "0.35");
+    WriteField(out, 4, "skyboxGiBakedIntensity", doc.settings.count("skyboxGiBakedIntensity") ? doc.settings["skyboxGiBakedIntensity"] : "1");
+    WriteField(out, 4, "skyboxGiBakedAoStrength", doc.settings.count("skyboxGiBakedAoStrength") ? doc.settings["skyboxGiBakedAoStrength"] : "1");
     WriteField(out, 4, "skyboxSunTexture", doc.settings.count("skyboxSunTexture") ? doc.settings["skyboxSunTexture"] : "", true);
     WriteField(out, 4, "skyboxMoonTexture", doc.settings.count("skyboxMoonTexture") ? doc.settings["skyboxMoonTexture"] : "", true);
     WriteField(out, 4, "skyboxScrollTexture", doc.settings.count("skyboxScrollTexture") ? doc.settings["skyboxScrollTexture"] : "", true);
@@ -1738,6 +1760,26 @@ void EmitFlatSceneDocument(std::ostream& out, const FlatSceneDocument& doc) {
             "skyboxGiMaxExtent",
             "skyboxGiConeSteps",
             "skyboxGiBounces",
+            "skyboxGiVolumeMode",
+            "skyboxGiAoStrength",
+            "skyboxGiSpecular",
+            "skyboxGiUpdateRate",
+            "skyboxGiDynamicObjects",
+            "skyboxGiVoxelShadows",
+            "skyboxGiViewMode",
+            "skyboxGiDiffuseCones",
+            "skyboxGiScreenSpace",
+            "skyboxGiScreenScale",
+            "skyboxGiUpsampleSharpness",
+            "skyboxGiCullOffscreen",
+            "skyboxGiCullMargin",
+            "skyboxGiBakedEnabled",
+            "skyboxGiBakePath",
+            "skyboxGiBakeProbeSpacing",
+            "skyboxGiBakeResolution",
+            "skyboxGiBakeNormalOffset",
+            "skyboxGiBakedIntensity",
+            "skyboxGiBakedAoStrength",
             "skyboxSunTexture",
             "skyboxMoonTexture",
             "skyboxScrollTexture",
@@ -1805,7 +1847,7 @@ void EmitFlatSceneDocument(std::ostream& out, const FlatSceneDocument& doc) {
             "pcAudioEnabled", "pcAudioJumpClip", "pcAudioLandClip", "pcAudioVolume", "pcAudioRunVolumeScale", "pcAudioLandVolumeScale", "pcAudioPitchVariance", "pcAudioStepCount",
             "hasAudioSource", "audioEnabled", "audioClip", "audioVolume", "audioPitch", "audioLoop", "audioPlayOnStart", "audioSpatial",
             "audioSpatialBlend", "audioMinDistance", "audioMaxDistance", "audioRolloffMode", "audioRolloff", "audioCustomMidDistance",
-            "audioCustomMidGain", "audioCustomEndGain",
+            "audioCustomMidGain", "audioCustomEndGain", "audioReverbZoneMix", "audioBypassReverbZones",
             "hasAudioFX", "afxEnabled", "afxGlobal", "afxChain",
             "hasVideoPlayer", "videoEnabled", "videoPath", "videoPlayOnAwake", "videoLoop", "videoPlaybackSpeed",
             "videoFlipX", "videoFlipY", "videoPlayAudioFromVideo", "videoRouteAudioToSource", "videoOutputAudioSourceObjectId", "videoAudioVolume",
@@ -1826,6 +1868,11 @@ void EmitFlatSceneDocument(std::ostream& out, const FlatSceneDocument& doc) {
             "reverbMinDistance", "reverbMaxDistance", "reverbRoom", "reverbRoomHF", "reverbRoomLF", "reverbDecayTime", "reverbDecayHFRatio",
             "reverbReflections", "reverbReflectionsDelay", "reverbReverb", "reverbReverbDelay", "reverbHFReference", "reverbLFReference",
             "reverbRoomRolloffFactor", "reverbDiffusion", "reverbDensity",
+            "reverbFormat", "reverbLegacy", "reverbEnvPreset", "reverbPriority", "reverbTransitionTime",
+            "reverbExteriorLevel", "reverbExteriorDistance", "reverbEnvRoomSize", "reverbEnvDecayTime",
+            "reverbEnvPreDelay", "reverbEnvReflectionsLevel", "reverbEnvReflectionDensity", "reverbEnvLateLevel",
+            "reverbEnvDiffusion", "reverbEnvHFDamping", "reverbEnvHFCrossover", "reverbEnvLFDamping",
+            "reverbEnvLFCrossover", "reverbEnvWetLevel", "reverbEnvStereoWidth",
             "hasGroundBakedType", "groundBakedEnabled", "groundBakedInclude", "groundBakedAreaCost",
             "hasObsticleObject", "obsticleEnabled", "obsticleCarve", "obsticlePadding",
             "hasMapRoot", "mapRootEnabled", "mapRootId", "mapRootStartSector", "mapRootActiveSector",
@@ -1964,8 +2011,8 @@ void EmitFlatSceneDocument(std::ostream& out, const FlatSceneDocument& doc) {
             "lightColor", "lightType", "lightIntensity", "lightRange", "lightEdgeFade", "lightInner", "lightOuter",
             "lightSize", "lightCastShadows", "lightSoftShadows", "lightShadowBias", "lightShadowSoftness", "lightShadowResolution",
             "lightShadowOpacity", "lightDynamicShadowOpacity", "lightShadowOpacityOutside", "lightShadowOpacityMin",
-            "lightShadowOpacityMax", "lightShadowOpacityFadeIn", "lightShadowOpacityFadeOut", "lightEnabled",
-            "reflectionCastEnabled", "reflectionCastUpdateMode", "reflectionCastBox", "reflectionCastBlend", "reflectionCastIntensity", "reflectionCastResolution",
+            "lightShadowOpacityMax", "lightShadowOpacityFadeIn", "lightShadowOpacityFadeOut", "lightEnabled", "lightBakeMode",
+            "reflectionCastEnabled", "reflectionCastUpdateMode", "reflectionCastBox", "reflectionCastBlend", "reflectionCastIntensity", "reflectionCastResolution", "reflectionCastBoxProjection",
             "light2dEnabled", "light2dType", "light2dColor", "light2dIntensity", "light2dRadius", "light2dInnerRadius",
             "light2dOuterRadius", "light2dFalloffStrength", "light2dInnerSpotAngle", "light2dOuterSpotAngle",
             "light2dBlendStyle", "light2dOrder", "light2dOverlap", "light2dShadowStrength", "light2dVolumetric",
@@ -2465,6 +2512,42 @@ bool SceneSerializer::loadSceneDeferred(const fs::path& filePath,
                                                            outMetadata);
     } catch (const std::exception& e) {
         std::cerr << "Failed to load scene deferred: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool SceneSerializer::writeSceneText(std::string& out,
+                                     const std::vector<SceneObject>& objects,
+                                     int nextId,
+                                     float timeOfDay,
+                                     const SkyboxSettings& skyboxSettings) {
+    try {
+        std::ostringstream text;
+        if (!SceneSerializationInternal::WriteLegacySceneStream(text, objects, nextId, timeOfDay, skyboxSettings)) {
+            return false;
+        }
+        // Same step a modular save takes, so paths resolve in any clone of the project.
+        out = SceneSerializationInternal::MakeSceneTextPathsPortable(text.str());
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to write scene text: " << e.what() << std::endl;
+        return false;
+    }
+}
+
+bool SceneSerializer::readSceneText(const std::string& text,
+                                    std::vector<SceneObject>& objects,
+                                    int& nextId,
+                                    float* outTimeOfDay,
+                                    SkyboxSettings* outSkyboxSettings,
+                                    bool deferAssetLoading) {
+    try {
+        std::istringstream in(text);
+        int version = 0;
+        return SceneSerializationInternal::LoadLegacySceneStream(in, objects, nextId, version, outTimeOfDay,
+                                                                 outSkyboxSettings, deferAssetLoading, nullptr);
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to read scene text: " << e.what() << std::endl;
         return false;
     }
 }

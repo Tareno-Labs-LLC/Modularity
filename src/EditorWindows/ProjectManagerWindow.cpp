@@ -6697,18 +6697,17 @@ void Engine::renderProjectBrowserPanel() {
         if (DrawSettingSection("[G]", Loc::T("SETTINGS_PHYSICS_GLOBAL_SIMULATION", "Global Simulation"), Loc::T("SETTINGS_PHYSICS_GLOBAL_SIMULATION_DESC", "Project-wide gravity, timing, and solver defaults."))) {
             if (visible(ProjectSettingsVisibilityMode::Simple, "Global Simulation", "Physics Backend", "physics engine backend jolt physx")) {
                 changed |= DrawSettingRow(Loc::T("SETTINGS_PHYSICS_PHYSICS_BACKEND", "Physics Backend"),
-                                          Loc::T("SETTINGS_PHYSICS_PHYSICS_BACKEND_DESC", "Engine used for 3D simulation. Jolt is the cross-platform default (works on Android). PhysX is available on desktop only. Switching rebuilds the active physics world."),
+                                          Loc::T("SETTINGS_PHYSICS_PHYSICS_BACKEND_DESC", "Engine used for 3D simulation. Jolt is the built-in cross-platform default (works on Android). Other engines, such as PhysX, are optional physics modules installed in the physics folder next to the engine. Switching rebuilds the active physics world."),
                                           [&]() {
-                    const PhysicsBackendType options[] = { PhysicsBackendType::Jolt, PhysicsBackendType::PhysX };
-                    int currentIdx = (physicsSettings.backend == PhysicsBackendType::PhysX) ? 1 : 0;
-                    const char* preview = PhysicsBackendLabel(physicsSettings.backend);
+                    const std::vector<PhysicsBackendInfo>& options = GetAvailablePhysicsBackends();
+                    const std::string previewLabel = PhysicsBackendDisplayLabel(physicsSettings.backend);
                     bool rowChanged = false;
-                    if (ImGui::BeginCombo("##PhysicsBackend", preview)) {
-                        for (int i = 0; i < (int)(sizeof(options) / sizeof(options[0])); ++i) {
-                            const bool selected = (i == currentIdx);
-                            if (ImGui::Selectable(PhysicsBackendLabel(options[i]), selected)) {
-                                if (options[i] != physicsSettings.backend) {
-                                    physicsSettings.backend = options[i];
+                    if (ImGui::BeginCombo("##PhysicsBackend", previewLabel.c_str())) {
+                        for (const PhysicsBackendInfo& option : options) {
+                            const bool selected = (option.id == physicsSettings.backend);
+                            if (ImGui::Selectable(option.label.c_str(), selected)) {
+                                if (!selected) {
+                                    physicsSettings.backend = option.id;
                                     if (physics) physics->shutdown();
                                     physics = CreatePhysicsBackend(physicsSettings.backend);
                                     if (physics) {
@@ -6719,6 +6718,10 @@ void Engine::renderProjectBrowserPanel() {
                                 }
                             }
                             if (selected) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::Separator();
+                        if (ImGui::Selectable("Rescan physics modules")) {
+                            RescanPhysicsBackends();
                         }
                         ImGui::EndCombo();
                     }
@@ -6748,6 +6751,19 @@ void Engine::renderProjectBrowserPanel() {
                 changed |= DrawSettingRow(Loc::T("SETTINGS_PHYSICS_SOLVER_ITERATIONS", "Solver Iterations"), Loc::T("SETTINGS_PHYSICS_SOLVER_ITERATIONS_DESC", "More iterations improve stability at a CPU cost."), [&]() {
                     if (ImGui::DragInt("##PhysicsSolverIterations", &physicsSettings.solverIterations, 1.0f, 1, 64)) {
                         physicsSettings.solverIterations = std::clamp(physicsSettings.solverIterations, 1, 64);
+                        physics->setProjectSettings(physicsSettings);
+                        return true;
+                    }
+                    return false;
+                });
+            }
+            if (visible(ProjectSettingsVisibilityMode::Advanced, "Global Simulation", "Collision Accuracy", "ccd tunneling penetration slop speculative vr hands")) {
+                changed |= DrawSettingRow(Loc::T("SETTINGS_PHYSICS_COLLISION_ACCURACY", "Collision Accuracy"), Loc::T("SETTINGS_PHYSICS_COLLISION_ACCURACY_DESC", "Higher levels let less penetration through and catch fast/rotating bodies earlier. Use High or Precise for VR hands and small fast props (Jolt)."), [&]() {
+                    static const char* kAccuracyLabels[] = { "Standard", "High", "Precise" };
+                    int current = std::clamp(static_cast<int>(physicsSettings.collisionAccuracy), 0, 2);
+                    if (ImGui::Combo("##PhysicsCollisionAccuracy", &current, kAccuracyLabels, IM_ARRAYSIZE(kAccuracyLabels))) {
+                        physicsSettings.collisionAccuracy = static_cast<PhysicsCollisionAccuracy>(current);
+                        physics->setProjectSettings(physicsSettings);
                         return true;
                     }
                     return false;
@@ -6958,6 +6974,15 @@ void Engine::renderProjectBrowserPanel() {
             if (visible(ProjectSettingsVisibilityMode::Simple, "Quality", "Render Scale", "resolution scale global render scale")) {
                 changed |= DrawSettingRow(Loc::T("SETTINGS_GRAPHICS_RENDER_SCALE", "Render Scale"), Loc::T("SETTINGS_GRAPHICS_RENDER_SCALE_DESC", "Scales the runtime render resolution globally. Below 1 renders fewer pixels and stretches up; above 1 supersamples."), [&]() {
                     return ImGui::SliderFloat("##RenderResolutionScale", &graphics.renderResolutionScale, 0.25f, 2.0f, "%.2fx");
+                });
+            }
+            if (visible(ProjectSettingsVisibilityMode::Simple, "Quality", "Missing Material Placeholder", "purple placeholder untextured no texture material missing")) {
+                changed |= DrawSettingRow(Loc::T("SETTINGS_GRAPHICS_MISSING_MATERIAL", "Missing Material Placeholder"), Loc::T("SETTINGS_GRAPHICS_MISSING_MATERIAL_DESC", "Draws objects with no material, shader or texture as the unlit purple placeholder. Off draws them lit in their material colour, so lighting and GI show on them."), [&]() {
+                    if (ImGui::Checkbox("##MissingMaterialPlaceholder", &graphics.missingMaterialPlaceholder)) {
+                        applyProjectGraphicsToRenderer();
+                        return true;
+                    }
+                    return false;
                 });
             }
             if (visible(ProjectSettingsVisibilityMode::Simple, "Quality", "HDR", "high dynamic range bloom")) {

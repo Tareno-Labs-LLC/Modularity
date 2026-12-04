@@ -38,7 +38,7 @@ void main()
 
     vec4 worldPos = model * localPos;
     FragPos = vec3(worldPos);
-    Normal = mat3(transpose(inverse(model))) * localNormal;
+    Normal = transpose(inverse(mat3(model))) * localNormal;
     TexCoord = uvRect.xy + aTexCoord * uvRect.zw;
 
     gl_Position = projection * view * worldPos;

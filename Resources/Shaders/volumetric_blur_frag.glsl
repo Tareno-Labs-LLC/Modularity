@@ -38,6 +38,15 @@ float linearizeDepth(float d)
            (farPlane + nearPlane - z * (farPlane - nearPlane));
 }
 
+// Inf/NaN have an all-ones exponent. Tested on the bits so no compiler fast-math
+// assumption can fold the check away. One non-finite pixel would otherwise grow into
+// a (2R+1)^2 block through the two passes, then a black square after tone mapping.
+vec3 finiteOrZero(vec3 v)
+{
+    uvec3 exponent = floatBitsToUint(v) & uvec3(0x7f800000u);
+    return mix(v, vec3(0.0), vec3(equal(exponent, uvec3(0x7f800000u))));
+}
+
 void main()
 {
     vec3 centerColor = texture(sourceTex, TexCoord).rgb;
@@ -74,5 +83,5 @@ void main()
         }
     }
 
-    FragColor = vec4(sum / max(weightSum, 1e-4), 1.0);
+    FragColor = vec4(finiteOrZero(sum / max(weightSum, 1e-4)), 1.0);
 }
