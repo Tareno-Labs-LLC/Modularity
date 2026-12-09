@@ -13,6 +13,6 @@ public class Fatfuck : ModuNode {
         lastPosition = Player.Transform.Position;
     }
     void TickUpdate() {
-        
+        currentStamina += staminaDecreaseAmount * dt;
     }
 }

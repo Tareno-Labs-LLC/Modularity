@@ -108,6 +108,11 @@ public:
 
     const ModelSceneData* loadModelSceneCached(const std::string& filepath, std::string& errorMsg);
 
+    // Forget the parsed scene for `filepath` so the next loadModelScene re-reads the file. A model
+    // re-exported while the editor is open (renamed bones, new weights) would otherwise keep
+    // serving the hierarchy it had when it was first loaded.
+    void invalidateSceneCache(const std::string& filepath) { cachedScenes.erase(filepath); }
+
     // Get mesh by index
     Mesh* getMesh(int index);
 

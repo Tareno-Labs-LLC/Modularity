@@ -137,7 +137,9 @@ if(MSVC)
     else()
         set(_modularity_debug_info_flags /Zi /FS)
     endif()
-    set(MODULARITY_WARNING_FLAGS /W4 /O2 /permissive- /MP ${_modularity_debug_info_flags})
+    # /bigobj: Engine.cpp (and other large TUs) exceed the default 2^16 COFF section
+    # limit (C1128) in regular Release builds too, not only under ASan.
+    set(MODULARITY_WARNING_FLAGS /W4 /O2 /permissive- /MP /bigobj ${_modularity_debug_info_flags})
 else()
     set(MODULARITY_WARNING_FLAGS -Wall -Wextra -Wpedantic -O2)
 endif()

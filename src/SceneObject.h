@@ -467,6 +467,53 @@ struct ReflectionCastComponent {
     bool boxProjection = false;
 };
 
+// Built-in Mirror (RenderType::Mirror). A port of the MirrorV2 package (MirrorRenderer +
+// MirrorSurface + the MirrorSurface BakedLit/Unlit shader graphs): the scene is rendered
+// through a reflection matrix with an oblique near plane on the mirror, then sampled in
+// screen space by the surface, optionally distorted by the normal map. The albedo
+// texture's alpha masks a lit albedo layer over the reflection; with no albedo texture
+// the surface is a pure mirror. Material Color is the albedo tint, Material Alpha the
+// surface alpha, uv tiling the albedo tiling.
+enum class MirrorSurfaceMode {
+    Lit = 0,    // MirrorSurfaceBakedLit: albedo layer lit by the scene, masked by albedo alpha
+    Unlit = 1   // MirrorSurfaceUnlit: albedo rgb * alpha added on top of the reflection
+};
+
+struct MirrorSettings {
+    // -- MirrorRenderer --
+    int recursions = 1;                 // mirrors seen in mirrors, 1..8
+    float resolutionScale = 0.5f;       // reflection texture size relative to the view, 0.05..2
+    bool filtering = true;              // bilinear sampling of the reflection; off = point
+    bool hdr = true;                    // 16-bit float reflection texture; off = 8-bit (clips > 1)
+    bool postProcessing = false;        // run the post FX stack on the reflection itself
+    bool renderShadows = false;
+    // -- Environment effects drawn inside the reflection --
+    bool envFog = true;
+    bool envParticles = false;
+    bool envRain = false;
+    bool envVolumetrics = false;
+    bool envGlobalIllumination = false;
+    uint32_t cullingMask = 0xFFFFFFFFu; // layers drawn in the reflection
+    bool useClearColor = false;         // clear to clearColor instead of drawing the sky
+    glm::vec3 clearColor = glm::vec3(0.0f);
+    float clipPlaneOffset = 0.0f;
+    // -- MirrorSurface --
+    float maxRenderDistance = 10.0f;    // beyond this the mirror stops rendering (fade colour)
+    float fadeDistance = 0.5f;          // fraction of maxRenderDistance it fades over
+    float maxBlend = 1.0f;              // reflection strength when close
+    glm::vec3 fadeColor = glm::vec3(0.0f);
+    bool recursiveDarkening = true;     // deeper recursions blend towards fadeColor
+    // -- Surface shader --
+    MirrorSurfaceMode surfaceMode = MirrorSurfaceMode::Lit;
+    glm::vec3 reflectionTint = glm::vec3(1.0f);
+    float specular = 1.0f;              // albedo mask strength: mask = albedo.a * (2 - specular)
+    float refraction = 0.0f;            // normal map distortion of the reflection
+    float normalToAlbedo = 0.0f;        // normal map distortion of the albedo
+    glm::vec4 normalTilingOffset = glm::vec4(1.0f, 1.0f, 0.0f, 0.0f);
+    glm::vec2 normalSpeed = glm::vec2(0.0f); // normal map scroll, uv per second
+    float blur = 0.0f;                  // 0..2, 9-tap blur radius in % of the view
+};
+
 // Instancer: one Empty object that draws (and optionally collides) thousands of copies of
 // template objects. A prototype's template is any scene object (normally a disabled tree/rock
 // hierarchy); every mesh-bearing descendant is drawn once per instance through the renderer's
@@ -1658,6 +1705,8 @@ struct XRRayInteractorComponent {
     bool uiInteraction = true;
     bool showLineVisual = true;
     glm::vec4 lineColor = glm::vec4(0.35f, 0.75f, 1.0f, 0.85f);
+    // Where the ray starts, in metres in the interactor's local space (direction unchanged).
+    glm::vec3 originOffset = glm::vec3(0.0f);
 
     int hoveredObjectId = -1;
     int selectedObjectId = -1;
@@ -1669,6 +1718,17 @@ struct XRDirectInteractorComponent {
     bool enabled = true;
     float interactionRadius = 0.1f;
     uint32_t interactionMask = 0xFFFFFFFFu;
+    // Poke world-space canvases: hover within interactionRadius of the surface,
+    // press by touching it (or with the controller's UI Press action).
+    bool uiInteraction = true;
+    // Where the poke happens, in metres in the interactor's local space (e.g. forward
+    // to the hand model's fingertip). UI only; grabbing still uses the object origin.
+    glm::vec3 uiPokeOffset = glm::vec3(0.0f);
+
+    // Runtime UI poke state (not serialized), drawn as the fingertip dot.
+    bool uiHovering = false;
+    bool uiTouching = false;
+    glm::vec3 uiPokePoint = glm::vec3(0.0f);
 
     int hoveredObjectId = -1;
     int selectedObjectId = -1;
@@ -1796,6 +1856,7 @@ public:
     bool useOverlay = false;
     LightComponent light;  // Only used when type is a light
     ReflectionCastComponent reflectionCast;
+    MirrorSettings mirror;  // Only used when renderType is Mirror
     Light2DComponent light2D;
     ShadowCaster2DComponent shadowCaster2D;
     CameraComponent camera; // Only used when type is camera

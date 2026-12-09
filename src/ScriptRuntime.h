@@ -28,7 +28,9 @@ class Engine;
 #endif
 
 // ABI 86: runtime graphics options (Get/SetGraphicsOption, ApplyGraphicsPreset) and player prefs.
-#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 86
+// ABI 90: script network events (NetworkSendEvent / NetworkPopEvent) for the Recharge power system.
+// ABI 91: screen border control (ScreenBorderSet / Clear / SetEnabled / SetTint).
+#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 91
 
 #define MODULARITY_SCRIPT_LAYOUT_SIGNATURE() \
     ((static_cast<unsigned long long>(sizeof(SceneObject)) << 40) ^ \
@@ -199,6 +201,11 @@ struct MODULARITY_SCRIPT_API ScriptContext {
     void SetLocalAvatarPose(int slot, const glm::vec3& position, const glm::quat& rotation);
     void ClearLocalAvatarPose(int slot);
     bool GetAvatarPose(int playerId, int slot, glm::vec3& position, glm::quat& rotation) const;
+
+    // Script events: a named string payload to other players (target 0=Others 1=All 2=Host
+    // 3=one player, targetPlayer), received with NetworkPopEvent. ModuNetworkScriptApi.h wraps these.
+    bool NetworkSendEvent(const std::string& name, const std::string& payload, int target, bool reliable, int targetPlayer);
+    bool NetworkPopEvent(const std::string& name, int& outSender, std::string& outPayload);
 
     // HTTP(S). ModuHttpScriptApi.h is the script-facing wrapper. Requests run off the
     // main thread; onComplete runs later on the main thread (never inside HttpSend),
@@ -512,6 +519,17 @@ struct MODULARITY_SCRIPT_API ScriptContext {
     float GetGraphicsOption(const std::string& key) const;
     bool SetGraphicsOption(const std::string& key, float value);
     bool ApplyGraphicsPreset(int preset); // 0 Low, 1 Balanced, 2 High
+    // Screen border (ABI 91): runtime-only, never saved; in the editor it reverts to the
+    // project's defaults when play stops. frames is one image/spritesheet or a ';'-separated
+    // frame list. fadeSeconds < 0 uses the project's default fade. frameCount 0 = cols*rows.
+    // ModuEngineScriptApi.h's ScreenBorder namespace wraps these.
+    bool ScreenBorderSet(const std::string& frames, float fadeSeconds, int columns, int rows,
+                         int frameCount, float fps, float scrollX, float scrollY);
+    void ScreenBorderClear(float fadeSeconds);
+    void ScreenBorderSetEnabled(bool enabled, float fadeSeconds);
+    bool ScreenBorderIsEnabled() const;
+    void ScreenBorderSetTint(float r, float g, float b, float a, float fadeSeconds);
+    std::string ScreenBorderCurrent() const;
 };
 
 enum class ScriptLoadFailure {

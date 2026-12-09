@@ -375,6 +375,7 @@ bool Project::load(const fs::path& projectFilePath) {
     try {
         projectPath = projectFilePath.parent_path();
         assetsPath = projectPath / "Assets";
+        screenBorderSettings = ProjectScreenBorderSettings();
         Modularity::Platform::SetPortableAssetRoot(projectPath.string());
 
         fs::path oldScenes = projectPath / "Scenes";
@@ -627,6 +628,40 @@ bool Project::load(const fs::path& projectFilePath) {
                 playerSettings.applicationIconPath = value;
             } else if (key == "playerSaveDataPathBehavior") {
                 playerSettings.saveDataPathBehavior = value;
+            } else if (key == "screenBorderEnabled") {
+                screenBorderSettings.enabled = ParseProjectBool(value);
+            } else if (key == "screenBorderWidth") {
+                screenBorderSettings.canvasWidth = std::clamp(std::stoi(value), 16, 16384);
+            } else if (key == "screenBorderHeight") {
+                screenBorderSettings.canvasHeight = std::clamp(std::stoi(value), 16, 16384);
+            } else if (key == "screenBorderImage") {
+                screenBorderSettings.image = value;
+            } else if (key == "screenBorderColumns") {
+                screenBorderSettings.columns = std::clamp(std::stoi(value), 1, 256);
+            } else if (key == "screenBorderRows") {
+                screenBorderSettings.rows = std::clamp(std::stoi(value), 1, 256);
+            } else if (key == "screenBorderFrameCount") {
+                screenBorderSettings.frameCount = std::clamp(std::stoi(value), 0, 65536);
+            } else if (key == "screenBorderFps") {
+                screenBorderSettings.fps = std::clamp(std::stof(value), 0.0f, 240.0f);
+            } else if (key == "screenBorderScrollX") {
+                screenBorderSettings.scrollX = std::stof(value);
+            } else if (key == "screenBorderScrollY") {
+                screenBorderSettings.scrollY = std::stof(value);
+            } else if (key == "screenBorderFadeSeconds") {
+                screenBorderSettings.fadeSeconds = std::clamp(std::stof(value), 0.0f, 60.0f);
+            } else if (key == "screenBorderGameScale") {
+                screenBorderSettings.gameScale = std::clamp(std::stof(value), 0.05f, 16.0f);
+            } else if (key == "screenBorderGameOffsetX") {
+                screenBorderSettings.gameOffsetX = std::stof(value);
+            } else if (key == "screenBorderGameOffsetY") {
+                screenBorderSettings.gameOffsetY = std::stof(value);
+            } else if (key == "screenBorderIntegerScale") {
+                screenBorderSettings.integerScale = ParseProjectBool(value);
+            } else if (key == "screenBorderPointFilter") {
+                screenBorderSettings.pointFilter = ParseProjectBool(value);
+            } else if (key == "screenBorderFolder") {
+                screenBorderSettings.folder = value;
             } else if (key == "discordRichPresenceEnabled") {
                 discordPresenceSettings.enabled = ParseProjectBool(value);
             } else if (key == "discordApplicationId") {
@@ -874,6 +909,26 @@ void Project::saveProjectFile() const {
     file << "playerBuildTarget=" << playerSettings.buildTarget << "\n";
     file << "playerApplicationIcon=" << playerSettings.applicationIconPath << "\n";
     file << "playerSaveDataPathBehavior=" << playerSettings.saveDataPathBehavior << "\n";
+    {
+        const ProjectScreenBorderSettings& border = screenBorderSettings;
+        file << "screenBorderEnabled=" << (border.enabled ? 1 : 0) << "\n";
+        file << "screenBorderWidth=" << std::clamp(border.canvasWidth, 16, 16384) << "\n";
+        file << "screenBorderHeight=" << std::clamp(border.canvasHeight, 16, 16384) << "\n";
+        file << "screenBorderImage=" << border.image << "\n";
+        file << "screenBorderColumns=" << std::max(1, border.columns) << "\n";
+        file << "screenBorderRows=" << std::max(1, border.rows) << "\n";
+        file << "screenBorderFrameCount=" << std::max(0, border.frameCount) << "\n";
+        file << "screenBorderFps=" << border.fps << "\n";
+        file << "screenBorderScrollX=" << border.scrollX << "\n";
+        file << "screenBorderScrollY=" << border.scrollY << "\n";
+        file << "screenBorderFadeSeconds=" << border.fadeSeconds << "\n";
+        file << "screenBorderGameScale=" << border.gameScale << "\n";
+        file << "screenBorderGameOffsetX=" << border.gameOffsetX << "\n";
+        file << "screenBorderGameOffsetY=" << border.gameOffsetY << "\n";
+        file << "screenBorderIntegerScale=" << (border.integerScale ? 1 : 0) << "\n";
+        file << "screenBorderPointFilter=" << (border.pointFilter ? 1 : 0) << "\n";
+        file << "screenBorderFolder=" << border.folder << "\n";
+    }
     file << "discordRichPresenceEnabled=" << (discordPresenceSettings.enabled ? 1 : 0) << "\n";
     file << "discordApplicationId=" << discordPresenceSettings.applicationId << "\n";
     file << "discordState=" << discordPresenceSettings.state << "\n";
@@ -1752,12 +1807,17 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "xrRayLineVisual=" << (r.showLineVisual ? 1 : 0) << "\n";
                 file << "xrRayLineColor=" << r.lineColor.r << "," << r.lineColor.g << ","
                      << r.lineColor.b << "," << r.lineColor.a << "\n";
+                file << "xrRayOriginOffset=" << r.originOffset.x << "," << r.originOffset.y << ","
+                     << r.originOffset.z << "\n";
             }
             file << "hasXRDirectInteractor=" << (obj.hasXRDirectInteractor ? 1 : 0) << "\n";
             if (obj.hasXRDirectInteractor) {
                 file << "xrDirectEnabled=" << (obj.xrDirectInteractor.enabled ? 1 : 0) << "\n";
                 file << "xrDirectRadius=" << obj.xrDirectInteractor.interactionRadius << "\n";
                 file << "xrDirectInteractionMask=" << obj.xrDirectInteractor.interactionMask << "\n";
+                file << "xrDirectUiInteraction=" << (obj.xrDirectInteractor.uiInteraction ? 1 : 0) << "\n";
+                const glm::vec3& poke = obj.xrDirectInteractor.uiPokeOffset;
+                file << "xrDirectUiPokeOffset=" << poke.x << "," << poke.y << "," << poke.z << "\n";
             }
             file << "hasXRGrabInteractable=" << (obj.hasXRGrabInteractable ? 1 : 0) << "\n";
             if (obj.hasXRGrabInteractable) {
@@ -2156,6 +2216,38 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "reflectionCastIntensity=" << obj.reflectionCast.intensity << "\n";
                 file << "reflectionCastResolution=" << obj.reflectionCast.resolution << "\n";
                 if (obj.reflectionCast.boxProjection) file << "reflectionCastBoxProjection=1\n";
+            }
+            if (obj.hasRenderer && obj.renderType == RenderType::Mirror) {
+                const MirrorSettings& m = obj.mirror;
+                file << "mirrorRecursions=" << m.recursions << "\n";
+                file << "mirrorResolutionScale=" << m.resolutionScale << "\n";
+                file << "mirrorRenderShadows=" << (m.renderShadows ? 1 : 0) << "\n";
+                file << "mirrorFiltering=" << (m.filtering ? 1 : 0) << "\n";
+                file << "mirrorHdr=" << (m.hdr ? 1 : 0) << "\n";
+                file << "mirrorPostProcessing=" << (m.postProcessing ? 1 : 0) << "\n";
+                file << "mirrorEnvFog=" << (m.envFog ? 1 : 0) << "\n";
+                file << "mirrorEnvParticles=" << (m.envParticles ? 1 : 0) << "\n";
+                file << "mirrorEnvRain=" << (m.envRain ? 1 : 0) << "\n";
+                file << "mirrorEnvVolumetrics=" << (m.envVolumetrics ? 1 : 0) << "\n";
+                file << "mirrorEnvGlobalIllumination=" << (m.envGlobalIllumination ? 1 : 0) << "\n";
+                file << "mirrorCullingMask=" << m.cullingMask << "\n";
+                file << "mirrorUseClearColor=" << (m.useClearColor ? 1 : 0) << "\n";
+                file << "mirrorClearColor=" << m.clearColor.r << "," << m.clearColor.g << "," << m.clearColor.b << "\n";
+                file << "mirrorClipOffset=" << m.clipPlaneOffset << "\n";
+                file << "mirrorMaxDistance=" << m.maxRenderDistance << "\n";
+                file << "mirrorFadeDistance=" << m.fadeDistance << "\n";
+                file << "mirrorMaxBlend=" << m.maxBlend << "\n";
+                file << "mirrorFadeColor=" << m.fadeColor.r << "," << m.fadeColor.g << "," << m.fadeColor.b << "\n";
+                file << "mirrorRecursiveDarkening=" << (m.recursiveDarkening ? 1 : 0) << "\n";
+                file << "mirrorSurfaceMode=" << static_cast<int>(m.surfaceMode) << "\n";
+                file << "mirrorReflectionTint=" << m.reflectionTint.r << "," << m.reflectionTint.g << "," << m.reflectionTint.b << "\n";
+                file << "mirrorSpecular=" << m.specular << "\n";
+                file << "mirrorRefraction=" << m.refraction << "\n";
+                file << "mirrorNormalToAlbedo=" << m.normalToAlbedo << "\n";
+                file << "mirrorNormalTilingOffset=" << m.normalTilingOffset.x << "," << m.normalTilingOffset.y << ","
+                     << m.normalTilingOffset.z << "," << m.normalTilingOffset.w << "\n";
+                file << "mirrorNormalSpeed=" << m.normalSpeed.x << "," << m.normalSpeed.y << "\n";
+                file << "mirrorBlur=" << m.blur << "\n";
             }
             if (obj.hasLight2D) {
                 file << "light2dEnabled=" << (obj.light2D.enabled ? 1 : 0) << "\n";
@@ -3389,11 +3481,14 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"xrRayUiInteraction", +[](SceneObject& obj, const std::string& value) { obj.xrRayInteractor.uiInteraction = std::stoi(value) != 0; obj.hasXRRayInteractor = true; }},
         {"xrRayLineVisual", +[](SceneObject& obj, const std::string& value) { obj.xrRayInteractor.showLineVisual = std::stoi(value) != 0; obj.hasXRRayInteractor = true; }},
         {"xrRayLineColor", +[](SceneObject& obj, const std::string& value) { ParseVec4(value, obj.xrRayInteractor.lineColor); obj.hasXRRayInteractor = true; }},
+        {"xrRayOriginOffset", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.xrRayInteractor.originOffset); obj.hasXRRayInteractor = true; }},
 
         {"hasXRDirectInteractor", +[](SceneObject& obj, const std::string& value) { obj.hasXRDirectInteractor = std::stoi(value) != 0; }},
         {"xrDirectEnabled", +[](SceneObject& obj, const std::string& value) { obj.xrDirectInteractor.enabled = std::stoi(value) != 0; obj.hasXRDirectInteractor = true; }},
         {"xrDirectRadius", +[](SceneObject& obj, const std::string& value) { obj.xrDirectInteractor.interactionRadius = std::max(0.001f, std::stof(value)); obj.hasXRDirectInteractor = true; }},
         {"xrDirectInteractionMask", +[](SceneObject& obj, const std::string& value) { obj.xrDirectInteractor.interactionMask = static_cast<uint32_t>(std::stoul(value)); obj.hasXRDirectInteractor = true; }},
+        {"xrDirectUiInteraction", +[](SceneObject& obj, const std::string& value) { obj.xrDirectInteractor.uiInteraction = std::stoi(value) != 0; obj.hasXRDirectInteractor = true; }},
+        {"xrDirectUiPokeOffset", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.xrDirectInteractor.uiPokeOffset); obj.hasXRDirectInteractor = true; }},
 
         {"hasXRGrabInteractable", +[](SceneObject& obj, const std::string& value) { obj.hasXRGrabInteractable = std::stoi(value) != 0; }},
         {"xrGrabEnabled", +[](SceneObject& obj, const std::string& value) { obj.xrGrabInteractable.enabled = std::stoi(value) != 0; obj.hasXRGrabInteractable = true; }},
@@ -3616,6 +3711,34 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"reflectionCastIntensity", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.intensity = std::clamp(std::stof(value), 0.0f, 2.0f); }},
         {"reflectionCastResolution", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.resolution = std::clamp(std::stoi(value), 32, 1024); }},
         {"reflectionCastBoxProjection", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.boxProjection = std::stoi(value) != 0; }},
+        {"mirrorRecursions", +[](SceneObject& obj, const std::string& value) { obj.mirror.recursions = std::clamp(std::stoi(value), 1, 8); }},
+        {"mirrorResolutionScale", +[](SceneObject& obj, const std::string& value) { obj.mirror.resolutionScale = std::clamp(std::stof(value), 0.05f, 2.0f); }},
+        {"mirrorRenderShadows", +[](SceneObject& obj, const std::string& value) { obj.mirror.renderShadows = std::stoi(value) != 0; }},
+        {"mirrorFiltering", +[](SceneObject& obj, const std::string& value) { obj.mirror.filtering = std::stoi(value) != 0; }},
+        {"mirrorHdr", +[](SceneObject& obj, const std::string& value) { obj.mirror.hdr = std::stoi(value) != 0; }},
+        {"mirrorPostProcessing", +[](SceneObject& obj, const std::string& value) { obj.mirror.postProcessing = std::stoi(value) != 0; }},
+        {"mirrorEnvFog", +[](SceneObject& obj, const std::string& value) { obj.mirror.envFog = std::stoi(value) != 0; }},
+        {"mirrorEnvParticles", +[](SceneObject& obj, const std::string& value) { obj.mirror.envParticles = std::stoi(value) != 0; }},
+        {"mirrorEnvRain", +[](SceneObject& obj, const std::string& value) { obj.mirror.envRain = std::stoi(value) != 0; }},
+        {"mirrorEnvVolumetrics", +[](SceneObject& obj, const std::string& value) { obj.mirror.envVolumetrics = std::stoi(value) != 0; }},
+        {"mirrorEnvGlobalIllumination", +[](SceneObject& obj, const std::string& value) { obj.mirror.envGlobalIllumination = std::stoi(value) != 0; }},
+        {"mirrorCullingMask", +[](SceneObject& obj, const std::string& value) { obj.mirror.cullingMask = static_cast<uint32_t>(std::stoul(value)); }},
+        {"mirrorUseClearColor", +[](SceneObject& obj, const std::string& value) { obj.mirror.useClearColor = std::stoi(value) != 0; }},
+        {"mirrorClearColor", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.mirror.clearColor); }},
+        {"mirrorClipOffset", +[](SceneObject& obj, const std::string& value) { obj.mirror.clipPlaneOffset = std::stof(value); }},
+        {"mirrorMaxDistance", +[](SceneObject& obj, const std::string& value) { obj.mirror.maxRenderDistance = std::max(0.0f, std::stof(value)); }},
+        {"mirrorFadeDistance", +[](SceneObject& obj, const std::string& value) { obj.mirror.fadeDistance = std::clamp(std::stof(value), 0.0f, 1.0f); }},
+        {"mirrorMaxBlend", +[](SceneObject& obj, const std::string& value) { obj.mirror.maxBlend = std::clamp(std::stof(value), 0.0f, 1.0f); }},
+        {"mirrorFadeColor", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.mirror.fadeColor); }},
+        {"mirrorRecursiveDarkening", +[](SceneObject& obj, const std::string& value) { obj.mirror.recursiveDarkening = std::stoi(value) != 0; }},
+        {"mirrorSurfaceMode", +[](SceneObject& obj, const std::string& value) { obj.mirror.surfaceMode = std::stoi(value) == 1 ? MirrorSurfaceMode::Unlit : MirrorSurfaceMode::Lit; }},
+        {"mirrorReflectionTint", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.mirror.reflectionTint); }},
+        {"mirrorSpecular", +[](SceneObject& obj, const std::string& value) { obj.mirror.specular = std::stof(value); }},
+        {"mirrorRefraction", +[](SceneObject& obj, const std::string& value) { obj.mirror.refraction = std::stof(value); }},
+        {"mirrorNormalToAlbedo", +[](SceneObject& obj, const std::string& value) { obj.mirror.normalToAlbedo = std::stof(value); }},
+        {"mirrorNormalTilingOffset", +[](SceneObject& obj, const std::string& value) { ParseVec4(value, obj.mirror.normalTilingOffset); }},
+        {"mirrorNormalSpeed", +[](SceneObject& obj, const std::string& value) { ParseVec2(value, obj.mirror.normalSpeed); }},
+        {"mirrorBlur", +[](SceneObject& obj, const std::string& value) { obj.mirror.blur = std::clamp(std::stof(value), 0.0f, 2.0f); }},
         {"hasTerrain", +[](SceneObject& obj, const std::string& value) { obj.hasTerrain = std::stoi(value) != 0; }},
         {"hasInstancer", +[](SceneObject& obj, const std::string& value) { obj.hasInstancer = std::stoi(value) != 0; }},
         {"instancerEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasInstancer = true; obj.instancer.enabled = std::stoi(value) != 0; }},
@@ -4140,6 +4263,484 @@ ObjectType GetLegacyTypeFromComponents(const SceneObject& obj) {
     return ObjectType::Empty;
 }
 
+// Scene-level skybox/fog/weather/GI keys. Kept out of LoadLegacySceneStream and written
+// as flat if/return blocks: one long else-if chain there exceeds MSVC's nesting limit
+// (C1061 "blocks nested too deeply"). Returns false when the key is not one of these.
+static bool ParseSceneSkyboxKey(SkyboxSettings& sceneSkyboxSettings, const std::string& key, const std::string& value) {
+    if (key == "skyboxMode") {
+        int mode = std::stoi(value);
+        sceneSkyboxSettings.mode = (mode == static_cast<int>(SkyboxMode::Scrolling))
+            ? SkyboxMode::Scrolling
+            : SkyboxMode::Procedural;
+        return true;
+    }
+    if (key == "skyboxCachedSky") {
+        sceneSkyboxSettings.cachedSky = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxSunFollowsLight") {
+        sceneSkyboxSettings.sunFollowsDirectionalLight = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxVolumetric") {
+        sceneSkyboxSettings.volumetricEnabled = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxVolumetricIntensity") {
+        sceneSkyboxSettings.volumetricIntensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxVolumetricSteps") {
+        sceneSkyboxSettings.volumetricSteps = std::clamp(std::stoi(value), 4, 256);
+        return true;
+    }
+    if (key == "skyboxVolumetricScattering") {
+        sceneSkyboxSettings.volumetricScattering = std::clamp(std::stof(value), -0.95f, 0.95f);
+        return true;
+    }
+    if (key == "skyboxVolumetricDensity") {
+        sceneSkyboxSettings.volumetricDensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxVolumetricMaxDistance") {
+        sceneSkyboxSettings.volumetricMaxDistance = std::max(0.01f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxWeatherEnabled") {
+        sceneSkyboxSettings.weather.enabled = ParseProjectBool(value);
+        return true;
+    }
+    if (key == "skyboxWeatherMode") {
+        sceneSkyboxSettings.weather.mode = static_cast<WeatherMode>(std::clamp(std::stoi(value), 0, 4));
+        return true;
+    }
+    if (key == "skyboxWeatherIntensity") {
+        sceneSkyboxSettings.weather.intensity = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxWeatherWindSpeed") {
+        sceneSkyboxSettings.weather.windSpeed = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxWeatherRainOpacity") {
+        sceneSkyboxSettings.weather.rainOpacity = std::clamp(std::stof(value), 0.0f, 2.0f);
+        return true;
+    }
+    if (key == "skyboxWeatherRainSpeed") {
+        sceneSkyboxSettings.weather.rainSpeed = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxWeatherRainScale") {
+        sceneSkyboxSettings.weather.rainScale = std::max(0.05f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxRain3D") {
+        sceneSkyboxSettings.weather.rain3D = ParseProjectBool(value);
+        return true;
+    }
+    if (key == "skyboxRainDensity") {
+        sceneSkyboxSettings.weather.rainDensity = std::clamp(std::stof(value), 0.0f, 4.0f);
+        return true;
+    }
+    if (key == "skyboxWeatherLightningInterval") {
+        sceneSkyboxSettings.weather.lightningInterval = std::max(0.5f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxWeatherLightningIntensity") {
+        sceneSkyboxSettings.weather.lightningIntensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxWeatherAmbienceVolume") {
+        sceneSkyboxSettings.weather.ambienceVolume = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxWeatherHeavyThreshold") {
+        sceneSkyboxSettings.weather.heavyRainThreshold = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxWeatherClearSound") {
+        sceneSkyboxSettings.weather.clearSoundPath = value;
+        return true;
+    }
+    if (key == "skyboxWeatherOvercastSound") {
+        sceneSkyboxSettings.weather.overcastSoundPath = value;
+        return true;
+    }
+    if (key == "skyboxWeatherRainSound") {
+        sceneSkyboxSettings.weather.rainSoundPath = value;
+        return true;
+    }
+    if (key == "skyboxWeatherHeavyRainSound") {
+        sceneSkyboxSettings.weather.heavyRainSoundPath = value;
+        return true;
+    }
+    if (key == "skyboxWeatherThunderSound") {
+        sceneSkyboxSettings.weather.thunderSoundPath = value;
+        return true;
+    }
+    if (key == "skyboxWindEnabled") {
+        sceneSkyboxSettings.wind.enabled = ParseProjectBool(TrimCopy(value));
+        return true;
+    }
+    if (key == "skyboxWindYaw") {
+        sceneSkyboxSettings.wind.yawDegrees =
+            ParseFloatNoThrow(value, sceneSkyboxSettings.wind.yawDegrees);
+        return true;
+    }
+    if (key == "skyboxWindPitch") {
+        sceneSkyboxSettings.wind.pitchDegrees =
+            std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.wind.pitchDegrees), -90.0f, 90.0f);
+        return true;
+    }
+    if (key == "skyboxWindMain") {
+        sceneSkyboxSettings.wind.main =
+            std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.main));
+        return true;
+    }
+    if (key == "skyboxWindTurbulence") {
+        sceneSkyboxSettings.wind.turbulence =
+            std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.turbulence));
+        return true;
+    }
+    if (key == "skyboxWindPulseMagnitude") {
+        sceneSkyboxSettings.wind.pulseMagnitude =
+            std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.pulseMagnitude));
+        return true;
+    }
+    if (key == "skyboxWindPulseFrequency") {
+        sceneSkyboxSettings.wind.pulseFrequency =
+            std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.pulseFrequency));
+        return true;
+    }
+    if (key == "skyboxWindMultiplier") {
+        sceneSkyboxSettings.wind.multiplier =
+            std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.multiplier));
+        return true;
+    }
+    if (key == "skyboxWindFollowWeather") {
+        sceneSkyboxSettings.wind.followWeather = ParseProjectBool(TrimCopy(value));
+        return true;
+    }
+    if (key == "skyboxAtmosphereModel") {
+        sceneSkyboxSettings.atmosphereModel =
+            std::clamp(static_cast<int>(ParseFloatNoThrow(value, static_cast<float>(sceneSkyboxSettings.atmosphereModel))), 0, 1);
+        return true;
+    }
+    if (key == "skyboxTurbidity") {
+        sceneSkyboxSettings.turbidity =
+            std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.turbidity), 1.0f, 10.0f);
+        return true;
+    }
+    if (key == "skyboxSunSize") {
+        sceneSkyboxSettings.sunSize =
+            std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.sunSize), 0.05f, 20.0f);
+        return true;
+    }
+    if (key == "skyboxSunIntensity") {
+        sceneSkyboxSettings.sunIntensity =
+            std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.sunIntensity), 0.0f, 10.0f);
+        return true;
+    }
+    if (key == "skyboxFogMatchSky") {
+        sceneSkyboxSettings.fogMatchSky = ParseProjectBool(TrimCopy(value));
+        return true;
+    }
+    if (key == "skyboxCloudHorizonFade") {
+        sceneSkyboxSettings.cloudHorizonFade = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxSkyResolution") {
+        sceneSkyboxSettings.skyResolution = std::clamp(std::stoi(value), 64, 2048);
+        return true;
+    }
+    if (key == "skyboxSkyRefreshInterval") {
+        sceneSkyboxSettings.skyRefreshInterval = std::clamp(std::stof(value), 0.0f, 5.0f);
+        return true;
+    }
+    if (key == "skyboxCloudMode") {
+        sceneSkyboxSettings.cloudMode = std::clamp(std::stoi(value), 0, 1);
+        return true;
+    }
+    if (key == "skyboxCloudCoverage") {
+        sceneSkyboxSettings.cloudCoverage = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxCloudDensity") {
+        sceneSkyboxSettings.cloudDensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxCloudSteps") {
+        sceneSkyboxSettings.cloudSteps = std::clamp(std::stoi(value), 4, 64);
+        return true;
+    }
+    if (key == "skyboxCloudLightSteps") {
+        sceneSkyboxSettings.cloudLightSteps = std::clamp(std::stoi(value), 1, 8);
+        return true;
+    }
+    if (key == "skyboxCloudBottom") {
+        sceneSkyboxSettings.cloudBottom = std::max(1.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxCloudTop") {
+        sceneSkyboxSettings.cloudTop = std::max(2.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxCloudWind") {
+        sceneSkyboxSettings.cloudWind = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxCloudDarkness") {
+        sceneSkyboxSettings.cloudDarkness = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxVolumetricMaxIntensity") {
+        sceneSkyboxSettings.volumetricMaxIntensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxVolumetricDenoise") {
+        sceneSkyboxSettings.volumetricDenoise = ParseProjectBool(value);
+        return true;
+    }
+    if (key == "skyboxVolumetricDenoiseRadius") {
+        sceneSkyboxSettings.volumetricDenoiseRadius = std::clamp(std::stoi(value), 0, 8);
+        return true;
+    }
+    if (key == "skyboxVolumetricHalfRes") {
+        sceneSkyboxSettings.volumetricHalfResolution = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxSsr") {
+        sceneSkyboxSettings.ssrEnabled = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxSsrIntensity") {
+        sceneSkyboxSettings.ssrIntensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxSsrSteps") {
+        sceneSkyboxSettings.ssrSteps = std::clamp(std::stoi(value), 8, 256);
+        return true;
+    }
+    if (key == "skyboxSsrRefineSteps") {
+        sceneSkyboxSettings.ssrRefineSteps = std::clamp(std::stoi(value), 0, 16);
+        return true;
+    }
+    if (key == "skyboxSsrMaxDistance") {
+        sceneSkyboxSettings.ssrMaxDistance = std::max(0.01f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxSsrThickness") {
+        sceneSkyboxSettings.ssrThickness = std::max(0.001f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxSsrMaxRoughness") {
+        sceneSkyboxSettings.ssrMaxRoughness = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxSsrHalfRes") {
+        sceneSkyboxSettings.ssrHalfResolution = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGi") {
+        sceneSkyboxSettings.giEnabled = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGiIntensity") {
+        sceneSkyboxSettings.giIntensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxGiResolution") {
+        sceneSkyboxSettings.giResolution = std::clamp(std::stoi(value), 32, 512);
+        return true;
+    }
+    if (key == "skyboxGiMaxExtent") {
+        sceneSkyboxSettings.giMaxExtent = std::max(1.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxGiConeSteps") {
+        sceneSkyboxSettings.giConeSteps = std::clamp(std::stoi(value), 4, 64);
+        return true;
+    }
+    if (key == "skyboxGiBounces") {
+        sceneSkyboxSettings.giBounces = std::clamp(std::stoi(value), 1, 4);
+        return true;
+    }
+    if (key == "skyboxGiVolumeMode") {
+        sceneSkyboxSettings.giVolumeMode = std::clamp(std::stoi(value), 0, 1);
+        return true;
+    }
+    if (key == "skyboxGiAoStrength") {
+        sceneSkyboxSettings.giAoStrength = std::clamp(std::stof(value), 0.0f, 4.0f);
+        return true;
+    }
+    if (key == "skyboxGiSpecular") {
+        sceneSkyboxSettings.giSpecular = std::clamp(std::stof(value), 0.0f, 4.0f);
+        return true;
+    }
+    if (key == "skyboxGiUpdateRate") {
+        sceneSkyboxSettings.giUpdateRate = std::clamp(std::stof(value), 0.0f, 240.0f);
+        return true;
+    }
+    if (key == "skyboxGiDynamicObjects") {
+        sceneSkyboxSettings.giDynamicObjects = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGiVoxelShadows") {
+        sceneSkyboxSettings.giVoxelShadows = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGiViewMode") {
+        sceneSkyboxSettings.giViewMode = std::clamp(std::stoi(value), 0, 5);
+        return true;
+    }
+    if (key == "skyboxGiDiffuseCones") {
+        sceneSkyboxSettings.giDiffuseCones = std::stoi(value) <= 4 ? 4 : 6;
+        return true;
+    }
+    if (key == "skyboxGiScreenSpace") {
+        sceneSkyboxSettings.giScreenSpace = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGiScreenScale") {
+        sceneSkyboxSettings.giScreenScale = std::clamp(std::stof(value), 0.25f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxGiUpsampleSharpness") {
+        sceneSkyboxSettings.giUpsampleSharpness = std::clamp(std::stof(value), 0.05f, 8.0f);
+        return true;
+    }
+    if (key == "skyboxGiCullOffscreen") {
+        sceneSkyboxSettings.giCullOffscreen = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGiCullMargin") {
+        sceneSkyboxSettings.giCullMargin = std::clamp(std::stof(value), 0.0f, 500.0f);
+        return true;
+    }
+    if (key == "skyboxGiBakedEnabled") {
+        sceneSkyboxSettings.giBakedEnabled = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxGiBakePath") {
+        sceneSkyboxSettings.giBakePath = value;
+        return true;
+    }
+    if (key == "skyboxGiBakeProbeSpacing") {
+        sceneSkyboxSettings.giBakeProbeSpacing = std::clamp(std::stof(value), 0.1f, 4.0f);
+        return true;
+    }
+    if (key == "skyboxGiBakeResolution") {
+        sceneSkyboxSettings.giBakeResolution = std::clamp((std::stoi(value) + 16) / 32 * 32, 64, 512);
+        return true;
+    }
+    if (key == "skyboxGiBakeNormalOffset") {
+        sceneSkyboxSettings.giBakeNormalOffset = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxGiBakedIntensity") {
+        sceneSkyboxSettings.giBakedIntensity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxGiBakedAoStrength") {
+        sceneSkyboxSettings.giBakedAoStrength = std::clamp(std::stof(value), 0.0f, 4.0f);
+        return true;
+    }
+    if (key == "skyboxSunTexture") {
+        sceneSkyboxSettings.sunTexturePath = value;
+        return true;
+    }
+    if (key == "skyboxMoonTexture") {
+        sceneSkyboxSettings.moonTexturePath = value;
+        return true;
+    }
+    if (key == "skyboxScrollTexture") {
+        sceneSkyboxSettings.scrollingTexturePath = value;
+        return true;
+    }
+    if (key == "skyboxScrollRepeat") {
+        size_t commaPos = value.find(',');
+        if (commaPos != std::string::npos) {
+            sceneSkyboxSettings.scrollingRepeatX = std::max(0.01f, std::stof(value.substr(0, commaPos)));
+            sceneSkyboxSettings.scrollingRepeatY = std::max(0.01f, std::stof(value.substr(commaPos + 1)));
+        }
+        return true;
+    }
+    if (key == "skyboxScrollLookSensitivity") {
+        sceneSkyboxSettings.scrollingLookSensitivity = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxScrollVerticalInfluence") {
+        sceneSkyboxSettings.scrollingVerticalInfluence = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "skyboxEnvironmentReflections") {
+        sceneSkyboxSettings.environmentReflections = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxEnvironmentReflectionIntensity") {
+        sceneSkyboxSettings.environmentReflectionIntensity = std::clamp(std::stof(value), 0.0f, 2.0f);
+        return true;
+    }
+    if (key == "skyboxReflectionDistanceFadeStart") {
+        sceneSkyboxSettings.reflectionDistanceFadeStart = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxReflectionDistanceFadeEnd") {
+        sceneSkyboxSettings.reflectionDistanceFadeEnd = std::max(0.01f, std::stof(value));
+        return true;
+    }
+    if (key == "skyboxEnvironmentLighting") {
+        sceneSkyboxSettings.environmentLightingIntensity = std::clamp(std::stof(value), 0.0f, 4.0f);
+        return true;
+    }
+    if (key == "skyboxSkyLightingReflections") {
+        sceneSkyboxSettings.skyLightingReflections = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "skyboxWetness") {
+        const float wet = std::stof(value);
+        sceneSkyboxSettings.wetness = wet < 0.0f ? -1.0f : std::min(wet, 1.0f);
+        return true;
+    }
+    if (key == "skyboxPuddleAmount") {
+        sceneSkyboxSettings.puddleAmount = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "fogEnabled") {
+        sceneSkyboxSettings.fogEnabled = std::stoi(value) != 0;
+        return true;
+    }
+    if (key == "fogMode") {
+        sceneSkyboxSettings.fogMode = std::clamp(std::stoi(value), 0, 2);
+        return true;
+    }
+    if (key == "fogColor") {
+        ParseVec3(value, sceneSkyboxSettings.fogColor);
+        return true;
+    }
+    if (key == "fogStart") {
+        sceneSkyboxSettings.fogStart = std::max(0.0f, std::stof(value));
+        return true;
+    }
+    if (key == "fogEnd") {
+        sceneSkyboxSettings.fogEnd = std::max(0.01f, std::stof(value));
+        return true;
+    }
+    if (key == "fogDensity") {
+        sceneSkyboxSettings.fogDensity = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    if (key == "fogHeight") {
+        sceneSkyboxSettings.fogHeight = std::stof(value);
+        return true;
+    }
+    if (key == "fogHeightFalloff") {
+        sceneSkyboxSettings.fogHeightFalloff = std::clamp(std::stof(value), 0.0f, 1.0f);
+        return true;
+    }
+    return false;
+}
+
 bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
                                                        std::vector<SceneObject>& objects,
                                                        int& nextId,
@@ -4207,251 +4808,8 @@ bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
                 nextId = std::stoi(value);
             } else if (key == "timeOfDay") {
                 sceneTimeOfDay = std::stof(value);
-            } else if (key == "skyboxMode") {
-                int mode = std::stoi(value);
-                sceneSkyboxSettings.mode = (mode == static_cast<int>(SkyboxMode::Scrolling))
-                    ? SkyboxMode::Scrolling
-                    : SkyboxMode::Procedural;
-            } else if (key == "skyboxCachedSky") {
-                sceneSkyboxSettings.cachedSky = std::stoi(value) != 0;
-            } else if (key == "skyboxSunFollowsLight") {
-                sceneSkyboxSettings.sunFollowsDirectionalLight = std::stoi(value) != 0;
-            } else if (key == "skyboxVolumetric") {
-                sceneSkyboxSettings.volumetricEnabled = std::stoi(value) != 0;
-            } else if (key == "skyboxVolumetricIntensity") {
-                sceneSkyboxSettings.volumetricIntensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxVolumetricSteps") {
-                sceneSkyboxSettings.volumetricSteps = std::clamp(std::stoi(value), 4, 256);
-            } else if (key == "skyboxVolumetricScattering") {
-                sceneSkyboxSettings.volumetricScattering = std::clamp(std::stof(value), -0.95f, 0.95f);
-            } else if (key == "skyboxVolumetricDensity") {
-                sceneSkyboxSettings.volumetricDensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxVolumetricMaxDistance") {
-                sceneSkyboxSettings.volumetricMaxDistance = std::max(0.01f, std::stof(value));
-            } else if (key == "skyboxWeatherEnabled") {
-                sceneSkyboxSettings.weather.enabled = ParseProjectBool(value);
-            } else if (key == "skyboxWeatherMode") {
-                sceneSkyboxSettings.weather.mode = static_cast<WeatherMode>(std::clamp(std::stoi(value), 0, 4));
-            } else if (key == "skyboxWeatherIntensity") {
-                sceneSkyboxSettings.weather.intensity = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxWeatherWindSpeed") {
-                sceneSkyboxSettings.weather.windSpeed = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxWeatherRainOpacity") {
-                sceneSkyboxSettings.weather.rainOpacity = std::clamp(std::stof(value), 0.0f, 2.0f);
-            } else if (key == "skyboxWeatherRainSpeed") {
-                sceneSkyboxSettings.weather.rainSpeed = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxWeatherRainScale") {
-                sceneSkyboxSettings.weather.rainScale = std::max(0.05f, std::stof(value));
-            } else if (key == "skyboxRain3D") {
-                sceneSkyboxSettings.weather.rain3D = ParseProjectBool(value);
-            } else if (key == "skyboxRainDensity") {
-                sceneSkyboxSettings.weather.rainDensity = std::clamp(std::stof(value), 0.0f, 4.0f);
-            } else if (key == "skyboxWeatherLightningInterval") {
-                sceneSkyboxSettings.weather.lightningInterval = std::max(0.5f, std::stof(value));
-            } else if (key == "skyboxWeatherLightningIntensity") {
-                sceneSkyboxSettings.weather.lightningIntensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxWeatherAmbienceVolume") {
-                sceneSkyboxSettings.weather.ambienceVolume = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxWeatherHeavyThreshold") {
-                sceneSkyboxSettings.weather.heavyRainThreshold = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxWeatherClearSound") {
-                sceneSkyboxSettings.weather.clearSoundPath = value;
-            } else if (key == "skyboxWeatherOvercastSound") {
-                sceneSkyboxSettings.weather.overcastSoundPath = value;
-            } else if (key == "skyboxWeatherRainSound") {
-                sceneSkyboxSettings.weather.rainSoundPath = value;
-            } else if (key == "skyboxWeatherHeavyRainSound") {
-                sceneSkyboxSettings.weather.heavyRainSoundPath = value;
-            } else if (key == "skyboxWeatherThunderSound") {
-                sceneSkyboxSettings.weather.thunderSoundPath = value;
-            } else if (key == "skyboxWindEnabled") {
-                sceneSkyboxSettings.wind.enabled = ParseProjectBool(TrimCopy(value));
-            } else if (key == "skyboxWindYaw") {
-                sceneSkyboxSettings.wind.yawDegrees =
-                    ParseFloatNoThrow(value, sceneSkyboxSettings.wind.yawDegrees);
-            } else if (key == "skyboxWindPitch") {
-                sceneSkyboxSettings.wind.pitchDegrees =
-                    std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.wind.pitchDegrees), -90.0f, 90.0f);
-            } else if (key == "skyboxWindMain") {
-                sceneSkyboxSettings.wind.main =
-                    std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.main));
-            } else if (key == "skyboxWindTurbulence") {
-                sceneSkyboxSettings.wind.turbulence =
-                    std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.turbulence));
-            } else if (key == "skyboxWindPulseMagnitude") {
-                sceneSkyboxSettings.wind.pulseMagnitude =
-                    std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.pulseMagnitude));
-            } else if (key == "skyboxWindPulseFrequency") {
-                sceneSkyboxSettings.wind.pulseFrequency =
-                    std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.pulseFrequency));
-            } else if (key == "skyboxWindMultiplier") {
-                sceneSkyboxSettings.wind.multiplier =
-                    std::max(0.0f, ParseFloatNoThrow(value, sceneSkyboxSettings.wind.multiplier));
-            } else if (key == "skyboxWindFollowWeather") {
-                sceneSkyboxSettings.wind.followWeather = ParseProjectBool(TrimCopy(value));
-            } else if (key == "skyboxAtmosphereModel") {
-                sceneSkyboxSettings.atmosphereModel =
-                    std::clamp(static_cast<int>(ParseFloatNoThrow(value, static_cast<float>(sceneSkyboxSettings.atmosphereModel))), 0, 1);
-            } else if (key == "skyboxTurbidity") {
-                sceneSkyboxSettings.turbidity =
-                    std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.turbidity), 1.0f, 10.0f);
-            } else if (key == "skyboxSunSize") {
-                sceneSkyboxSettings.sunSize =
-                    std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.sunSize), 0.05f, 20.0f);
-            } else if (key == "skyboxSunIntensity") {
-                sceneSkyboxSettings.sunIntensity =
-                    std::clamp(ParseFloatNoThrow(value, sceneSkyboxSettings.sunIntensity), 0.0f, 10.0f);
-            } else if (key == "skyboxFogMatchSky") {
-                sceneSkyboxSettings.fogMatchSky = ParseProjectBool(TrimCopy(value));
-            } else if (key == "skyboxCloudHorizonFade") {
-                sceneSkyboxSettings.cloudHorizonFade = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxSkyResolution") {
-                sceneSkyboxSettings.skyResolution = std::clamp(std::stoi(value), 64, 2048);
-            } else if (key == "skyboxSkyRefreshInterval") {
-                sceneSkyboxSettings.skyRefreshInterval = std::clamp(std::stof(value), 0.0f, 5.0f);
-            } else if (key == "skyboxCloudMode") {
-                sceneSkyboxSettings.cloudMode = std::clamp(std::stoi(value), 0, 1);
-            } else if (key == "skyboxCloudCoverage") {
-                sceneSkyboxSettings.cloudCoverage = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxCloudDensity") {
-                sceneSkyboxSettings.cloudDensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxCloudSteps") {
-                sceneSkyboxSettings.cloudSteps = std::clamp(std::stoi(value), 4, 64);
-            } else if (key == "skyboxCloudLightSteps") {
-                sceneSkyboxSettings.cloudLightSteps = std::clamp(std::stoi(value), 1, 8);
-            } else if (key == "skyboxCloudBottom") {
-                sceneSkyboxSettings.cloudBottom = std::max(1.0f, std::stof(value));
-            } else if (key == "skyboxCloudTop") {
-                sceneSkyboxSettings.cloudTop = std::max(2.0f, std::stof(value));
-            } else if (key == "skyboxCloudWind") {
-                sceneSkyboxSettings.cloudWind = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxCloudDarkness") {
-                sceneSkyboxSettings.cloudDarkness = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxVolumetricMaxIntensity") {
-                sceneSkyboxSettings.volumetricMaxIntensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxVolumetricDenoise") {
-                sceneSkyboxSettings.volumetricDenoise = ParseProjectBool(value);
-            } else if (key == "skyboxVolumetricDenoiseRadius") {
-                sceneSkyboxSettings.volumetricDenoiseRadius = std::clamp(std::stoi(value), 0, 8);
-            } else if (key == "skyboxVolumetricHalfRes") {
-                sceneSkyboxSettings.volumetricHalfResolution = std::stoi(value) != 0;
-            } else if (key == "skyboxSsr") {
-                sceneSkyboxSettings.ssrEnabled = std::stoi(value) != 0;
-            } else if (key == "skyboxSsrIntensity") {
-                sceneSkyboxSettings.ssrIntensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxSsrSteps") {
-                sceneSkyboxSettings.ssrSteps = std::clamp(std::stoi(value), 8, 256);
-            } else if (key == "skyboxSsrRefineSteps") {
-                sceneSkyboxSettings.ssrRefineSteps = std::clamp(std::stoi(value), 0, 16);
-            } else if (key == "skyboxSsrMaxDistance") {
-                sceneSkyboxSettings.ssrMaxDistance = std::max(0.01f, std::stof(value));
-            } else if (key == "skyboxSsrThickness") {
-                sceneSkyboxSettings.ssrThickness = std::max(0.001f, std::stof(value));
-            } else if (key == "skyboxSsrMaxRoughness") {
-                sceneSkyboxSettings.ssrMaxRoughness = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxSsrHalfRes") {
-                sceneSkyboxSettings.ssrHalfResolution = std::stoi(value) != 0;
-            } else if (key == "skyboxGi") {
-                sceneSkyboxSettings.giEnabled = std::stoi(value) != 0;
-            } else if (key == "skyboxGiIntensity") {
-                sceneSkyboxSettings.giIntensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxGiResolution") {
-                sceneSkyboxSettings.giResolution = std::clamp(std::stoi(value), 32, 512);
-            } else if (key == "skyboxGiMaxExtent") {
-                sceneSkyboxSettings.giMaxExtent = std::max(1.0f, std::stof(value));
-            } else if (key == "skyboxGiConeSteps") {
-                sceneSkyboxSettings.giConeSteps = std::clamp(std::stoi(value), 4, 64);
-            } else if (key == "skyboxGiBounces") {
-                sceneSkyboxSettings.giBounces = std::clamp(std::stoi(value), 1, 4);
-            } else if (key == "skyboxGiVolumeMode") {
-                sceneSkyboxSettings.giVolumeMode = std::clamp(std::stoi(value), 0, 1);
-            } else if (key == "skyboxGiAoStrength") {
-                sceneSkyboxSettings.giAoStrength = std::clamp(std::stof(value), 0.0f, 4.0f);
-            } else if (key == "skyboxGiSpecular") {
-                sceneSkyboxSettings.giSpecular = std::clamp(std::stof(value), 0.0f, 4.0f);
-            } else if (key == "skyboxGiUpdateRate") {
-                sceneSkyboxSettings.giUpdateRate = std::clamp(std::stof(value), 0.0f, 240.0f);
-            } else if (key == "skyboxGiDynamicObjects") {
-                sceneSkyboxSettings.giDynamicObjects = std::stoi(value) != 0;
-            } else if (key == "skyboxGiVoxelShadows") {
-                sceneSkyboxSettings.giVoxelShadows = std::stoi(value) != 0;
-            } else if (key == "skyboxGiViewMode") {
-                sceneSkyboxSettings.giViewMode = std::clamp(std::stoi(value), 0, 5);
-            } else if (key == "skyboxGiDiffuseCones") {
-                sceneSkyboxSettings.giDiffuseCones = std::stoi(value) <= 4 ? 4 : 6;
-            } else if (key == "skyboxGiScreenSpace") {
-                sceneSkyboxSettings.giScreenSpace = std::stoi(value) != 0;
-            } else if (key == "skyboxGiScreenScale") {
-                sceneSkyboxSettings.giScreenScale = std::clamp(std::stof(value), 0.25f, 1.0f);
-            } else if (key == "skyboxGiUpsampleSharpness") {
-                sceneSkyboxSettings.giUpsampleSharpness = std::clamp(std::stof(value), 0.05f, 8.0f);
-            } else if (key == "skyboxGiCullOffscreen") {
-                sceneSkyboxSettings.giCullOffscreen = std::stoi(value) != 0;
-            } else if (key == "skyboxGiCullMargin") {
-                sceneSkyboxSettings.giCullMargin = std::clamp(std::stof(value), 0.0f, 500.0f);
-            } else if (key == "skyboxGiBakedEnabled") {
-                sceneSkyboxSettings.giBakedEnabled = std::stoi(value) != 0;
-            } else if (key == "skyboxGiBakePath") {
-                sceneSkyboxSettings.giBakePath = value;
-            } else if (key == "skyboxGiBakeProbeSpacing") {
-                sceneSkyboxSettings.giBakeProbeSpacing = std::clamp(std::stof(value), 0.1f, 4.0f);
-            } else if (key == "skyboxGiBakeResolution") {
-                sceneSkyboxSettings.giBakeResolution = std::clamp((std::stoi(value) + 16) / 32 * 32, 64, 512);
-            } else if (key == "skyboxGiBakeNormalOffset") {
-                sceneSkyboxSettings.giBakeNormalOffset = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxGiBakedIntensity") {
-                sceneSkyboxSettings.giBakedIntensity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxGiBakedAoStrength") {
-                sceneSkyboxSettings.giBakedAoStrength = std::clamp(std::stof(value), 0.0f, 4.0f);
-            } else if (key == "skyboxSunTexture") {
-                sceneSkyboxSettings.sunTexturePath = value;
-            } else if (key == "skyboxMoonTexture") {
-                sceneSkyboxSettings.moonTexturePath = value;
-            } else if (key == "skyboxScrollTexture") {
-                sceneSkyboxSettings.scrollingTexturePath = value;
-            } else if (key == "skyboxScrollRepeat") {
-                size_t commaPos = value.find(',');
-                if (commaPos != std::string::npos) {
-                    sceneSkyboxSettings.scrollingRepeatX = std::max(0.01f, std::stof(value.substr(0, commaPos)));
-                    sceneSkyboxSettings.scrollingRepeatY = std::max(0.01f, std::stof(value.substr(commaPos + 1)));
-                }
-            } else if (key == "skyboxScrollLookSensitivity") {
-                sceneSkyboxSettings.scrollingLookSensitivity = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxScrollVerticalInfluence") {
-                sceneSkyboxSettings.scrollingVerticalInfluence = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "skyboxEnvironmentReflections") {
-                sceneSkyboxSettings.environmentReflections = std::stoi(value) != 0;
-            } else if (key == "skyboxEnvironmentReflectionIntensity") {
-                sceneSkyboxSettings.environmentReflectionIntensity = std::clamp(std::stof(value), 0.0f, 2.0f);
-            } else if (key == "skyboxReflectionDistanceFadeStart") {
-                sceneSkyboxSettings.reflectionDistanceFadeStart = std::max(0.0f, std::stof(value));
-            } else if (key == "skyboxReflectionDistanceFadeEnd") {
-                sceneSkyboxSettings.reflectionDistanceFadeEnd = std::max(0.01f, std::stof(value));
-            } else if (key == "skyboxEnvironmentLighting") {
-                sceneSkyboxSettings.environmentLightingIntensity = std::clamp(std::stof(value), 0.0f, 4.0f);
-            } else if (key == "skyboxSkyLightingReflections") {
-                sceneSkyboxSettings.skyLightingReflections = std::stoi(value) != 0;
-            } else if (key == "skyboxWetness") {
-                const float wet = std::stof(value);
-                sceneSkyboxSettings.wetness = wet < 0.0f ? -1.0f : std::min(wet, 1.0f);
-            } else if (key == "skyboxPuddleAmount") {
-                sceneSkyboxSettings.puddleAmount = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "fogEnabled") {
-                sceneSkyboxSettings.fogEnabled = std::stoi(value) != 0;
-            } else if (key == "fogMode") {
-                sceneSkyboxSettings.fogMode = std::clamp(std::stoi(value), 0, 2);
-            } else if (key == "fogColor") {
-                ParseVec3(value, sceneSkyboxSettings.fogColor);
-            } else if (key == "fogStart") {
-                sceneSkyboxSettings.fogStart = std::max(0.0f, std::stof(value));
-            } else if (key == "fogEnd") {
-                sceneSkyboxSettings.fogEnd = std::max(0.01f, std::stof(value));
-            } else if (key == "fogDensity") {
-                sceneSkyboxSettings.fogDensity = std::clamp(std::stof(value), 0.0f, 1.0f);
-            } else if (key == "fogHeight") {
-                sceneSkyboxSettings.fogHeight = std::stof(value);
-            } else if (key == "fogHeightFalloff") {
-                sceneSkyboxSettings.fogHeightFalloff = std::clamp(std::stof(value), 0.0f, 1.0f);
+            } else if (ParseSceneSkyboxKey(sceneSkyboxSettings, key, value)) {
+                // handled: scene skybox/fog/weather/GI keys
             } else if (currentObj) {
                 const auto& handlers = GetSceneObjectKeyHandlers();
                 auto handlerIt = handlers.find(key);

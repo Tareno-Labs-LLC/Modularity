@@ -5,6 +5,7 @@
 #include "../ModuObj.h"
 
 #include <array>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -118,6 +119,22 @@ public:
     std::vector<NetworkId> allObjects() const;
     bool hasAuthority(NetworkId networkId) const;
 
+    // Script events: named string payloads sent through the RPC channel as "ev:<name>" and
+    // queued in an inbox the receiving script polls (Net.SendEvent / Net.PopEvent). Kept as
+    // strings so the script ABI does not depend on the Writer/Reader types.
+    struct ScriptEvent {
+        std::string name;
+        PlayerId sender = kInvalidPlayerId;
+        std::string payload;
+    };
+    bool sendScriptEvent(const std::string& name,
+                         const std::string& payload,
+                         RpcTarget target,
+                         SendMode mode,
+                         PlayerId targetPlayer = kInvalidPlayerId);
+    // Removes and returns the oldest queued event with this name. False when none is waiting.
+    bool popScriptEvent(const std::string& name, ScriptEvent& out);
+
     void registerRpc(const std::string& name, RpcHandler handler);
     void unregisterRpc(const std::string& name);
     bool callRpc(const std::string& name,
@@ -191,6 +208,7 @@ private:
 
     std::unordered_map<NetworkId, NetworkObject> objects;
     std::unordered_map<std::string, RpcHandler> rpcHandlers;
+    std::deque<ScriptEvent> scriptEvents;
 };
 
 }  // namespace Net

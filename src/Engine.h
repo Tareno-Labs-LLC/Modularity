@@ -57,6 +57,7 @@
 #include <mutex>
 #include <thread>
 #include <cstdint>
+#include "RigSetupTransfer.h"
 
 void window_size_callback(GLFWwindow* window, int width, int height);
 fs::path resolveScriptsConfigPath(const Project& project);
@@ -100,6 +101,7 @@ class Engine {
     friend struct ModuNetSceneSyncAccess;  // EditorWindows/ModuNetSceneSync.cpp
     friend struct ModuNetFileSyncAccess;   // EditorWindows/ModuNetFileSync.cpp
 private:
+    ScreenBorderSystem screenBorder;
     Window window;
     GLFWwindow* editorWindow = nullptr;
     Modularity::GraphicsBackend graphicsBackend = Modularity::GraphicsBackend::OpenGL;
@@ -1715,6 +1717,30 @@ private:
 
     void importOBJToScene(const std::string& filepath, const std::string& objectName);
     void importModelToScene(const std::string& filepath, const std::string& objectName);  // Assimp import
+
+    // Refresh a rigged model's hierarchy from its (re-exported) source file, keeping the scripts,
+    // material overrides and extras (poles, hand targets) the scene had on the old instance.
+    // Two steps so the user can review the bone pairing: Begin imports a fresh instance next to
+    // the old one, Finish moves everything across and removes the old instance. Commands are
+    // queued and run at the top of the inspector frame, because importing grows sceneObjects and
+    // would invalidate the inspector's SceneObject reference mid-frame.
+    struct RigRefreshSession {
+        bool active = false;
+        int oldRootId = -1;
+        int newRootId = -1;
+        std::string modelPath;
+    };
+    struct RigRefreshCommand {
+        enum class Kind { None, Begin, Finish, Cancel };
+        Kind kind = Kind::None;
+        int meshObjectId = -1;  // Begin: a skinned mesh of the model to refresh
+        std::vector<RigSetupTransfer::BonePair> pairs;  // Finish
+        RigSetupTransfer::Options options;               // Finish
+    };
+    RigRefreshSession rigRefreshSession;
+    RigRefreshCommand rigRefreshCommand;
+    void processRigRefreshCommand();
+    void drawRigRefreshPopup();
     void convertModelToRawMesh(const std::string& filepath);
     void createRMeshPrimitive(const std::string& primitiveName);
     void createMMeshPrimitive(const std::string& primitiveName);
@@ -2040,8 +2066,12 @@ private:
     XRActionBasedControllerComponent* findXRActionController(const SceneObject& interactor);
     int raycastXRCanvas(const SceneObject& interactor, float& distance, ImVec2& position,
                         int canvasId = -1) const;
+    int pokeXRCanvas(const glm::vec3& point, uint32_t interactionMask, float& distance,
+                     ImVec2& position, int canvasId = -1) const;
     int xrUiCapturedInteractorId = -1;
     int xrUiCapturedCanvasId = -1;
+    bool xrUiCapturedDirect = false;   // the capture belongs to a Direct (poke) interactor
+    int xrUiPokeTouchingId = -1;       // Direct interactor touching a canvas last frame
     const SceneObject* findXROriginObject() const;
     const SceneObject* findXRCameraObject() const;
     Modularity::XR::XRTrackingOrigin resolveXRTrackingOrigin() const;
@@ -2432,6 +2462,17 @@ public:
     bool setRuntimeGraphicsOption(const std::string& key, float value);
     bool applyRuntimeGraphicsPreset(int preset);
     void restoreRuntimeGraphicsSnapshot();
+    // Screen border (ABI 91): the game shown inside a larger border canvas (project
+    // screenBorder* settings; scripts drive it through ScriptContext::ScreenBorder*).
+    ScreenBorderSystem& getScreenBorder() { return screenBorder; }
+    const ProjectScreenBorderSettings& getProjectScreenBorderSettings() const {
+        return projectManager.currentProject.screenBorderSettings;
+    }
+    // Syncs the project defaults, advances fades/animation once per frame, and returns
+    // where the game and border go inside a viewport panel. Used by the player and the
+    // editor Game view; layout.active is false when no border is shown.
+    ScreenBorderLayout updateScreenBorderLayout(ImVec2 panelMin, ImVec2 panelSize,
+                                                int gameWidth, int gameHeight);
 #if !MODULARITY_RUNTIME_ONLY
     struct RuntimeGraphicsSnapshot {
         bool valid = false;

@@ -329,6 +329,43 @@ struct NetworkFacade {
         return c ? c->GetNetworkObjectIdAt(index) : InvalidNetworkId;
     }
 
+    // --- Script events ---
+    //
+    // A named string message to other players, for anything the avatar pose channel and
+    // networked objects do not cover (a beam firing, a hit landing). Keep payloads short:
+    // they travel in one packet. Returns false offline or when the send failed.
+    //
+    // Events are not echoed to the sender with Others (the default) - apply your own
+    // effects locally. Reliable suits one-shot events; unreliable suits a per-frame stream
+    // where the next packet supersedes the last. Poll with PopEvent once per frame, in a
+    // loop, until it returns false.
+    enum class EventTarget { Others = 0, All = 1, Host = 2, Player = 3 };
+
+    bool SendEvent(const std::string& name, const std::string& payload,
+                   EventTarget target = EventTarget::Others, bool reliable = true,
+                   PlayerId player = 0) const {
+        ScriptContext* c = ctxPtr();
+        return c && c->NetworkSendEvent(name, payload, static_cast<int>(target), reliable, player);
+    }
+    // To everyone else in the room (the common case).
+    bool SendOthers(const std::string& name, const std::string& payload, bool reliable = true) const {
+        return SendEvent(name, payload, EventTarget::Others, reliable, 0);
+    }
+    // Sends to one specific player.
+    bool SendEventTo(PlayerId player, const std::string& name, const std::string& payload,
+                     bool reliable = true) const {
+        return SendEvent(name, payload, EventTarget::Player, reliable, player);
+    }
+    // Oldest waiting event with this name; sender is the PlayerId it came from.
+    bool PopEvent(const std::string& name, PlayerId& sender, std::string& payload) const {
+        ScriptContext* c = ctxPtr();
+        if (!c) return false;
+        int from = 0;
+        if (!c->NetworkPopEvent(name, from, payload)) return false;
+        sender = from;
+        return true;
+    }
+
     // --- Avatar pose channel ---
     AvatarFacade Avatar{};
     static constexpr int AvatarSlotCount = 8;

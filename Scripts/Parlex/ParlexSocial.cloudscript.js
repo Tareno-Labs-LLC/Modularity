@@ -68,10 +68,12 @@ handlers.ParlexFindPlayer = function (args, context) {
             var p0 = byId && byId.Players && byId.Players[0];
             if (p0 && !p0.Banned) found[p0.PlayFabId] = { PlayFabId: p0.PlayFabId, DisplayName: p0.DisplayName || "", rank: 0 };
         } catch (e) {
+            // No ListPlayers here: accept the id only if a profile card really exists for it.
             try {
-                var nm = displayNameOf(query);
-                found[query] = { PlayFabId: query, DisplayName: nm, rank: 0 };
-            } catch (e2) { /* not an id */ }
+                var card = server.GetPlayerCard({ PlayFabId: query });
+                var nm = card && (card.DisplayName || card.Name);
+                if (nm) found[query] = { PlayFabId: query, DisplayName: nm, rank: 0 };
+            } catch (e2) { /* not a player id */ }
         }
     }
 
@@ -79,7 +81,19 @@ handlers.ParlexFindPlayer = function (args, context) {
     try {
         list = server.ListPlayers({ Search: query, Limit: 20 });
     } catch (e3) {
-        if (!Object.keys(found).length) return { Error: "Player search is not available: " + (e3 && e3.message ? e3.message : e3) };
+        if (!Object.keys(found).length) {
+            // Diagnostics: what does this Cloud Script sandbox actually offer? (shown in the game console)
+            var names = [];
+            try { for (var k in server) names.push(k); } catch (e4) { /* ignore */ }
+            var extra = [];
+            try { if (typeof http !== "undefined") extra.push("http"); } catch (e5) { /* ignore */ }
+            try { if (typeof log !== "undefined") extra.push("log"); } catch (e6) { /* ignore */ }
+            return {
+                Error: "Player search is not available: " + (e3 && e3.message ? e3.message : e3),
+                ServerFunctions: names.join(","),
+                Globals: extra.join(",")
+            };
+        }
     }
     var players = (list && list.Players) || [];
     for (var i = 0; i < players.length; i++) {

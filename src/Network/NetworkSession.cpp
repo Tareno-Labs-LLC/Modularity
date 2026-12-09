@@ -911,6 +911,35 @@ bool NetworkSession::callRpc(const std::string& name,
     return active->sendEvent(EventCode::kRpc, packet.data(), target, mode, targetPlayer);
 }
 
+namespace {
+constexpr const char* kScriptEventPrefix = "ev:";
+constexpr size_t kScriptEventInboxLimit = 512;
+}  // namespace
+
+bool NetworkSession::sendScriptEvent(const std::string& name,
+                                     const std::string& payload,
+                                     RpcTarget target,
+                                     SendMode mode,
+                                     PlayerId targetPlayer) {
+    if (name.empty()) return false;
+    // Local delivery is the sender's own business: a script applies its own effects directly,
+    // and an "All" send still reaches the sender through the backend, so nothing queues here.
+    if (target == RpcTarget::Local) return false;
+    Writer args;
+    args.writeString(payload);
+    return callRpc(std::string(kScriptEventPrefix) + name, args, target, mode, targetPlayer);
+}
+
+bool NetworkSession::popScriptEvent(const std::string& name, ScriptEvent& out) {
+    for (auto it = scriptEvents.begin(); it != scriptEvents.end(); ++it) {
+        if (it->name != name) continue;
+        out = std::move(*it);
+        scriptEvents.erase(it);
+        return true;
+    }
+    return false;
+}
+
 void NetworkSession::handleEvent(PlayerId sender, uint8_t code, const std::vector<uint8_t>& payload) {
     stats.bytesReceived += payload.size();
     ++stats.packetsReceived;
@@ -966,6 +995,16 @@ void NetworkSession::handleEvent(PlayerId sender, uint8_t code, const std::vecto
             }
             auto it = rpcHandlers.find(name);
             if (it == rpcHandlers.end()) {
+                // No engine-side handler: a "ev:" name is a script event, queued for polling.
+                if (name.compare(0, 3, kScriptEventPrefix) == 0) {
+                    ScriptEvent event;
+                    event.name = name.substr(3);
+                    event.sender = sender;
+                    event.payload = reader.readString();
+                    if (reader.failed()) return;
+                    if (scriptEvents.size() >= kScriptEventInboxLimit) scriptEvents.pop_front();
+                    scriptEvents.push_back(std::move(event));
+                }
                 return;
             }
             auto handler = it->second;

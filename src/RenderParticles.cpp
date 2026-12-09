@@ -161,7 +161,7 @@ void Renderer::renderParticleSystems(const std::vector<SceneObject>& sceneObject
     particleShader->setInt("particleTexture", 0);
     if (skybox) {
         const SkyboxSettings& sky = skybox->getSettings();
-        particleShader->setBool("fogEnabled", sky.fogEnabled);
+        particleShader->setBool("fogEnabled", sky.fogEnabled && (!mirrorPassEnv.active || mirrorPassEnv.fog));
         particleShader->setInt("fogMode", sky.fogMode);
         particleShader->setVec3("fogColor", sky.fogColor);
         particleShader->setFloat("fogStart", sky.fogStart);

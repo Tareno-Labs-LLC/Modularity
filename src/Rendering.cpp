@@ -658,55 +658,90 @@ bool TryComputeObjectCullSphere(const SceneObject& obj, const glm::mat4& model,
     return std::isfinite(outRadius) && outRadius > 0.0f;
 }
 
-bool ProjectPlaneScreenRect(const SceneObject& obj, const glm::mat4& viewProjection,
-                            int viewportWidth, int viewportHeight,
-                            float& outMinX, float& outMinY, float& outMaxX, float& outMaxY) {
-    const std::array<glm::vec3, 4> localCorners = {
-        glm::vec3(-0.5f, -0.5f, 0.0f),
-        glm::vec3( 0.5f, -0.5f, 0.0f),
-        glm::vec3( 0.5f,  0.5f, 0.0f),
-        glm::vec3(-0.5f,  0.5f, 0.0f)
-    };
+// ---- Mirror (MirrorV2 port) helpers -----------------------------------------------------
+// The built-in mirror quad lies in its local XY plane facing +Z (mirrorPlaneVertices).
+struct MirrorPlane {
+    glm::vec3 point{0.0f};
+    glm::vec3 normal{0.0f, 0.0f, 1.0f};
+    glm::vec3 corners[4];   // world space, for the closest-point distance
+};
 
-    glm::mat4 model = BuildSceneObjectModelMatrix(obj);
-    bool anyProjected = false;
-    outMinX = static_cast<float>(viewportWidth);
-    outMinY = static_cast<float>(viewportHeight);
-    outMaxX = 0.0f;
-    outMaxY = 0.0f;
-
-    for (const glm::vec3& corner : localCorners) {
-        glm::vec4 clip = viewProjection * model * glm::vec4(corner, 1.0f);
-        if (clip.w <= 0.0001f) {
-            continue;
-        }
-
-        glm::vec3 ndc = glm::vec3(clip) / clip.w;
-        float screenX = (ndc.x * 0.5f + 0.5f) * static_cast<float>(viewportWidth);
-        float screenY = (1.0f - (ndc.y * 0.5f + 0.5f)) * static_cast<float>(viewportHeight);
-        outMinX = std::min(outMinX, screenX);
-        outMinY = std::min(outMinY, screenY);
-        outMaxX = std::max(outMaxX, screenX);
-        outMaxY = std::max(outMaxY, screenY);
-        anyProjected = true;
+bool BuildMirrorPlane(const glm::mat4& model, MirrorPlane& out) {
+    const glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(model)));
+    glm::vec3 n = normalMatrix * glm::vec3(0.0f, 0.0f, 1.0f);
+    const float len = glm::length(n);
+    if (!(len > 1e-6f) || !std::isfinite(len)) return false;
+    out.normal = n / len;
+    out.point = glm::vec3(model * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+    const glm::vec2 local[4] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}};
+    for (int i = 0; i < 4; ++i) {
+        out.corners[i] = glm::vec3(model * glm::vec4(local[i], 0.0f, 1.0f));
     }
-
-    if (!anyProjected) {
-        return false;
-    }
-
-    outMinX = std::clamp(outMinX, 0.0f, static_cast<float>(viewportWidth));
-    outMinY = std::clamp(outMinY, 0.0f, static_cast<float>(viewportHeight));
-    outMaxX = std::clamp(outMaxX, 0.0f, static_cast<float>(viewportWidth));
-    outMaxY = std::clamp(outMaxY, 0.0f, static_cast<float>(viewportHeight));
-    return (outMaxX - outMinX) >= 1.0f && (outMaxY - outMinY) >= 1.0f;
+    return std::isfinite(out.point.x) && std::isfinite(out.point.y) && std::isfinite(out.point.z);
 }
 
-int QuantizeMirrorTargetDimension(int requested, int maxDimension) {
-    constexpr int kMirrorTileSize = 64;
-    int clamped = std::clamp(requested, 256, maxDimension);
-    int quantized = ((clamped + kMirrorTileSize - 1) / kMirrorTileSize) * kMirrorTileSize;
-    return std::clamp(quantized, 256, maxDimension);
+// Distance from p to the (parallelogram) mirror quad: MirrorSurface.ClosestPoint.
+float MirrorQuadDistance(const MirrorPlane& plane, const glm::vec3& p) {
+    const glm::vec3 origin = plane.corners[0];
+    const glm::vec3 ex = plane.corners[1] - origin;
+    const glm::vec3 ey = plane.corners[3] - origin;
+    const glm::vec3 d = p - origin;
+    const float lx = glm::dot(ex, ex);
+    const float ly = glm::dot(ey, ey);
+    const float u = lx > 1e-12f ? glm::clamp(glm::dot(d, ex) / lx, 0.0f, 1.0f) : 0.0f;
+    const float v = ly > 1e-12f ? glm::clamp(glm::dot(d, ey) / ly, 0.0f, 1.0f) : 0.0f;
+    return glm::length(p - (origin + ex * u + ey * v));
+}
+
+// Reflection about the plane dot(n, x) + d = 0 (MirrorRenderer.CalculateReflectionMatrix).
+glm::mat4 MirrorReflectionMatrix(const glm::vec3& n, float d) {
+    glm::mat4 r(1.0f);
+    r[0][0] = 1.0f - 2.0f * n.x * n.x; r[1][0] = -2.0f * n.x * n.y;        r[2][0] = -2.0f * n.x * n.z;        r[3][0] = -2.0f * d * n.x;
+    r[0][1] = -2.0f * n.y * n.x;        r[1][1] = 1.0f - 2.0f * n.y * n.y; r[2][1] = -2.0f * n.y * n.z;        r[3][1] = -2.0f * d * n.y;
+    r[0][2] = -2.0f * n.z * n.x;        r[1][2] = -2.0f * n.z * n.y;        r[2][2] = 1.0f - 2.0f * n.z * n.z; r[3][2] = -2.0f * d * n.z;
+    return r;
+}
+
+// Replaces the projection's near plane with clipPlane (camera space, visible side positive):
+// Lengyel's oblique frustum, as MirrorRenderer.MakeProjectionMatrixOblique. Only the z row
+// changes, so the x/y mapping - and with it the screen-space lookup on the mirror - is the
+// same as the unclipped projection's.
+glm::mat4 MirrorObliqueProjection(glm::mat4 projection, const glm::vec4& clipPlane) {
+    auto sgn = [](float a) { return a > 0.0f ? 1.0f : (a < 0.0f ? -1.0f : 0.0f); };
+    if (std::abs(projection[0][0]) < 1e-8f || std::abs(projection[1][1]) < 1e-8f ||
+        std::abs(projection[3][2]) < 1e-8f) {
+        return projection;
+    }
+    glm::vec4 q;
+    q.x = (sgn(clipPlane.x) + projection[2][0]) / projection[0][0];
+    q.y = (sgn(clipPlane.y) + projection[2][1]) / projection[1][1];
+    q.z = -1.0f;
+    q.w = (1.0f + projection[2][2]) / projection[3][2];
+    const float denom = glm::dot(clipPlane, q);
+    if (std::abs(denom) < 1e-8f || !std::isfinite(denom)) return projection;
+    const glm::vec4 c = clipPlane * (2.0f / denom);
+    projection[0][2] = c.x;
+    projection[1][2] = c.y;
+    projection[2][2] = c.z + 1.0f;
+    projection[3][2] = c.w;
+    return projection;
+}
+
+// MirrorSurface.UpdateMaterial's _DistanceBlend.
+float MirrorDistanceBlend(const MirrorSettings& settings, int depth, int recursions, float distance) {
+    const float maxDistance = std::max(settings.maxRenderDistance, 0.0f);
+    const float fadeSpan = maxDistance * glm::clamp(settings.fadeDistance, 0.0f, 1.0f);
+    float blend = 0.0f;
+    const float intoFade = distance - (maxDistance - fadeSpan);
+    if (fadeSpan > 1e-5f) blend = glm::clamp(1.0f - intoFade / fadeSpan, 0.0f, 1.0f);
+    else blend = intoFade <= 0.0f ? 1.0f : 0.0f;
+    blend *= glm::clamp(settings.maxBlend, 0.0f, 1.0f);
+    if (settings.recursiveDarkening && depth > 1 && recursions > 0) {
+        // AnimationCurve.EaseInOut(0, 0, 1, 1) is a smoothstep.
+        const float t = glm::clamp(1.0f - static_cast<float>(depth - 1) / static_cast<float>(recursions), 0.0f, 1.0f);
+        blend = t * t * (3.0f - 2.0f * t);
+    }
+    return blend;
 }
 
 uint64_t HashCombine64(uint64_t seed, uint64_t value) {
@@ -2762,11 +2797,7 @@ Renderer::~Renderer() {
         if (entry.second.depthTexture) glDeleteTextures(1, &entry.second.depthTexture);
     }
     shadowDirectionalMaps.clear();
-    for (auto& entry : mirrorTargets) {
-        releaseRenderTarget(entry.second);
-    }
-    mirrorTargets.clear();
-    mirrorUpdateStates.clear();
+    releaseMirrorTargets();
     for (auto& entry : reflectionCastTargets) {
         releaseReflectionCastTarget(entry.second);
     }
@@ -4473,155 +4504,325 @@ void Renderer::updateReflectionCastTargets(const std::vector<SceneObject>& scene
     }
 }
 
-void Renderer::updateMirrorTargets(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane) {
-    if (camera.orthographic || sceneObjects.empty() || width <= 0 || height <= 0) return;
+// ---- Mirrors: port of MirrorV2's MirrorRenderer -------------------------------------------
+// For every mirror facing the view the scene is rendered again through the reflection matrix,
+// with the projection's near plane moved onto the mirror (oblique frustum) so nothing behind
+// it leaks in. The result is in the view's own screen space, so frag.glsl samples it at the
+// fragment's projected position. Mirrors seen inside a reflection recurse (depth-first, the
+// deepest level first) until the root mirror's recursion count; past that, or past the
+// surface's max distance, a mirror shows its fade colour.
+struct Renderer::MirrorView {
+    Camera camera;               // (reflected) eye: lighting, fog, billboards
+    glm::mat4 view{1.0f};        // camera view * reflections so far
+    glm::mat4 projection{1.0f};  // oblique for reflections
+};
 
-    bool hasEnabledMirror = false;
-    for (const auto& obj : sceneObjects) {
-        if (IsObjectEnabledInHierarchy(obj) && obj.hasRenderer && obj.renderType == RenderType::Mirror) {
-            hasEnabledMirror = true;
-            break;
-        }
+struct Renderer::MirrorTreeContext {
+    struct Entry {
+        const SceneObject* obj = nullptr;
+        MirrorPlane plane;
+        glm::vec3 boundsCenter{0.0f};
+        float boundsRadius = 0.0f;
+        bool hasBounds = false;
+    };
+    const std::vector<SceneObject>* sceneObjects = nullptr;
+    std::vector<Entry> mirrors;
+    glm::mat4 baseProjection{1.0f};  // the eye's own projection; every level clips from it
+    int width = 0;
+    int height = 0;
+    float nearPlane = 0.1f;
+    float farPlane = 100.0f;
+    int eye = 0;
+    int renderBudget = 0;
+};
+
+namespace {
+// Upper bound on reflection renders per eye and view: N mutually visible mirrors grow as
+// N*(N-1)^(depth-1), which no frame budget survives.
+constexpr int kMaxMirrorRendersPerView = 24;
+// Pool entries of a size no view asked for in this many updates are released.
+constexpr uint64_t kMirrorPoolIdleUpdates = 240;
+}
+
+void Renderer::applyFrontFace(bool ccw) const {
+    glFrontFace((ccw != invertFrontFace) ? GL_CCW : GL_CW);
+}
+
+void Renderer::releaseMirrorTargets() {
+    for (auto& entry : mirrorTexturePool) {
+        releaseRenderTarget(entry.target);
+        releaseRenderTarget(entry.post);
     }
-    if (!hasEnabledMirror) {
-        if (!mirrorTargets.empty()) {
-            for (auto& entry : mirrorTargets) {
-                releaseRenderTarget(entry.second);
-            }
-            mirrorTargets.clear();
-            mirrorUpdateStates.clear();
-        }
+    mirrorTexturePool.clear();
+    mirrorBindings.clear();
+    releaseRenderTarget(mirrorVolumetricTarget);
+    releaseRenderTarget(mirrorVolumetricBlurTarget);
+    releaseBloomChain(mirrorBloomChain);
+}
+
+void Renderer::updateMirrorTargets(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane) {
+    if (camera.orthographic || width <= 0 || height <= 0) {
+        mirrorBindingEye = 0;
+        for (auto& binding : mirrorBindings) binding.second = MirrorBinding{};
         return;
     }
+    const glm::mat4 projection = sceneProjectionOverride
+        ? *sceneProjectionOverride
+        : BuildCameraProjection(camera, width, height, fovDeg, nearPlane, farPlane);
+    updateMirrorTargets(&camera, &projection, 1, sceneObjects, width, height, nearPlane, farPlane);
+}
 
-    std::unordered_set<int> active;
-    active.reserve(mirrorTargets.size() + 4);
-    const double nowSec = glfwGetTime();
-    GLint prevFBO = 0;
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFBO);
-    const glm::mat4 viewProjection =
-        BuildCameraProjection(camera, width, height, fovDeg, nearPlane, farPlane) *
-        camera.getViewMatrix();
-    const FrustumPlanes frustum = BuildFrustumPlanes(viewProjection);
+void Renderer::updateMirrorTargets(const Camera* cameras, const glm::mat4* projections, int eyeCount,
+                                   const std::vector<SceneObject>& sceneObjects, int width, int height,
+                                   float nearPlane, float farPlane) {
+    mirrorBindingEye = 0;
+    for (auto& binding : mirrorBindings) binding.second = MirrorBinding{};
+    if (!cameras || !projections || eyeCount <= 0 || width <= 0 || height <= 0) return;
+    eyeCount = std::min(eyeCount, 2);
 
-    auto planeNormal = [](const SceneObject& obj) {
-        glm::quat q = glm::quat(glm::radians(obj.rotation));
-        glm::vec3 n = q * glm::vec3(0.0f, 0.0f, 1.0f);
-        if (!std::isfinite(n.x) || glm::length(n) < 1e-3f) {
-            n = glm::vec3(0.0f, 0.0f, 1.0f);
-        }
-        return glm::normalize(n);
-    };
-
+    MirrorTreeContext ctx;
+    ctx.sceneObjects = &sceneObjects;
     for (const auto& obj : sceneObjects) {
         if (!IsObjectEnabledInHierarchy(obj) || !obj.hasRenderer || obj.renderType != RenderType::Mirror) continue;
-        active.insert(obj.id);
+        MirrorTreeContext::Entry entry;
+        entry.obj = &obj;
+        const glm::mat4 model = BuildSceneObjectModelMatrix(obj);
+        if (!BuildMirrorPlane(model, entry.plane)) continue;
+        entry.hasBounds = TryComputeObjectCullSphere(obj, model, entry.boundsCenter, entry.boundsRadius);
+        ctx.mirrors.push_back(entry);
+    }
+    if (ctx.mirrors.empty()) {
+        if (!mirrorTexturePool.empty() || !mirrorBindings.empty()) releaseMirrorTargets();
+        return;
+    }
+    ++mirrorUpdateSerial;
+    for (auto& entry : mirrorTexturePool) entry.inUse = false;
 
-        glm::vec3 n = planeNormal(obj);
-        glm::vec3 planePoint = obj.position;
-        const glm::vec3 toCamera = camera.position - planePoint;
-        if (glm::dot(n, toCamera) <= 0.001f) {
-            continue;
-        }
+    GLint prevFBO = 0;
+    GLint prevViewport[4] = {0, 0, width, height};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFBO);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    const bool prevCapturePass = reflectionCapturePass;
+    const glm::mat4* prevProjectionOverride = sceneProjectionOverride;
+    const glm::mat4* prevViewOverride = sceneViewOverride;
+    const glm::mat4* prevSkyProjection = skyProjectionOverride;
+    const unsigned int prevDepthTexture = sceneDepthTextureForPass;
+    const unsigned int prevColorTexture = sceneColorTextureForPass;
+    const bool prevHiZ = optimizationSettings.hiZOcclusionCulling;
+    // Reflections are secondary captures: no probe/sky-capture updates, SSR, GI tracing,
+    // volumetrics or rain of their own (the same contract as reflection probe captures),
+    // and no Hi-Z, whose pyramid belongs to the primary view.
+    reflectionCapturePass = true;
+    sceneDepthTextureForPass = 0;
+    sceneColorTextureForPass = 0;
+    optimizationSettings.hiZOcclusionCulling = false;
 
-        glm::mat4 mirrorModel = BuildSceneObjectModelMatrix(obj);
-        glm::vec3 boundsCenter(0.0f);
-        float boundsRadius = 0.0f;
-        if (TryComputeObjectCullSphere(obj, mirrorModel, boundsCenter, boundsRadius) &&
-            !SphereInsideFrustum(frustum, boundsCenter, boundsRadius)) {
-            continue;
-        }
-
-        float minX = 0.0f;
-        float minY = 0.0f;
-        float maxX = 0.0f;
-        float maxY = 0.0f;
-        if (!ProjectPlaneScreenRect(obj, viewProjection, width, height, minX, minY, maxX, maxY)) {
-            continue;
-        }
-
-        const int targetWidth = QuantizeMirrorTargetDimension(static_cast<int>(std::ceil(maxX - minX)), width);
-        const int targetHeight = QuantizeMirrorTargetDimension(static_cast<int>(std::ceil(maxY - minY)), height);
-
-        RenderTarget& target = mirrorTargets[obj.id];
-        MirrorUpdateState& state = mirrorUpdateStates[obj.id];
-        const glm::vec3 cameraDelta = camera.position - state.lastCameraPos;
-        const glm::vec3 mirrorPosDelta = obj.position - state.lastMirrorPos;
-        const glm::vec3 mirrorRotDelta = obj.rotation - state.lastMirrorRot;
-        const glm::vec3 mirrorScaleDelta = obj.scale - state.lastMirrorScale;
-        const bool sizeChanged = target.width != targetWidth || target.height != targetHeight;
-        const bool targetMissing = target.fbo == 0 || target.texture == 0;
-        const bool cameraMoved = !std::isfinite(state.lastCameraPos.x) ||
-            glm::dot(cameraDelta, cameraDelta) > (0.02f * 0.02f);
-        const bool cameraRotated = !std::isfinite(state.lastCameraFront.x) ||
-            glm::dot(camera.front, state.lastCameraFront) < 0.9995f ||
-            glm::dot(camera.up, state.lastCameraUp) < 0.9995f;
-        const bool mirrorMoved =
-            glm::dot(mirrorPosDelta, mirrorPosDelta) > (0.001f * 0.001f) ||
-            glm::dot(mirrorRotDelta, mirrorRotDelta) > (0.05f * 0.05f) ||
-            glm::dot(mirrorScaleDelta, mirrorScaleDelta) > (0.001f * 0.001f);
-        const bool transformChanged = cameraMoved || cameraRotated || mirrorMoved;
-        const double secondsSinceUpdate = (state.lastUpdateTime >= 0.0) ? (nowSec - state.lastUpdateTime) : DBL_MAX;
-        const bool shouldRefresh =
-            targetMissing ||
-            sizeChanged ||
-            state.lastUpdateTime < 0.0 ||
-            (transformChanged && secondsSinceUpdate >= (1.0 / 45.0)) ||
-            secondsSinceUpdate >= 0.25;
-
-        if (!shouldRefresh) {
-            continue;
-        }
-
-        ensureRenderTarget(target, targetWidth, targetHeight, false, true);
-        if (target.fbo == 0 || target.texture == 0) continue;
-
-        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
-        glViewport(0, 0, target.width, target.height);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-        auto reflectPoint = [&](const glm::vec3& p) {
-            float dist = glm::dot(p - planePoint, n);
-            return p - 2.0f * dist * n;
-        };
-        auto reflectDir = [&](const glm::vec3& v) {
-            float dist = glm::dot(v, n);
-            return v - 2.0f * dist * n;
-        };
-
-        Camera mirrorCam = camera;
-        mirrorCam.position = reflectPoint(camera.position);
-        mirrorCam.front = glm::normalize(reflectDir(camera.front));
-        mirrorCam.up = glm::normalize(reflectDir(camera.up));
-        if (!std::isfinite(mirrorCam.front.x) || glm::length(mirrorCam.front) < 1e-3f) {
-            mirrorCam.front = glm::vec3(0.0f, 0.0f, -1.0f);
-        }
-        if (!std::isfinite(mirrorCam.up.x) || glm::length(mirrorCam.up) < 1e-3f) {
-            mirrorCam.up = glm::vec3(0.0f, 1.0f, 0.0f);
-        }
-
-        renderSceneInternal(mirrorCam, sceneObjects, target.width, target.height, false, fovDeg, nearPlane, farPlane, false, true);
-
-        state.lastCameraPos = camera.position;
-        state.lastCameraFront = camera.front;
-        state.lastCameraUp = camera.up;
-        state.lastMirrorPos = obj.position;
-        state.lastMirrorRot = obj.rotation;
-        state.lastMirrorScale = obj.scale;
-        state.lastUpdateTime = nowSec;
+    ctx.width = width;
+    ctx.height = height;
+    ctx.nearPlane = nearPlane;
+    ctx.farPlane = farPlane;
+    for (int eye = 0; eye < eyeCount; ++eye) {
+        ctx.eye = eye;
+        ctx.baseProjection = projections[eye];
+        ctx.renderBudget = kMaxMirrorRendersPerView;
+        mirrorBindingEye = eye;
+        MirrorView root;
+        root.camera = cameras[eye];
+        root.view = cameras[eye].getViewMatrix();
+        root.projection = projections[eye];
+        renderMirrorLevel(ctx, root, 1, 0, -1);
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, prevFBO);
+    reflectionCapturePass = prevCapturePass;
+    sceneProjectionOverride = prevProjectionOverride;
+    sceneViewOverride = prevViewOverride;
+    skyProjectionOverride = prevSkyProjection;
+    sceneDepthTextureForPass = prevDepthTexture;
+    sceneColorTextureForPass = prevColorTexture;
+    optimizationSettings.hiZOcclusionCulling = prevHiZ;
+    invertFrontFace = false;
+    mirrorPassSkipId = -1;
+    mirrorBindingEye = 0;
+    glFrontFace(GL_CCW);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFBO));
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
 
-    for (auto it = mirrorTargets.begin(); it != mirrorTargets.end(); ) {
-        if (active.find(it->first) == active.end()) {
-            releaseRenderTarget(it->second);
-            mirrorUpdateStates.erase(it->first);
-            it = mirrorTargets.erase(it);
+    for (auto it = mirrorTexturePool.begin(); it != mirrorTexturePool.end();) {
+        if (!it->inUse && mirrorUpdateSerial - it->lastUsedSerial > kMirrorPoolIdleUpdates) {
+            releaseRenderTarget(it->target);
+            releaseRenderTarget(it->post);
+            it = mirrorTexturePool.erase(it);
         } else {
             ++it;
         }
+    }
+}
+
+void Renderer::renderMirrorLevel(MirrorTreeContext& ctx, const MirrorView& view, int depth,
+                                 int rootRecursions, int parentId) {
+    const int eye = ctx.eye;
+    // Every mirror starts this level showing its fade colour; the ones rendered below get
+    // their textures once their own reflections exist.
+    auto resetBindings = [&]() {
+        for (const auto& entry : ctx.mirrors) {
+            MirrorBinding& binding = mirrorBindings[entry.obj->id];
+            binding.texture[eye] = 0;
+            binding.blend[eye] = 0.0f;
+        }
+    };
+    resetBindings();
+
+    struct Pending {
+        int id;
+        unsigned int texture;
+        float blend;
+    };
+    std::vector<Pending> pending;
+    const FrustumPlanes frustum = BuildFrustumPlanes(view.projection * view.view);
+    const glm::vec3 eyePos = view.camera.position;
+
+    for (const auto& entry : ctx.mirrors) {
+        const SceneObject& obj = *entry.obj;
+        const MirrorSettings& settings = obj.mirror;
+        if (obj.id == parentId) continue;
+        // MirrorSurface.VisibleFromCamera: facing the eye and inside its frustum.
+        if (glm::dot(entry.plane.normal, eyePos - entry.plane.point) <= 1e-4f) continue;
+        if (entry.hasBounds && !SphereInsideFrustum(frustum, entry.boundsCenter, entry.boundsRadius)) continue;
+        if ((view.camera.cullingMask & (1u << (static_cast<uint32_t>(obj.layer) & 31u))) == 0u) continue;
+        const float distance = MirrorQuadDistance(entry.plane, eyePos);
+        if (depth == 1 && distance > settings.maxRenderDistance) continue;
+        const int recursions = depth == 1 ? std::clamp(settings.recursions, 1, 8) : rootRecursions;
+        const bool tooFar = distance > settings.maxRenderDistance && !settings.recursiveDarkening;
+        if (depth > recursions || tooFar || ctx.renderBudget <= 0) continue;
+        --ctx.renderBudget;
+
+        const glm::vec3 n = entry.plane.normal;
+        const float planeD = -glm::dot(n, entry.plane.point) - settings.clipPlaneOffset;
+        const glm::mat4 reflection = MirrorReflectionMatrix(n, planeD);
+        MirrorView child;
+        child.view = view.view * reflection;
+        child.camera = view.camera;
+        child.camera.position = glm::vec3(reflection * glm::vec4(eyePos, 1.0f));
+        child.camera.front = glm::normalize(glm::reflect(view.camera.front, n));
+        child.camera.up = glm::normalize(glm::reflect(view.camera.up, n));
+        child.camera.renderShadows = view.camera.renderShadows && settings.renderShadows;
+        child.camera.cullingMask = settings.cullingMask;
+        child.camera.solidBackground = settings.useClearColor || view.camera.solidBackground;
+        if (settings.useClearColor) child.camera.backgroundColor = settings.clearColor;
+        {
+            const glm::vec3 clipPoint = entry.plane.point + n * settings.clipPlaneOffset;
+            const glm::vec3 cpos = glm::vec3(child.view * glm::vec4(clipPoint, 1.0f));
+            glm::vec3 cnormal = glm::mat3(child.view) * n;
+            const float cnLen = glm::length(cnormal);
+            if (!(cnLen > 1e-6f)) continue;
+            cnormal /= cnLen;
+            child.projection = MirrorObliqueProjection(ctx.baseProjection,
+                                                       glm::vec4(cnormal, -glm::dot(cpos, cnormal)));
+        }
+
+        // Deeper mirrors first: their textures are what this reflection shows.
+        renderMirrorLevel(ctx, child, depth + 1, recursions, obj.id);
+
+        const float scale = glm::clamp(settings.resolutionScale, 0.05f, 2.0f);
+        const int targetWidth = std::clamp(static_cast<int>(std::lround(ctx.width * scale)), 16, 8192);
+        const int targetHeight = std::clamp(static_cast<int>(std::lround(ctx.height * scale)), 16, 8192);
+        // SDR8 renderers allocate 8-bit regardless; compare what the target will really be.
+        const bool wantHdr = settings.hdr && colorPrecision != RendererColorPrecision::SDR8;
+        MirrorPoolEntry* slot = nullptr;
+        for (auto& candidate : mirrorTexturePool) {
+            if (!candidate.inUse && candidate.target.width == targetWidth &&
+                candidate.target.height == targetHeight && candidate.target.hdr == wantHdr &&
+                candidate.target.fbo != 0) {
+                slot = &candidate;
+                break;
+            }
+        }
+        if (!slot) {
+            mirrorTexturePool.emplace_back();
+            slot = &mirrorTexturePool.back();
+            // Sampleable depth: volumetrics and post FX (AO, depth of field) read it.
+            RenderTargetOptions options;
+            options.hdr = wantHdr;
+            options.depth = true;
+            options.depthSampleable = true;
+            ensureRenderTarget(slot->target, targetWidth, targetHeight, options);
+        }
+        if (slot->target.fbo == 0 || slot->target.texture == 0) continue;
+        slot->inUse = true;
+        slot->lastUsedSerial = mirrorUpdateSerial;
+        // TextureWrapMode.Mirror: refraction near the edges folds back into the image.
+        // Filtering is per mirror and pool entries are shared, so set it on every use.
+        auto applyMirrorSampling = [&](unsigned int texture) {
+            if (texture == 0) return;
+            const GLint filter = settings.filtering ? GL_LINEAR : GL_NEAREST;
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRRORED_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_MIRRORED_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        };
+
+        glBindFramebuffer(GL_FRAMEBUFFER, slot->target.fbo);
+        glViewport(0, 0, targetWidth, targetHeight);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        const glm::vec3 clearColor = child.camera.solidBackground ? child.camera.backgroundColor : glm::vec3(0.0f);
+        glClearColor(clearColor.r, clearColor.g, clearColor.b, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        sceneViewOverride = &child.view;
+        sceneProjectionOverride = &child.projection;
+        skyProjectionOverride = &ctx.baseProjection;
+        invertFrontFace = (depth % 2) == 1;   // an odd number of reflections reverses winding
+        mirrorPassSkipId = obj.id;            // the mirror sits on the near plane of its own view
+        mirrorPassEnv.active = true;
+        mirrorPassEnv.fog = settings.envFog;
+        mirrorPassEnv.particles = settings.envParticles;
+        mirrorPassEnv.rain = settings.envRain;
+        mirrorPassEnv.volumetrics = settings.envVolumetrics;
+        mirrorPassEnv.gi = settings.envGlobalIllumination;
+        // Volumetrics read the pass's depth; nothing else in a reflection pass does.
+        sceneDepthTextureForPass = settings.envVolumetrics ? slot->target.depthTexture : 0u;
+        renderSceneInternal(child.camera, *ctx.sceneObjects, targetWidth, targetHeight, false,
+                            FOV, ctx.nearPlane, ctx.farPlane, true, !child.camera.solidBackground);
+        sceneDepthTextureForPass = 0;
+        mirrorPassEnv = MirrorPassEnvironment{};
+        sceneViewOverride = nullptr;
+        sceneProjectionOverride = nullptr;
+        skyProjectionOverride = nullptr;
+        invertFrontFace = false;
+        mirrorPassSkipId = -1;
+        glFrontFace(GL_CCW);
+
+        unsigned int reflectionTexture = slot->target.texture;
+        if (settings.postProcessing) {
+            // Own output target and bloom chain: the shared preview ones would be resized
+            // back and forth between the reflection and the views every frame.
+            postFxTargetOverride = &slot->post;
+            postFxBloomChainOverride = &mirrorBloomChain;
+            const unsigned int processed =
+                applyPostProcessing(child.camera, *ctx.sceneObjects, slot->target.texture,
+                                    targetWidth, targetHeight, false, slot->target.depthTexture,
+                                    &child.projection);
+            postFxTargetOverride = nullptr;
+            postFxBloomChainOverride = nullptr;
+            if (processed != 0) reflectionTexture = processed;
+            glBindFramebuffer(GL_FRAMEBUFFER, slot->target.fbo);
+        }
+        applyMirrorSampling(reflectionTexture);
+
+        pending.push_back({obj.id, reflectionTexture,
+                           MirrorDistanceBlend(settings, depth, recursions, distance)});
+    }
+
+    // The sibling subtrees above rebound mirrors for their own reflections; restore this
+    // level's view of the world.
+    resetBindings();
+    for (const Pending& p : pending) {
+        MirrorBinding& binding = mirrorBindings[p.id];
+        binding.texture[eye] = p.texture;
+        binding.blend[eye] = p.blend;
     }
 }
 
@@ -5312,9 +5513,8 @@ unsigned int Renderer::findFramebufferForTexture(unsigned int texture) const {
         (void)id;
         if (unsigned int match = findTargetMatch(target)) return match;
     }
-    for (const auto& [id, target] : mirrorTargets) {
-        (void)id;
-        if (unsigned int match = findTargetMatch(target)) return match;
+    for (const auto& entry : mirrorTexturePool) {
+        if (unsigned int match = findTargetMatch(entry.target)) return match;
     }
     for (const auto& [id, target] : uiTargets) {
         (void)id;
@@ -5499,7 +5699,7 @@ void Renderer::renderObject(const SceneObject& obj) {
     shader->setFloat("uCloudHorizon", obj.material.cloudHorizon);
     shader->setVec4("uvTransform", BuildSurfaceUvTransform(&obj, obj.material));
     shader->setVec4("uvRect", BuildSpriteUvRect(obj));
-    shader->setBool("unlit", obj.renderType == RenderType::Mirror || obj.renderType == RenderType::Sprite || missingMaterialAndShader);
+    shader->setBool("unlit", obj.renderType == RenderType::Sprite || missingMaterialAndShader);
     // This single-object path binds no environment cube and no weather; clear
     // what the scene pass may have left on the shared program.
     shader->setFloat("clearcoat", obj.material.pbrEnabled ? std::clamp(obj.material.clearcoat, 0.0f, 1.0f) : 0.0f);
@@ -5526,21 +5726,34 @@ void Renderer::renderObject(const SceneObject& obj) {
     }
 
     bool overlayUsed = false;
-    if (obj.renderType == RenderType::Mirror) {
-        auto it = mirrorTargets.find(obj.id);
-        if (it != mirrorTargets.end() && it->second.texture != 0) {
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, it->second.texture);
-            overlayUsed = true;
-        }
+    const bool mirrorDraw = obj.renderType == RenderType::Mirror;
+    shader->setBool("mirrorSurface", mirrorDraw);
+    if (mirrorDraw) {
+        auto it = mirrorBindings.find(obj.id);
+        const unsigned int texture = it != mirrorBindings.end() ? it->second.texture[0] : 0u;
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, texture ? texture : debugWhiteTexture);
+        shader->setBool("unlit", false);
+        shader->setInt("mirrorMode", static_cast<int>(obj.mirror.surfaceMode));
+        shader->setVec3("mirrorReflectionTint", obj.mirror.reflectionTint);
+        shader->setVec3("mirrorFadeColor", obj.mirror.fadeColor);
+        const float blend = texture ? it->second.blend[0] : 0.0f;
+        shader->setVec2("mirrorBlend", glm::vec2(blend, blend));
+        shader->setFloat("mirrorSpecular", obj.mirror.specular);
+        shader->setFloat("mirrorRefraction", obj.mirror.refraction);
+        shader->setFloat("mirrorNormalToAlbedo", obj.mirror.normalToAlbedo);
+        shader->setVec4("mirrorNormalTransform", obj.mirror.normalTilingOffset);
+        shader->setVec2("mirrorNormalScroll", glm::vec2(0.0f));
+        shader->setFloat("mirrorBlur", glm::clamp(obj.mirror.blur, 0.0f, 2.0f) / 100.0f);
+        shader->setBool("mirrorHasAlbedo", hasRuntimeAlbedoOverride || !obj.albedoTexturePath.empty());
     }
-    if (!overlayUsed && obj.useOverlay && !obj.overlayTexturePath.empty()) {
+    if (!mirrorDraw && obj.useOverlay && !obj.overlayTexturePath.empty()) {
         if (auto* t = getTexture(obj.overlayTexturePath, obj.material.textureFilter)) {
             t->Bind(GL_TEXTURE1);
             overlayUsed = true;
         }
     }
-    if (!overlayUsed && texture2) {
+    if (!mirrorDraw && !overlayUsed && texture2) {
         texture2->Bind(GL_TEXTURE1);
     }
     shader->setBool("hasOverlay", overlayUsed);
@@ -6402,7 +6615,8 @@ void Renderer::OptimizationState::buildQueue(Renderer& renderer, Pass& pass,
             const SceneObject& obj = sceneObjects[i];
             if (!IsObjectEnabledInHierarchy(obj)) continue;
             if (!layerVisible(obj)) continue;
-            if (!pass.drawMirrorObjects && obj.hasRenderer && obj.renderType == RenderType::Mirror) continue;
+            if (obj.hasRenderer && obj.renderType == RenderType::Mirror &&
+                (!pass.drawMirrorObjects || obj.id == renderer.mirrorPassSkipId)) continue;
             if (!HasRendererComponent(obj)) continue;
             if (multiDrawActive && md.objectSlot[i] != UINT32_MAX) continue;   // its batch draws it
             RenderOpt::CachedRenderable& entry = state.cache[i];
@@ -7164,7 +7378,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
 
-    glm::mat4 view = camera.getViewMatrix();
+    glm::mat4 view = sceneViewOverride ? *sceneViewOverride : camera.getViewMatrix();
     glm::mat4 proj = sceneProjectionOverride
         ? *sceneProjectionOverride
         : BuildCameraProjection(camera, width, height, fovDeg, nearPlane, farPlane);
@@ -8289,7 +8503,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     glGetIntegerv(GL_FRONT_FACE, &prevFrontFace);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
-    glFrontFace(GL_CCW);
+    applyFrontFace(true);
     bool currentCullFaceEnabled = true;
     // Mirrored transforms (negative scale on an odd number of axes) reverse triangle
     bool currentFrontFaceCCW = true;
@@ -8365,7 +8579,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 if (!cullingMaskAllowsAll &&
                     (camera.cullingMask & (1u << (static_cast<uint32_t>(obj.layer) & 31u))) == 0u) continue;
                 if (!texelSplatAllowsObject(obj)) continue;
-                if (!drawMirrorObjects && obj.hasRenderer && obj.renderType == RenderType::Mirror) continue;
+                if (obj.hasRenderer && obj.renderType == RenderType::Mirror &&
+                    (!drawMirrorObjects || obj.id == mirrorPassSkipId)) continue;
                 if (!HasRendererComponent(obj)) continue;
                 if (cullingMaskAllowsAll &&
                     staticMergeSourceIds.find(obj.id) != staticMergeSourceIds.end()) continue;
@@ -8683,6 +8898,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                                  static_cast<float>(std::max(1, height));
             renderSkybox(view, glm::perspective(glm::radians(glm::clamp(fovDeg, 1.0f, 179.0f)),
                                                 aspect, nearPlane, farPlane));
+        } else if (skyProjectionOverride) {
+            // Mirror reflection pass: the sky rebuilds its rays from the inverse projection,
+            // which the oblique near plane would skew, and its full-screen triangle is wound
+            // counter-clockwise whatever the pass's winding.
+            GLint frontFace = GL_CCW;
+            glGetIntegerv(GL_FRONT_FACE, &frontFace);
+            glFrontFace(GL_CCW);
+            renderSkybox(view, *skyProjectionOverride);
+            glFrontFace(static_cast<GLenum>(frontFace));
         } else {
             renderSkybox(view, proj);
         }
@@ -8769,7 +8993,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     // The baked grid replaces the live volume outright; free the volume's video memory
     // (it is rebuilt if the bake is switched off again, and the bake re-creates it).
     if (bakedGiPass && voxelGI.resolution != 0 && !giBakeRunning) releaseVoxelGI();
-    if (skybox && !bakedGiPass && !reflectionCapturePass && texelSplatPass != TexelSplatPass::Sprites && giSupported()) {
+    if (skybox && !bakedGiPass && (!reflectionCapturePass || (mirrorPassEnv.active && mirrorPassEnv.gi)) &&
+        texelSplatPass != TexelSplatPass::Sprites && giSupported()) {
         const SkyboxSettings& giSky = skybox->getSettings();
         if (giSky.giEnabled && giSky.giIntensity > 0.0f) {
             // The volume is lit with this view's lights; RenderVoxelGI.cpp only
@@ -8799,7 +9024,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             // at a fraction of its resolution, then one cone trace per pre-pass pixel. The
             // surface shader upsamples it instead of tracing for every shaded fragment.
             giScreenActiveThisPass = false;
-            if (giActiveThisPass && giSky.giScreenSpace && !stereoPass &&
+            // Mirrors trace per fragment: the screen-space targets are sized to the view.
+            if (giActiveThisPass && giSky.giScreenSpace && !stereoPass && !reflectionCapturePass &&
                 texelSplatPass == TexelSplatPass::None && voxelGIScreenSupported()) {
                 const float scale = std::clamp(giSky.giScreenScale, 0.25f, 1.0f);
                 const int sw = std::max(1, static_cast<int>(std::ceil(static_cast<float>(width) * scale)));
@@ -8948,6 +9174,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         bool useSkinning = false;
         int boneCount = -1;
         bool hasOverlay = false;
+        bool mirrorSurface = false;
         bool hasNormalMap = false;
         bool usePbr = false;
         float pbrMetallic = -1.0f;
@@ -9079,7 +9306,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         glDepthFunc(GL_LESS);
         glDisable(GL_BLEND);
         if (item.doubleSided) glDisable(GL_CULL_FACE); else glEnable(GL_CULL_FACE);
-        glFrontFace(glm::determinant(glm::mat3(item.model)) >= 0.0f ? GL_CCW : GL_CW);
+        applyFrontFace(glm::determinant(glm::mat3(item.model)) >= 0.0f);
         recordMeshDraw();
         instanceState->draw(item.instanceGroup);
         instanceState->groups[static_cast<size_t>(item.instanceGroup)].depthPrepassed = true;
@@ -9087,7 +9314,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     }
     if (projectDepthUsed) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glFrontFace(currentFrontFaceCCW ? GL_CCW : GL_CW);
+        applyFrontFace(currentFrontFaceCCW);
         if (currentCullFaceEnabled) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
         if (currentBlendEnabled) glEnable(GL_BLEND); else glDisable(GL_BLEND);
         glDepthMask(currentDepthMask ? GL_TRUE : GL_FALSE);
@@ -9264,7 +9491,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 shader->setFloat("puddleAmount", std::clamp(skySettings.puddleAmount, 0.0f, 1.0f));
                 shader->setFloat("wetTime", static_cast<float>(std::fmod(glfwGetTime(), 3600.0)));
             }
-            shader->setBool("fogEnabled", skybox != nullptr && skySettings.fogEnabled);
+            shader->setBool("fogEnabled", skybox != nullptr && skySettings.fogEnabled &&
+                                         (!mirrorPassEnv.active || mirrorPassEnv.fog));
             shader->setInt("fogMode", skySettings.fogMode);
             shader->setVec3("fogColor", skybox ? skybox->sceneFogColor() : skySettings.fogColor);
             shader->setFloat("fogStart", skySettings.fogStart);
@@ -9298,7 +9526,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
 
         const SkyboxSettings& skySettings = passSkySettings ? *passSkySettings : SkySettingsOrDefault(skybox);
-        const bool wantFogEnabled = skybox != nullptr && skySettings.fogEnabled;
+        const bool wantFogEnabled = skybox != nullptr && skySettings.fogEnabled &&
+                                    (!mirrorPassEnv.active || mirrorPassEnv.fog);
         if (!matCache.valid || matCache.reflectionFadeStart != skySettings.reflectionDistanceFadeStart) {
             shader->setFloat("reflectionFadeStart", skySettings.reflectionDistanceFadeStart);
             matCache.reflectionFadeStart = skySettings.reflectionDistanceFadeStart;
@@ -9359,9 +9588,13 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                                   !overlayTexturePath.empty() ||
                                   !normalMapPath.empty();
         const bool untexturedDefault = !hasMaterialAsset && !hasCustomShader && !hasAnySurfaceInput;
-        bool missingMaterialAndShader = untexturedDefault && missingMaterialPlaceholder;
+        // A mirror on the built-in material program (see the mirror block in frag.glsl). Its
+        // item stays "unlit" so it is kept out of the SSR surface prepass, but the shader
+        // decides lit/unlit from mirrorMode itself.
+        const bool mirrorDraw = objPtr && objPtr->renderType == RenderType::Mirror && !projectActive;
+        bool missingMaterialAndShader = untexturedDefault && missingMaterialPlaceholder && !mirrorDraw;
 
-        bool wantUnlit = item.unlit || missingMaterialAndShader;
+        bool wantUnlit = (item.unlit && !mirrorDraw) || missingMaterialAndShader;
         if (!matCache.valid || matCache.unlit != wantUnlit) {
             shader->setBool("unlit", wantUnlit);
             matCache.unlit = wantUnlit;
@@ -9559,20 +9792,47 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
 
         bool overlayUsed = false;
-        if (objPtr && objPtr->renderType == RenderType::Mirror) {
-            auto it = mirrorTargets.find(objPtr->id);
-            if (it != mirrorTargets.end() && it->second.texture != 0) {
-                bindTexture2D(GL_TEXTURE1, it->second.texture);
-                overlayUsed = true;
+        unsigned int mirrorRightEyeTexture = 0;
+        if (mirrorDraw) {
+            // The reflection sits on the overlay unit, sampled in screen space instead of as an
+            // overlay; the right eye of a multiview pass uses the occlusion unit (mirrors never
+            // read an occlusion map), which keeps the GLES sampler count unchanged.
+            const MirrorBinding* binding = nullptr;
+            auto bindingIt = mirrorBindings.find(objPtr->id);
+            if (bindingIt != mirrorBindings.end()) binding = &bindingIt->second;
+            const int monoEye = stereoPass ? 0 : std::clamp(mirrorBindingEye, 0, 1);
+            const unsigned int monoTexture = binding ? binding->texture[monoEye] : 0u;
+            const float monoBlend = (binding && monoTexture) ? binding->blend[monoEye] : 0.0f;
+            float rightBlend = monoBlend;
+            if (stereoPass) {
+                mirrorRightEyeTexture = binding ? binding->texture[1] : 0u;
+                rightBlend = (binding && mirrorRightEyeTexture) ? binding->blend[1] : 0.0f;
             }
+            bindTexture2D(GL_TEXTURE1, monoTexture ? monoTexture : debugWhiteTexture);
+            const MirrorSettings& mirrorSettings = objPtr->mirror;
+            shader->setInt("mirrorMode", static_cast<int>(mirrorSettings.surfaceMode));
+            shader->setVec3("mirrorReflectionTint", mirrorSettings.reflectionTint);
+            shader->setVec3("mirrorFadeColor", mirrorSettings.fadeColor);
+            shader->setVec2("mirrorBlend", glm::vec2(monoBlend, rightBlend));
+            shader->setFloat("mirrorSpecular", mirrorSettings.specular);
+            shader->setFloat("mirrorRefraction", mirrorSettings.refraction);
+            shader->setFloat("mirrorNormalToAlbedo", mirrorSettings.normalToAlbedo);
+            shader->setVec4("mirrorNormalTransform", mirrorSettings.normalTilingOffset);
+            shader->setVec2("mirrorNormalScroll", glm::fract(mirrorSettings.normalSpeed * timeSeconds));
+            shader->setFloat("mirrorBlur", glm::clamp(mirrorSettings.blur, 0.0f, 2.0f) / 100.0f);
+            shader->setBool("mirrorHasAlbedo", hasRuntimeAlbedoOverride || !albedoTexturePath.empty());
         }
-        if (!overlayUsed && item.useOverlay && !overlayTexturePath.empty()) {
+        if (!matCache.valid || matCache.mirrorSurface != mirrorDraw) {
+            shader->setBool("mirrorSurface", mirrorDraw);
+            matCache.mirrorSurface = mirrorDraw;
+        }
+        if (!mirrorDraw && !overlayUsed && item.useOverlay && !overlayTexturePath.empty()) {
             if (auto* t = getTexture(overlayTexturePath, item.material.textureFilter)) {
                 bindTexture2D(GL_TEXTURE1, t->GetID());
                 overlayUsed = true;
             }
         }
-        if (!overlayUsed && texture2) {
+        if (!mirrorDraw && !overlayUsed && texture2) {
             bindTexture2D(GL_TEXTURE1, texture2->GetID());
         }
         if (!matCache.valid || matCache.hasOverlay != overlayUsed) {
@@ -9790,13 +10050,17 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         bool occlusionUsed = false;
         // project shader Leaves, legacy split layout: occlusionMapPath is [AO][Translucency][Smoothness],
         // data that needs full precision. No other project shader model reads this slot.
-        if ((projectActive || wantPbr) && !occlusionPath.empty()) {
+        if ((projectActive || wantPbr) && !occlusionPath.empty() && !(mirrorDraw && stereoPass)) {
             if (auto* t = getTexture(occlusionPath, item.material.textureFilter, projectActive)) {
                 bindTexture2D(GL_TEXTURE14, t->GetID());
                 occlusionUsed = true;
             }
         }
-        if (!occlusionUsed) bindTexture2D(GL_TEXTURE14, 0);
+        if (mirrorDraw && stereoPass) {
+            bindTexture2D(GL_TEXTURE14, mirrorRightEyeTexture ? mirrorRightEyeTexture : debugWhiteTexture);
+        } else if (!occlusionUsed) {
+            bindTexture2D(GL_TEXTURE14, 0);
+        }
         if (!matCache.valid || matCache.hasOcclusionMap != occlusionUsed) {
             shader->setBool("hasOcclusionMap", occlusionUsed);
             matCache.hasOcclusionMap = occlusionUsed;
@@ -9888,7 +10152,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
         const bool wantFrontFaceCCW = glm::determinant(glm::mat3(item.model)) >= 0.0f;
         if (wantFrontFaceCCW != currentFrontFaceCCW) {
-            glFrontFace(wantFrontFaceCCW ? GL_CCW : GL_CW);
+            applyFrontFace(wantFrontFaceCCW);
             currentFrontFaceCCW = wantFrontFaceCCW;
             Runtime2DCountStateBind();
         }
@@ -10184,14 +10448,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     // Particles go last among the scene's blended surfaces, so they still land over 3D UI
     // canvases as they did when they were an overlay, but now inside the frame: depth-tested
     // against solid geometry, fogged, and through post FX. Reflection probes skip them.
-    if (!reflectionCapturePass && texelSplatPass != TexelSplatPass::Capture) {
+    if ((!reflectionCapturePass || (mirrorPassEnv.active && mirrorPassEnv.particles)) &&
+        texelSplatPass != TexelSplatPass::Capture) {
         renderParticleSystems(sceneObjects, view, proj);
     }
 
     // 3D rain (RenderRain.cpp): after every blended surface, so it falls in front of glass and
     // particles, depth-tested against the scene and fed through post FX. Main views only:
     // mirrors, reflection captures and the multiview stereo pass skip it.
-    if (!reflectionCapturePass && !stereoPass && drawMirrorObjects && drawSkybox && isRain3DActive()) {
+    if ((!reflectionCapturePass || (mirrorPassEnv.active && mirrorPassEnv.rain)) && !stereoPass &&
+        drawMirrorObjects && drawSkybox && isRain3DActive()) {
         rainState.lightCount = 0;
         rainState.sunColor = glm::vec3(0.0f);
         bool rainSunFound = false;
@@ -10301,7 +10567,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 glEnable(GL_CULL_FACE);
                 glCullFace(GL_BACK);
                 bool prepassFrontFaceCCW = true;
-                glFrontFace(GL_CCW);
+                applyFrontFace(true);
                 bool prepassCullEnabled = true;
 
                 // Batched objects write their surfaces through the same batches, with the
@@ -10557,7 +10823,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
                     const bool wantCCW = glm::determinant(glm::mat3(item.model)) >= 0.0f;
                     if (wantCCW != prepassFrontFaceCCW) {
-                        glFrontFace(wantCCW ? GL_CCW : GL_CW);
+                        applyFrontFace(wantCCW);
                         prepassFrontFaceCCW = wantCCW;
                     }
                     if (item.doubleSided == prepassCullEnabled) {
@@ -10585,7 +10851,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     if (item.instanceGroup >= 0 && (projectProgram || standardInstanced)) instanceState->draw(item.instanceGroup);
                     else item.mesh->draw();
                 }
-                glFrontFace(GL_CCW);
+                applyFrontFace(true);
 
                 Shader* uiSurface=getShader(defaultVertPath, "Resources/Shaders/ui_surface_frag.glsl");
                 if (uiSurface && uiSurface!=defaultShader && uiSurface->ID) {
@@ -10711,8 +10977,12 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
 
-    if (skybox && !reflectionCapturePass && sceneDepthTextureForPass != 0 && !lights.empty()) {
+    if (skybox && (!reflectionCapturePass || (mirrorPassEnv.active && mirrorPassEnv.volumetrics)) &&
+        sceneDepthTextureForPass != 0 && !lights.empty()) {
         const SkyboxSettings& volSky = skybox->getSettings();
+        RenderTarget& volumetricTarget = reflectionCapturePass ? mirrorVolumetricTarget : this->volumetricTarget;
+        RenderTarget& volumetricBlurTarget =
+            reflectionCapturePass ? mirrorVolumetricBlurTarget : this->volumetricBlurTarget;
         bool anyShadowedLight = false;
         for (const auto& l : lights) {
             if (l.shadowKind > 0 && l.shadowMapIndex >= 0 && l.intensity > 0.0f) {
@@ -10916,7 +11186,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 void Renderer::renderXRRayVisuals(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
                                   const glm::mat4& view, const glm::mat4& projection) {
     const auto& input=Modularity::XR::InputState();
-    if (!input.sessionActive || !planeMesh) return;
+    const bool preview=!input.sessionActive && xrDesktopPreview;
+    if ((!input.sessionActive && !preview) || !planeMesh) return;
     Shader* rayProgram=nullptr;
     const GLboolean blend=glIsEnabled(GL_BLEND),depth=glIsEnabled(GL_DEPTH_TEST),cull=glIsEnabled(GL_CULL_FACE);
     GLboolean depthMask=GL_TRUE;glGetBooleanv(GL_DEPTH_WRITEMASK,&depthMask);
@@ -10924,6 +11195,18 @@ void Renderer::renderXRRayVisuals(const Camera& camera, const std::vector<SceneO
     glGetIntegerv(GL_DEPTH_FUNC,&depthFunction);
     glGetIntegerv(GL_BLEND_SRC_RGB,&srcRgb);glGetIntegerv(GL_BLEND_DST_RGB,&dstRgb);
     glGetIntegerv(GL_BLEND_SRC_ALPHA,&srcAlpha);glGetIntegerv(GL_BLEND_DST_ALPHA,&dstAlpha);
+    bool programFailed=false;
+    const auto ensureProgram=[&]() {
+        if (rayProgram) return true;
+        if (programFailed) return false;
+        rayProgram=getShader(defaultVertPath,"Resources/Shaders/xr_ray_frag.glsl");
+        if (!rayProgram || rayProgram==defaultShader || !rayProgram->ID) {rayProgram=nullptr;programFailed=true;return false;}
+        rayProgram->use();rayProgram->setMat4("view",view);rayProgram->setMat4("projection",projection);
+        rayProgram->setVec4("uvRect",glm::vec4(0,0,1,1));
+        glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+        return true;
+    };
     for (const SceneObject& object : sceneObjects) {
         if (!object.hasXRRayInteractor || !object.xrRayInteractor.enabled ||
             !object.xrRayInteractor.showLineVisual || !IsObjectEnabledInHierarchy(object) ||
@@ -10937,10 +11220,10 @@ void Renderer::renderXRRayVisuals(const Camera& camera, const std::vector<SceneO
         if (!controller || !controller->hasXRActionBasedController || !controller->xrActionBasedController.enabled) continue;
         const auto& state=input.controller(controller->xrActionBasedController.hand==XRHand::Right
                                            ? Modularity::XR::XRDevice::Right : Modularity::XR::XRDevice::Left);
-        if (!state.active || (!state.aimPose.isTracked() && !state.gripPose.isTracked())) continue;
+        if (!preview && (!state.active || (!state.aimPose.isTracked() && !state.gripPose.isTracked()))) continue;
         const auto& ray=object.xrRayInteractor;
         const glm::vec3 direction=glm::normalize(EulerXYZDegreesToQuat(object.rotation)*glm::vec3(0,0,-1));
-        const glm::vec3 origin=object.position;
+        const glm::vec3 origin=object.position+EulerXYZDegreesToQuat(object.rotation)*ray.originOffset;
         float length=std::max(0.01f,ray.maxDistance);
         if (ray.hasHit) length=std::clamp(glm::dot(ray.hitPoint-origin,direction),0.0f,length);
         if (!std::isfinite(length) || length<0.025f) continue;
@@ -10949,14 +11232,7 @@ void Renderer::renderXRRayVisuals(const Camera& camera, const std::vector<SceneO
         if (glm::dot(right,right)<1e-8f) right=glm::cross(direction,camera.up);
         if (glm::dot(right,right)<1e-8f) continue;
         right=glm::normalize(right);
-        if (!rayProgram) {
-            rayProgram=getShader(defaultVertPath,"Resources/Shaders/xr_ray_frag.glsl");
-            if (!rayProgram || rayProgram==defaultShader || !rayProgram->ID) break;
-            rayProgram->use();rayProgram->setMat4("view",view);rayProgram->setMat4("projection",projection);
-            rayProgram->setVec4("uvRect",glm::vec4(0,0,1,1));
-            glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);glDepthMask(GL_FALSE);
-            glDisable(GL_CULL_FACE);glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-        }
+        if (!ensureProgram()) break;
         glm::mat4 model(1.0f);
         // Camera-facing quads give consistent thickness on desktop GL and GLES;
         // implementations are allowed to clamp native GL line width to one pixel.
@@ -10975,6 +11251,27 @@ void Renderer::renderXRRayVisuals(const Camera& camera, const std::vector<SceneO
             rayProgram->setBool("reticle",true);rayProgram->setMat4("model",model);
             planeMesh->draw();recordMeshDraw();
         }
+    }
+    // Direct (poke) interactors near a canvas: a dot at the poke point, drawn over
+    // everything so it stays visible inside the hand model. Larger and solid on touch.
+    for (const SceneObject& object : sceneObjects) {
+        if (!object.hasXRDirectInteractor || !object.xrDirectInteractor.enabled ||
+            !object.xrDirectInteractor.uiHovering || !IsObjectEnabledInHierarchy(object) ||
+            (camera.cullingMask & (1u << (static_cast<unsigned>(object.layer)&31u)))==0) continue;
+        if (!ensureProgram()) break;
+        const auto& direct=object.xrDirectInteractor;
+        const float size=direct.uiTouching ? 0.016f : 0.011f;
+        const glm::vec4 color=direct.uiTouching ? glm::vec4(0.35f,1.0f,0.55f,0.95f) : glm::vec4(1.0f,1.0f,1.0f,0.8f);
+        const glm::mat4 eye=glm::inverse(view);
+        glm::mat4 model(1.0f);
+        model[0]=glm::vec4(glm::vec3(eye[0])*size,0);
+        model[1]=glm::vec4(glm::vec3(eye[1])*size,0);
+        model[2]=glm::vec4(glm::vec3(eye[2]),0);
+        model[3]=glm::vec4(direct.uiPokePoint,1);
+        glDisable(GL_DEPTH_TEST);
+        rayProgram->setVec4("lineColor",color);rayProgram->setBool("reticle",true);
+        rayProgram->setMat4("model",model);planeMesh->draw();recordMeshDraw();
+        glEnable(GL_DEPTH_TEST);
     }
     glDepthMask(depthMask);glDepthFunc(depthFunction);
     glBlendFuncSeparate(srcRgb,dstRgb,srcAlpha,dstAlpha);
@@ -11589,7 +11886,8 @@ unsigned int Renderer::applyPostProcessing(const Camera& camera, const std::vect
     const int gpuSlot = beginPostGpuTimer(gpuTimer);
     unsigned int bloomTex = 0;
     if (settings.bloomEnabled && bloomDownShader && bloomUpShader) {
-        bloomTex = renderBloom(allowHistory ? viewportBloomChain : auxBloomChain,
+        bloomTex = renderBloom(postFxBloomChainOverride ? *postFxBloomChainOverride
+                                                       : (allowHistory ? viewportBloomChain : auxBloomChain),
                                sourceTexture, width, height, settings, postStats);
     }
     stampPostGpuTimer(gpuTimer, gpuSlot, 1);
@@ -12351,7 +12649,9 @@ bool Renderer::renderStereoSceneToTargets(const Camera* eyes,
     }
     glDisable(GL_SCISSOR_TEST);
     glDepthMask(GL_TRUE);
-    if (!center.orthographic) updateMirrorTargets(center, sceneObjects, width, height, FOV, nearPlane, farPlane);
+    // Both eyes' reflections, from each eye's own view and projection: the multiview pass
+    // samples them per eye (frag.glsl mirror block).
+    if (!center.orthographic) updateMirrorTargets(eyes, projections, 2, sceneObjects, width, height, nearPlane, farPlane);
     if (skybox) {
         glm::vec3 sun(0, 1, 0);
         const bool directional = MainDirectionalSunDirection(sceneObjects, sun);
@@ -12472,7 +12772,7 @@ void Renderer::renderSceneToTarget(const Camera& camera,
 
     if (!camera.orthographic) {
         MODU_PROFILE_SCOPE("Mirror Targets", ProfilerSampleCategory::RenderDetail);
-        updateMirrorTargets(camera, sceneObjects, width, height, FOV, nearPlane, farPlane);
+        updateMirrorTargets(&camera, &projection, 1, sceneObjects, width, height, nearPlane, farPlane);
         glBindFramebuffer(GL_FRAMEBUFFER, sceneFramebuffer);
         glViewport(0, 0, width, height);
     }

@@ -7922,6 +7922,113 @@ void Engine::renderProjectBrowserPanel() {
                 return rowChanged;
             });
         }
+        if (DrawSettingSection("[F]", "Screen Border",
+                               "Show the game inside a larger bordered canvas, with art around it that scripts can crossfade, animate, and switch.")) {
+            ProjectScreenBorderSettings& border = projectManager.currentProject.screenBorderSettings;
+            int gameW = 1280;
+            int gameH = 720;
+            getRuntimeInternalResolution(gameW, gameH);
+            changed |= DrawSettingRow("Enabled", "Frame the game inside the border canvas below.", [&]() {
+                return ImGui::Checkbox("##ScreenBorderEnabled", &border.enabled);
+            });
+            ImGui::BeginDisabled(!border.enabled);
+            changed |= DrawSettingRow("Border Resolution",
+                                      "Size of the border canvas. It is fit to the window, and the game is placed inside it.",
+                                      [&]() {
+                ImGui::TextUnformatted("Width");
+                bool rowChanged = ImGui::DragInt("##ScreenBorderWidth", &border.canvasWidth, 1.0f, 16, 16384);
+                ImGui::TextUnformatted("Height");
+                rowChanged |= ImGui::DragInt("##ScreenBorderHeight", &border.canvasHeight, 1.0f, 16, 16384);
+                if (rowChanged) {
+                    border.canvasWidth = std::clamp(border.canvasWidth, 16, 16384);
+                    border.canvasHeight = std::clamp(border.canvasHeight, 16, 16384);
+                }
+                ImGui::TextDisabled("Game renders at %dx%d (Editor > Player / Viewport > Preview Resolution).", gameW, gameH);
+                if (player.startupWidth != border.canvasWidth || player.startupHeight != border.canvasHeight) {
+                    if (ImGui::SmallButton("Match Startup Resolution to Border")) {
+                        player.startupWidth = std::clamp(border.canvasWidth, 64, 8192);
+                        player.startupHeight = std::clamp(border.canvasHeight, 64, 8192);
+                        rowChanged = true;
+                    }
+                }
+                return rowChanged;
+            });
+            changed |= drawStringSetting("Border Image",
+                                         "Default border: one image, a spritesheet (set Columns/Rows), or frames separated by ';'.",
+                                         border.image, 2048);
+            changed |= drawStringSetting("Border Folder",
+                                         "Folder of border art that scripts switch to (e.g. Assets/Borders). Everything in it ships with exports.",
+                                         border.folder, 512);
+            if (!border.folder.empty()) {
+                std::error_code folderEc;
+                const fs::path folderPath = projectManager.currentProject.projectPath / border.folder;
+                if (fs::is_directory(folderPath, folderEc)) {
+                    changed |= DrawSettingRow("Pick From Folder", "Use one of the folder's images as the default border.", [&]() {
+                        bool picked = false;
+                        if (ImGui::BeginCombo("##ScreenBorderPick", "Choose...")) {
+                            for (const auto& entry : fs::directory_iterator(folderPath, folderEc)) {
+                                if (!entry.is_regular_file()) continue;
+                                std::string ext = entry.path().extension().string();
+                                std::transform(ext.begin(), ext.end(), ext.begin(),
+                                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                                if (ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp" && ext != ".tga") continue;
+                                const std::string rel =
+                                    (fs::path(border.folder) / entry.path().filename()).generic_string();
+                                if (ImGui::Selectable(entry.path().filename().string().c_str(), rel == border.image)) {
+                                    border.image = rel;
+                                    picked = true;
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        return picked;
+                    });
+                }
+            }
+            changed |= DrawSettingRow("Animation",
+                                      "Spritesheet grid and playback speed. Frame Count 0 uses every cell; FPS 0 shows the first frame.",
+                                      [&]() {
+                ImGui::TextUnformatted("Columns");
+                bool rowChanged = ImGui::DragInt("##ScreenBorderColumns", &border.columns, 0.1f, 1, 256);
+                ImGui::TextUnformatted("Rows");
+                rowChanged |= ImGui::DragInt("##ScreenBorderRows", &border.rows, 0.1f, 1, 256);
+                ImGui::TextUnformatted("Frame Count");
+                rowChanged |= ImGui::DragInt("##ScreenBorderFrames", &border.frameCount, 0.1f, 0, 65536);
+                ImGui::TextUnformatted("FPS");
+                rowChanged |= ImGui::DragFloat("##ScreenBorderFps", &border.fps, 0.1f, 0.0f, 240.0f, "%.1f");
+                if (rowChanged) {
+                    border.columns = std::clamp(border.columns, 1, 256);
+                    border.rows = std::clamp(border.rows, 1, 256);
+                    border.frameCount = std::max(0, border.frameCount);
+                    border.fps = std::clamp(border.fps, 0.0f, 240.0f);
+                }
+                return rowChanged;
+            });
+            changed |= DrawSettingRow("Scroll Speed", "Tiles and scrolls a single-image border (texture widths per second).", [&]() {
+                return ImGui::DragFloat2("##ScreenBorderScroll", &border.scrollX, 0.001f, -10.0f, 10.0f, "%.3f");
+            });
+            changed |= DrawSettingRow("Fade Time", "Default crossfade, in seconds, when scripts change or toggle the border.", [&]() {
+                const bool c = ImGui::DragFloat("##ScreenBorderFade", &border.fadeSeconds, 0.01f, 0.0f, 60.0f, "%.2f s");
+                if (c) border.fadeSeconds = std::clamp(border.fadeSeconds, 0.0f, 60.0f);
+                return c;
+            });
+            changed |= DrawSettingRow("Game Placement",
+                                      "Game scale inside the canvas (1 = one game pixel per border pixel) and offset from centre, in border pixels.",
+                                      [&]() {
+                ImGui::TextUnformatted("Scale");
+                bool rowChanged = ImGui::DragFloat("##ScreenBorderGameScale", &border.gameScale, 0.01f, 0.05f, 16.0f, "%.2f");
+                ImGui::TextUnformatted("Offset");
+                rowChanged |= ImGui::DragFloat2("##ScreenBorderGameOffset", &border.gameOffsetX, 1.0f, -8192.0f, 8192.0f, "%.0f");
+                if (rowChanged) border.gameScale = std::clamp(border.gameScale, 0.05f, 16.0f);
+                return rowChanged;
+            });
+            changed |= DrawSettingRow("Pixel Options", "Whole-number canvas scaling and nearest-neighbour sampling for pixel-art borders.", [&]() {
+                bool rowChanged = ImGui::Checkbox("Integer Scale##ScreenBorderInt", &border.integerScale);
+                rowChanged |= ImGui::Checkbox("Point Filter##ScreenBorderPoint", &border.pointFilter);
+                return rowChanged;
+            });
+            ImGui::EndDisabled();
+        }
         if (DrawSettingSection("[B]", Loc::T("SETTINGS_PLAYER_BUILD_DEFAULTS", "Build Defaults"), Loc::T("SETTINGS_PLAYER_BUILD_DEFAULTS_DESC", "Default target and save-data behavior for player builds."))) {
             changed |= drawStringSetting("Build Target", "Default build target used when opening build settings.", player.buildTarget);
             changed |= drawStringSetting("Save Data Path", "How the runtime groups persistent save data.", player.saveDataPathBehavior);

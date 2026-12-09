@@ -5,6 +5,7 @@
 #include "HardwareProfile.h"
 #include "EditorSoundThemes.h"
 #include "XR/XRSettings.h"
+#include "ScreenBorder.h"
 #include "../include/Skybox/Skybox.h"
 #include <map>
 #include <string>
@@ -417,6 +418,7 @@ public:
     ProjectConsoleSettings consoleSettings;
     ProjectLanguageSettings languageSettings;
     ProjectPlayerSettings playerSettings;
+    ProjectScreenBorderSettings screenBorderSettings;
     ProjectDiscordPresenceSettings discordPresenceSettings;
     Modularity::XR::ProjectOpenXRSettings openXRSettings;
     std::map<std::string, std::string> textureFormatOverrides;

@@ -25,6 +25,26 @@ uniform float reflectionFadeStart = 4.0;
 uniform float reflectionFadeEnd = 24.0;
 uniform vec4 uvTransform = vec4(1.0, 1.0, 0.0, 0.0);
 
+// -- Built-in mirror (port of MirrorV2's MirrorSurface BakedLit / Unlit shader graphs) --
+// The renderer draws the scene through the mirror into a texture laid out in this view's
+// own screen space (same projection, oblique near plane), bound on the overlay unit.
+// view/projection are the vertex stage's uniforms; in the multiview variant they resolve
+// to the current eye's, and the right eye's reflection is on the occlusion unit.
+uniform mat4 view;
+uniform mat4 projection;
+uniform bool mirrorSurface = false;
+uniform int mirrorMode = 0;               // 0 lit (BakedLit graph), 1 unlit (Unlit graph)
+uniform bool mirrorHasAlbedo = false;     // no albedo: Unity's black default, a pure mirror
+uniform vec3 mirrorReflectionTint = vec3(1.0);
+uniform vec3 mirrorFadeColor = vec3(0.0);
+uniform vec2 mirrorBlend = vec2(0.0);     // _DistanceBlend per eye
+uniform float mirrorSpecular = 1.0;
+uniform float mirrorRefraction = 0.0;
+uniform float mirrorNormalToAlbedo = 0.0;
+uniform vec4 mirrorNormalTransform = vec4(1.0, 1.0, 0.0, 0.0);
+uniform vec2 mirrorNormalScroll = vec2(0.0);
+uniform float mirrorBlur = 0.0;           // tap offset in screen uv (_Blur / 100)
+
 uniform vec3 viewPos;
 uniform vec3 materialColor = vec3(1.0);
 uniform float materialAlpha = 1.0;
@@ -1676,6 +1696,28 @@ void waterMain()
 }
 #endif // MODU_WATER
 
+// Mirror reflection lookup at a screen uv, for the eye being drawn.
+vec3 mirrorFetch(vec2 screenUv)
+{
+#ifdef MODU_MULTIVIEW
+    if (moduEyeIndex == 1) return texture(occlusionMap, screenUv).rgb;
+#endif
+    return texture(overlayTex, screenUv).rgb;
+}
+
+// StereoTexturesInScreenPos(+WithBlur): the 9-tap kernel of the package's BlurSubGraph.
+vec3 mirrorReflection(vec2 screenUv)
+{
+    if (mirrorBlur <= 0.0) return mirrorFetch(screenUv);
+    float o = mirrorBlur;
+    vec3 sum = mirrorFetch(screenUv) * 0.1477610;
+    sum += (mirrorFetch(screenUv + vec2( o, 0.0)) + mirrorFetch(screenUv + vec2(-o, 0.0)) +
+            mirrorFetch(screenUv + vec2(0.0,  o)) + mirrorFetch(screenUv + vec2(0.0, -o))) * 0.1183180;
+    sum += (mirrorFetch(screenUv + vec2( o,  o)) + mirrorFetch(screenUv + vec2(-o,  o)) +
+            mirrorFetch(screenUv + vec2( o, -o)) + mirrorFetch(screenUv + vec2(-o, -o))) * 0.0947416;
+    return sum;
+}
+
 void main()
 {
 #if defined(MODU_GRASS) && !defined(MODU_ES2)
@@ -1729,6 +1771,55 @@ void main()
     vec4 tex1 = vec4(ts.albedo, 1.0);
 #else
     vec4 tex1 = texture(texture1, uv);
+#endif
+    // Built-in mirror. Reflection = screen-space lookup (offset by the scrolling normal map's
+    // xy * refraction / 2) * reflection tint, faded to the fade colour by 1 - DistanceBlend.
+    // Lit: mask = clamp(albedo.a * (2 - specular)); the albedo (tinted by Material Color)
+    // runs through the ordinary lighting below and is laid over the reflection by the mask.
+    // Unlit: albedo.rgb * albedo.a is added to the reflection.
+    vec3 mirrorColor = vec3(0.0);
+    float mirrorMask = 0.0;
+#ifndef MODU_TERRAIN
+    if (mirrorSurface) {
+        vec3 mirrorN = vec3(0.0, 0.0, 1.0);
+        if (hasNormalMap) {
+            vec2 normalUv = TexCoord * mirrorNormalTransform.xy + mirrorNormalTransform.zw + mirrorNormalScroll;
+            mirrorN = texture(normalMap, normalUv).xyz * 2.0 - 1.0;
+        }
+        vec4 clip = projection * view * vec4(FragPos, 1.0);
+        vec2 screenUv = clip.xy / max(abs(clip.w), 1e-6) * 0.5 + 0.5;
+#ifdef MODU_MULTIVIEW
+        float blend = moduEyeIndex == 1 ? mirrorBlend.y : mirrorBlend.x;
+#else
+        float blend = mirrorBlend.x;
+#endif
+        // The back of the quad never shows a reflection.
+        if (!gl_FrontFacing) blend = 0.0;
+        vec3 reflected = blend > 0.0
+            ? mirrorReflection(screenUv + mirrorN.xy * (mirrorRefraction * 0.5)) * mirrorReflectionTint
+            : vec3(0.0);
+        mirrorColor = mix(reflected, mirrorFadeColor, 1.0 - blend);
+
+        vec4 albedoSample = vec4(0.0);
+        if (mirrorHasAlbedo) {
+            albedoSample = mirrorNormalToAlbedo != 0.0
+                ? texture(texture1, uv + mirrorN.xy * (mirrorNormalToAlbedo * 0.1))
+                : tex1;
+        }
+        if (depthPrepass) {
+            FragColor = vec4(0.0);
+            return;
+        }
+        if (mirrorMode == 1 || !mirrorHasAlbedo) {
+            vec3 unlitColor = mirrorColor;
+            if (mirrorMode == 1) unlitColor += albedoSample.rgb * albedoSample.a;
+            FragColor = vec4(unlitColor, materialAlpha);
+            return;
+        }
+        mirrorMask = clamp(albedoSample.a * (2.0 - mirrorSpecular), 0.0, 1.0);
+        // The albedo layer is opaque: its alpha is the mask, not coverage.
+        tex1 = vec4(albedoSample.rgb, 1.0);
+    }
 #endif
     vec3 texColor = tex1.rgb;
     if (hasOverlay) {
@@ -2204,6 +2295,10 @@ void main()
 
     vec3 finalColor = pow(max(lighting, vec3(0.0)), vec3(1.0 / 2.2));
     finalColor = applyFog(finalColor);
+#ifndef MODU_TERRAIN
+    // Lit mirror: the reflection already carries the fog of the whole reflected path.
+    if (mirrorSurface) finalColor = mix(mirrorColor, finalColor, mirrorMask);
+#endif
     FragColor = vec4(finalColor, alpha);
 }
 #endif // grass / water / material main

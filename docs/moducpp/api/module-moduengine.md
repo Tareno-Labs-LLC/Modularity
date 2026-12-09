@@ -52,6 +52,26 @@ Runtime-only graphics control (ABI 86). Changes are never saved to the project; 
 
 Keys: `renderScale` (0.25..2.0, player runtime), `vsync` (0/1), `targetFps` (0 = unlimited, only used with vsync off), `shadows` (0 off, 1 low, 2 medium, 3 high), `shadowDistance` (meters), `volumetrics` (0/1), `gi` (0/1), `bloom` (0/1, toggles the scene's PostFX nodes), `lod` (0/1), `additionalLights` (0/1), `masterVolume` (0..1, gain on the whole audio mix; not part of the presets). `ApplyGraphicsPreset(0|1|2)` selects Low / Balanced / High.
 
+### `ScreenBorder` (ABI 91)
+Controls the screen border: the art around the game when the project frames it inside a larger canvas, like the borders in Omori, Undertale, or Deltarune. Set it up in **Project Settings > Player > Screen Border**. The game renders at its Preview Resolution (for example 720x560) and is placed inside the **Border Resolution** canvas (for example 1280x720), which is fit to the window. The border is drawn behind the game in both the player and the editor's Game view.
+
+Changes are runtime-only. In the editor they revert to the project defaults when play stops. `fadeSeconds < 0` uses the project's **Fade Time**.
+
+```cpp
+ScreenBorder.Set("Assets/Borders/Forest.png");                 // crossfade to another border
+ScreenBorder.Set("Assets/Borders/Boss.png", 2.0);              // slower fade
+ScreenBorder.SetAnimated("Assets/Borders/Stars.png", 4, 2, 8); // 4x2 spritesheet at 8 fps
+ScreenBorder.SetFrames("Assets/Borders/a.png;Assets/Borders/b.png", 2); // frame list at 2 fps
+ScreenBorder.SetScrolling("Assets/Borders/Pattern.png", 0.02, 0.01);    // tiled, scrolling
+ScreenBorder.SetTint(0.4, 0.4, 0.4, 1, 0.5);                   // dim it over half a second
+ScreenBorder.Clear(1.0);                                       // fade the art out, keep the frame
+ScreenBorder.SetEnabled(false);                                // game eases back to full window
+bool on = ScreenBorder.IsEnabled();
+string now = ScreenBorder.Current();                           // "" when cleared
+```
+
+Exports ship the default border and every file in the **Border Folder** (for example `Assets/Borders`). Keep borders that only scripts reference in that folder, or the exported player can't find them.
+
 ### `GetPlayerPref` / `SetPlayerPref` / `GetPlayerPrefFloat` / `SetPlayerPrefFloat` / `HasPlayerPref`
 Per-user key/value storage written through to `<GetPersistentDataPath()>/playerprefs.ini`. Use it to remember options such as graphics settings between sessions.
 

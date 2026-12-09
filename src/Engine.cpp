@@ -965,9 +965,8 @@ void ApplyObjectPreset(SceneObject& obj, ObjectType preset) {
         case ObjectType::Mirror:
             obj.hasRenderer = true;
             obj.renderType = RenderType::Mirror;
-            obj.useOverlay = true;
-            obj.material.textureMix = 1.0f;
             obj.material.color = glm::vec3(1.0f);
+            obj.mirror = MirrorSettings{};
             obj.scale = glm::vec3(2.0f, 2.0f, 0.05f);
             break;
         case ObjectType::Plane:
@@ -4455,6 +4454,47 @@ private:
     RuntimeCopySkips junkSkipped;
 };
 
+// Ships the screen border art: every frame of the default border, and every file in the
+// border folder (art only scripts reference). Project-relative paths keep their location,
+// so project.modu, which is copied verbatim, still points at them.
+bool StageScreenBorderAssets(RuntimeExportStager& stager,
+                             const fs::path& projectRoot,
+                             const ProjectScreenBorderSettings& border,
+                             const std::function<void(const std::string&)>& appendLog,
+                             std::string& error) {
+    if (!border.enabled && border.image.empty() && border.folder.empty()) return true;
+    stager.setReferenceOwner("Project settings");
+    stager.setReferenceLabel("screen border");
+    for (const std::string& frame : ScreenBorderSystem::splitFrames(border.image)) {
+        std::string staged = frame;
+        if (!stager.stageFileReference(staged, "ScreenBorder", error)) return false;
+        if (!staged.empty() && fs::path(staged).lexically_normal() != fs::path(frame).lexically_normal()) {
+            appendLog("Warning: screen border image '" + frame +
+                      "' is outside the project; move it under Assets/ so the exported player can find it.");
+        }
+    }
+    if (!border.folder.empty()) {
+        std::error_code ec;
+        const fs::path folder = projectRoot / border.folder;
+        if (!fs::is_directory(folder, ec)) {
+            appendLog("Warning: screen border folder '" + border.folder + "' was not found.");
+            return true;
+        }
+        for (auto it = fs::recursive_directory_iterator(folder, ec);
+             !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".meta" || ext == ".import") continue;
+            std::string staged = fs::relative(it->path(), projectRoot, ec).generic_string();
+            if (ec || staged.empty()) { ec.clear(); continue; }
+            if (!stager.stageFileReference(staged, "ScreenBorder", error)) return false;
+        }
+    }
+    return true;
+}
+
 // One log line per missing path, naming a few of the objects that used it.
 std::vector<std::string> DescribeMissingRuntimeAssets(const RuntimeExportStager& stager) {
     std::vector<std::string> lines;
@@ -6303,6 +6343,16 @@ float Engine::getRuntimeInternalAspect() const {
     int height = kRuntimeInternalHeight;
     getRuntimeInternalResolution(width, height);
     return static_cast<float>(width) / static_cast<float>(std::max(1, height));
+}
+
+ScreenBorderLayout Engine::updateScreenBorderLayout(ImVec2 panelMin, ImVec2 panelSize,
+                                                   int gameWidth, int gameHeight) {
+    // Outside play mode the editor preview always shows the project defaults, which also
+    // reverts any script changes once play stops.
+    const bool scriptsMayOverride = playerMode || isPlaying;
+    screenBorder.sync(projectManager.currentProject.screenBorderSettings, scriptsMayOverride);
+    screenBorder.advance(ImGui::GetIO().DeltaTime, ImGui::GetFrameCount());
+    return screenBorder.computeLayout(panelMin, panelSize, gameWidth, gameHeight);
 }
 
 void Engine::applyProjectGraphicsToRenderer() {
@@ -15498,6 +15548,8 @@ void Engine::startExportBuild(const fs::path& outputDir, bool runAfter) {
         }
     }
     std::string exportSplashImagePath = buildSettings.splashImagePath;
+    const ProjectScreenBorderSettings exportScreenBorder =
+        projectManager.currentProject.screenBorderSettings;
     std::vector<fs::path> assignedNativeScriptSources;
     {
         std::unordered_set<std::string> seenSources;
@@ -15610,7 +15662,8 @@ void Engine::startExportBuild(const fs::path& outputDir, bool runAfter) {
              buildNameDisplay, buildVersionDisplay, androidDebuggable,
              androidAssimpImporters, buildConfiguration, leanRuntimeExport,
              compressAudio, audioVorbisQuality, gles2Shaders, preloadShaders,
-             appendCMakeModuleFlags, moduleAssimp, androidXrOptions]() {
+             appendCMakeModuleFlags, moduleAssimp, androidXrOptions,
+             exportScreenBorder]() {
             ExportJobResult result;
             result.outputDir = normalizedOut;
             result.executableName = androidApkPath.filename().string();
@@ -15859,6 +15912,10 @@ void Engine::startExportBuild(const fs::path& outputDir, bool runAfter) {
                     return result;
                 }
             }
+            if (!StageScreenBorderAssets(runtimeStager, projectRoot, exportScreenBorder, appendLog, copyError)) {
+                result.message = copyError;
+                return result;
+            }
             const std::vector<std::string> missingAssetReport = DescribeMissingRuntimeAssets(runtimeStager);
             for (const std::string& line : missingAssetReport) {
                 appendLog("Warning: " + line);
@@ -16097,7 +16154,7 @@ void Engine::startExportBuild(const fs::path& outputDir, bool runAfter) {
          packagingMode, bundleVerifyIntegrity, obfuscateScripts, obfuscationToolCommand,
          antiTamper, antiTamperToolCommand,
          compressAudio, audioVorbisQuality, gles2Shaders, preloadShaders,
-         appendCMakeModuleFlags]() {
+         appendCMakeModuleFlags, exportScreenBorder]() {
         ExportJobResult result;
         result.outputDir = exportRoot;
         result.executableName = executableFileName;
@@ -16558,6 +16615,10 @@ void Engine::startExportBuild(const fs::path& outputDir, bool runAfter) {
                 result.message = copyError;
                 return result;
             }
+        }
+        if (!StageScreenBorderAssets(runtimeStager, projectRoot, exportScreenBorder, appendLog, copyError)) {
+            result.message = copyError;
+            return result;
         }
         const std::vector<std::string> missingAssetReport = DescribeMissingRuntimeAssets(runtimeStager);
         for (const std::string& line : missingAssetReport) {

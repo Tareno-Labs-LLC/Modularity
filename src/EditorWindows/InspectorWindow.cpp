@@ -11,6 +11,7 @@
 #include "MaterialAssetUtils.h"
 #include "ModelLoader.h"
 #include "ParticleSystemRuntime.h"
+#include "RigSetupTransfer.h"
 #include "UnityAssetImport.h"
 #include "SceneObjectIcons.h"
 #include "../../SpritesheetFormat.h"
@@ -1147,7 +1148,139 @@ int s_pendingInstancerConvert = -1;
 bool s_pendingInstancerConvertNested = false;
 }
 
+namespace {
+
+// Editable "old bone -> new bone" pairing shared by Transfer Rig Setup and Refresh Hierarchy.
+struct RigPairEditor {
+    int sourceRootId = -1;
+    int targetRootId = -1;
+    std::vector<RigSetupTransfer::BonePair> pairs;
+    std::vector<std::string> sourceLabels;
+    std::vector<int> targetBones;
+    std::vector<std::string> targetLabels;
+
+    void rebuild(const std::vector<SceneObject>& objects) {
+        pairs.clear();
+        sourceLabels.clear();
+        targetBones.clear();
+        targetLabels.clear();
+        if (sourceRootId < 0 || targetRootId < 0) return;
+        pairs = RigSetupTransfer::ProposePairs(objects, sourceRootId, targetRootId);
+        for (const auto& pair : pairs) {
+            sourceLabels.push_back(RigSetupTransfer::BoneLabel(objects, pair.sourceBoneId, sourceRootId));
+        }
+        std::unordered_map<int, const SceneObject*> byId;
+        byId.reserve(objects.size());
+        for (const SceneObject& o : objects) byId[o.id] = &o;
+        std::vector<int> stack{targetRootId};
+        while (!stack.empty()) {
+            const int id = stack.back();
+            stack.pop_back();
+            auto it = byId.find(id);
+            if (it == byId.end()) continue;
+            if (id != targetRootId) {
+                targetBones.push_back(id);
+                targetLabels.push_back(RigSetupTransfer::BoneLabel(objects, id, targetRootId));
+            }
+            const auto& kids = it->second->childIds;
+            for (auto k = kids.rbegin(); k != kids.rend(); ++k) stack.push_back(*k);
+        }
+    }
+
+    void drawTable(const char* childId) {
+        ImGui::TextDisabled("Scripted bones in the old rig -> bone in the new rig");
+        if (ImGui::BeginChild(childId, ImVec2(0.0f, -ImGui::GetFrameHeightWithSpacing() * 1.4f), true)) {
+            for (size_t i = 0; i < pairs.size(); ++i) {
+                auto& pair = pairs[i];
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::Checkbox("##on", &pair.enabled);
+                ImGui::SameLine();
+                ImGui::TextUnformatted(sourceLabels[i].c_str());
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.42f);
+                ImGui::TextUnformatted("->");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                std::string current = "(no match)";
+                for (size_t b = 0; b < targetBones.size(); ++b) {
+                    if (targetBones[b] == pair.targetBoneId) { current = targetLabels[b]; break; }
+                }
+                if (ImGui::BeginCombo("##target", current.c_str())) {
+                    if (ImGui::Selectable("(no match)", pair.targetBoneId < 0)) {
+                        pair.targetBoneId = -1;
+                        pair.enabled = false;
+                    }
+                    for (size_t b = 0; b < targetBones.size(); ++b) {
+                        const std::string label = targetLabels[b] + "##t" + std::to_string(targetBones[b]);
+                        if (ImGui::Selectable(label.c_str(), targetBones[b] == pair.targetBoneId)) {
+                            pair.targetBoneId = targetBones[b];
+                            pair.enabled = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::PopID();
+            }
+            if (pairs.empty()) ImGui::TextDisabled("The old rig has no scripts on its bones.");
+        }
+        ImGui::EndChild();
+    }
+};
+
+} // namespace
+
+// Review step of "Refresh Hierarchy From Model". The fresh instance already exists beside the old
+// one; nothing is replaced until Apply. Drawn from the panel, not the Skeletal section, because
+// importing moves the selection to the new root.
+void Engine::drawRigRefreshPopup() {
+    static RigPairEditor editor;
+    static bool seen = false;
+    static int policy = 0;
+    static bool addMissing = true;
+    if (!rigRefreshSession.active) {
+        seen = false;
+        return;
+    }
+    const char* popupId = "Refresh Rig From Model##RigRefresh";
+    if (!seen) {
+        seen = true;
+        editor.sourceRootId = rigRefreshSession.oldRootId;
+        editor.targetRootId = rigRefreshSession.newRootId;
+        editor.rebuild(sceneObjects);
+        ImGui::OpenPopup(popupId);
+    }
+    ImGui::SetNextWindowSize(ImVec2(640.0f, 480.0f), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(popupId, nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+    const SceneObject* oldRoot = findObjectById(rigRefreshSession.oldRootId);
+    ImGui::TextWrapped("Re-imported %s as a fresh instance. Review how the old scripted bones map onto the new "
+                       "bones, then Apply to move everything across and remove the old instance.",
+                       rigRefreshSession.modelPath.c_str());
+    ImGui::TextDisabled("Replacing: %s", oldRoot ? oldRoot->name.c_str() : "(missing)");
+    const char* policyNames[] = {"Old rig's values win", "Keep values already on the new rig"};
+    ImGui::Combo("On conflict", &policy, policyNames, 2);
+    ImGui::Checkbox("Add scripts the new bones do not have yet", &addMissing);
+    ImGui::Separator();
+    editor.drawTable("##RigRefreshPairs");
+    if (ImGui::Button("Apply", ImVec2(120.0f, 0.0f))) {
+        rigRefreshCommand = RigRefreshCommand{};
+        rigRefreshCommand.kind = RigRefreshCommand::Kind::Finish;
+        rigRefreshCommand.pairs = editor.pairs;
+        rigRefreshCommand.options.policy = policy == 0 ? RigSetupTransfer::ConflictPolicy::PreferSource
+                                                       : RigSetupTransfer::ConflictPolicy::PreferTarget;
+        rigRefreshCommand.options.addMissingScripts = addMissing;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) {
+        rigRefreshCommand = RigRefreshCommand{};
+        rigRefreshCommand.kind = RigRefreshCommand::Kind::Cancel;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void Engine::renderInspectorPanel() {
+    processRigRefreshCommand();
+    drawRigRefreshPopup();
     if (s_pendingInstancerConvert >= 0) {
         const int instancerId = s_pendingInstancerConvert;
         s_pendingInstancerConvert = -1;
@@ -5335,9 +5468,8 @@ void Engine::renderInspectorPanel() {
         if (preservedType == RenderType::Sprite) {
             target.material.ambientStrength = 1.0f;
         } else if (preservedType == RenderType::Mirror) {
-            target.useOverlay = true;
-            target.material.textureMix = 1.0f;
             target.material.color = glm::vec3(1.0f);
+            target.mirror = MirrorSettings{};
         }
 
         UpdateLegacyTypeFromComponents(target);
@@ -9659,6 +9791,95 @@ void Engine::renderInspectorPanel() {
                 }
                 endCompFields();
             }
+            // Rig setup: carry IK / dynamic-bone scripts from an older version of this character,
+            // or rebuild this model's hierarchy from its re-exported file and carry them across.
+            if (obj.skeletal.skeletonRootId >= 0) {
+                static RigPairEditor transferEditor;
+                static int transferPolicy = 0;
+                static bool transferAddMissing = true;
+                static std::vector<int> transferSources;
+                const int rigRootId = obj.skeletal.skeletonRootId;
+                ImGui::Dummy(ImVec2(0.0f, 2.0f));
+                if (ImGui::Button(Loc::T("COMPONENT_SKELETAL_TRANSFER_RIG", "Transfer Rig Setup..."), ImVec2(-FLT_MIN, 0.0f))) {
+                    transferEditor.targetRootId = rigRootId;
+                    transferSources.clear();
+                    for (int rootId : RigSetupTransfer::FindRigRoots(sceneObjects)) {
+                        if (rootId != rigRootId) transferSources.push_back(rootId);
+                    }
+                    transferEditor.sourceRootId = transferSources.empty() ? -1 : transferSources.front();
+                    transferEditor.rebuild(sceneObjects);
+                    ImGui::OpenPopup("Transfer Rig Setup##RigTransfer");
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", Loc::T("COMPONENT_SKELETAL_TRANSFER_RIG_TIP",
+                        "Copy IK and dynamic-bone scripts and their tuned values from an older version of "
+                        "this character onto this rig. Bones are matched by shape, then name; review before applying."));
+                }
+                ImGui::BeginDisabled(rigRefreshSession.active || obj.meshPath.empty());
+                if (ImGui::Button(Loc::T("COMPONENT_SKELETAL_REFRESH_RIG", "Refresh Hierarchy From Model..."), ImVec2(-FLT_MIN, 0.0f))) {
+                    rigRefreshCommand.kind = RigRefreshCommand::Kind::Begin;
+                    rigRefreshCommand.meshObjectId = obj.id;
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", Loc::T("COMPONENT_SKELETAL_REFRESH_RIG_TIP",
+                        "Use after re-exporting this model (renamed bones, new weights). Re-imports the hierarchy so "
+                        "skinning binds again, then moves scripts, poles, materials and Never Cull onto it. "
+                        "You review the bone pairing before anything is replaced."));
+                }
+                ImGui::SetNextWindowSize(ImVec2(620.0f, 460.0f), ImGuiCond_Appearing);
+                if (ImGui::BeginPopupModal("Transfer Rig Setup##RigTransfer", nullptr, ImGuiWindowFlags_NoSavedSettings)) {
+                    const SceneObject* targetRoot = findObjectById(transferEditor.targetRootId);
+                    ImGui::TextDisabled("Target rig: %s", targetRoot ? targetRoot->name.c_str() : "(missing)");
+                    if (transferSources.empty()) {
+                        ImGui::TextWrapped("No other rigged model in the scene to copy from.");
+                    } else {
+                        const SceneObject* srcRoot = findObjectById(transferEditor.sourceRootId);
+                        std::string srcName = srcRoot ? srcRoot->name : std::string("(missing)");
+                        if (srcRoot && !srcRoot->enabled) srcName += " (disabled)";
+                        if (ImGui::BeginCombo("Copy from", srcName.c_str())) {
+                            for (int rootId : transferSources) {
+                                const SceneObject* cand = findObjectById(rootId);
+                                if (!cand) continue;
+                                std::string label = cand->name + (cand->enabled ? "" : " (disabled)") + "##src" + std::to_string(rootId);
+                                if (ImGui::Selectable(label.c_str(), rootId == transferEditor.sourceRootId)) {
+                                    transferEditor.sourceRootId = rootId;
+                                    transferEditor.rebuild(sceneObjects);
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        const char* policyNames[] = {"Old rig's values win", "Keep values already on this rig"};
+                        ImGui::Combo("On conflict", &transferPolicy, policyNames, 2);
+                        ImGui::Checkbox("Add scripts this rig does not have yet", &transferAddMissing);
+                        ImGui::Separator();
+                        transferEditor.drawTable("##RigPairs");
+                    }
+                    const bool canApply = transferEditor.sourceRootId >= 0 && !transferEditor.pairs.empty();
+                    ImGui::BeginDisabled(!canApply);
+                    if (ImGui::Button("Apply", ImVec2(120.0f, 0.0f))) {
+                        recordState("Transfer Rig Setup");
+                        RigSetupTransfer::Options opts;
+                        opts.policy = transferPolicy == 0 ? RigSetupTransfer::ConflictPolicy::PreferSource
+                                                          : RigSetupTransfer::ConflictPolicy::PreferTarget;
+                        opts.addMissingScripts = transferAddMissing;
+                        const RigSetupTransfer::Report result = RigSetupTransfer::Apply(
+                            sceneObjects, transferEditor.sourceRootId, transferEditor.targetRootId, transferEditor.pairs, opts);
+                        for (const std::string& note : result.notes) logToConsole("[Rig Transfer] " + note);
+                        showEditorToast("Rig setup transferred: " + std::to_string(result.scriptsAdded) + " added, " +
+                                        std::to_string(result.scriptsUpdated) + " updated, " +
+                                        std::to_string(result.refsRemapped) + " refs remapped.",
+                                        ConsoleMessageType::Success, 2.5);
+                        projectManager.currentProject.hasUnsavedChanges = true;
+                        changed = true;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                }
+            }
             ImGui::PopID();
         }
         if (removeSkeletal) {
@@ -9920,6 +10141,8 @@ void Engine::renderInspectorPanel() {
                         ray.maxDistance = std::max(0.01f, ray.maxDistance);
                         changed = true;
                     }
+                    fieldRow(Loc::T("COMPONENT_XR_RAY_ORIGIN_OFFSET", "Origin Offset (m)"));
+                    if (ImGui::DragFloat3("##XRRayOriginOffset", &ray.originOffset.x, 0.002f, -1.0f, 1.0f, "%.3f")) changed = true;
                     fieldRow(Loc::T("COMPONENT_XR_RAY_UI", "UI Interaction"));
                     if (ImGui::Checkbox("##XRRayUi", &ray.uiInteraction)) changed = true;
                     fieldRow(Loc::T("COMPONENT_XR_RAY_LINE", "Line Visual"));
@@ -9962,7 +10185,19 @@ void Engine::renderInspectorPanel() {
                         direct.interactionRadius = std::max(0.001f, direct.interactionRadius);
                         changed = true;
                     }
+                    fieldRow(Loc::T("COMPONENT_XR_DIRECT_UI", "UI Interaction"));
+                    if (ImGui::Checkbox("##XRDirectUi", &direct.uiInteraction)) changed = true;
+                    if (direct.uiInteraction) {
+                        fieldRow(Loc::T("COMPONENT_XR_DIRECT_POKE_OFFSET", "Poke Offset (m)"));
+                        if (ImGui::DragFloat3("##XRDirectPokeOffset", &direct.uiPokeOffset.x, 0.002f, -1.0f, 1.0f, "%.3f")) changed = true;
+                    }
                     endCompFields();
+                }
+                if (direct.uiInteraction) {
+                    ImGui::TextWrapped("%s", Loc::T("COMPONENT_XR_DIRECT_UI_HINT",
+                        "Pokes world-space ModuGUI canvases: hover within the radius, touch the surface "
+                        "(or hold UI Press) to click. Near a canvas a dot marks the poke point; set Poke Offset "
+                        "(-Z is forward) so the dot sits on the hand model's fingertip."));
                 }
                 ImGui::PopID();
             }
@@ -12106,6 +12341,146 @@ void Engine::renderInspectorPanel() {
                 ImGui::TextDisabled("No additional renderer flags for this render type.");
             }
             */
+            if (obj.renderType == RenderType::Mirror) {
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::TextDisabled("Mirror");
+                MirrorSettings& mirror = obj.mirror;
+                ImGui::PushID("MirrorSettings");
+                if (beginCompFields("##Fields_Mirror")) {
+                    auto tip = [](const char* text) {
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", text);
+                    };
+                    int surfaceMode = static_cast<int>(mirror.surfaceMode);
+                    const char* surfaceModes[] = { "Lit", "Unlit" };
+                    fieldRow("Surface");
+                    if (ImGui::Combo("##MirrorSurface", &surfaceMode, surfaceModes, IM_ARRAYSIZE(surfaceModes))) {
+                        mirror.surfaceMode = surfaceMode == 1 ? MirrorSurfaceMode::Unlit : MirrorSurfaceMode::Lit;
+                        rendererChanged = true;
+                    }
+                    tip("Lit: the albedo texture's alpha masks a lit albedo layer over the reflection.\n"
+                        "Unlit: albedo rgb * alpha is added on top of the reflection.\n"
+                        "Without an albedo texture both are a pure mirror. Material Color tints the albedo.");
+                    fieldRow("Reflection Tint");
+                    if (ImGui::ColorEdit3("##MirrorReflectionTint", &mirror.reflectionTint.x)) rendererChanged = true;
+                    fieldRow("Specular");
+                    if (ImGui::SliderFloat("##MirrorSpecular", &mirror.specular, 0.0f, 2.0f, "%.2f")) rendererChanged = true;
+                    tip("Albedo mask strength (Lit): mask = albedo alpha * (2 - Specular).\n"
+                        "1 uses the alpha as is, 2 hides the albedo, 0 doubles it.");
+                    fieldRow("Refraction");
+                    if (ImGui::DragFloat("##MirrorRefraction", &mirror.refraction, 0.005f, -2.0f, 2.0f, "%.3f")) rendererChanged = true;
+                    tip("How far the normal map distorts the reflection.");
+                    fieldRow("Normal To Albedo");
+                    if (ImGui::DragFloat("##MirrorNormalToAlbedo", &mirror.normalToAlbedo, 0.005f, -2.0f, 2.0f, "%.3f")) rendererChanged = true;
+                    fieldRow("Normal Tiling");
+                    if (ImGui::DragFloat2("##MirrorNormalTiling", &mirror.normalTilingOffset.x, 0.01f, -100.0f, 100.0f, "%.2f")) rendererChanged = true;
+                    fieldRow("Normal Offset");
+                    if (ImGui::DragFloat2("##MirrorNormalOffset", &mirror.normalTilingOffset.z, 0.01f, -100.0f, 100.0f, "%.2f")) rendererChanged = true;
+                    fieldRow("Normal Scroll");
+                    if (ImGui::DragFloat2("##MirrorNormalSpeed", &mirror.normalSpeed.x, 0.005f, -10.0f, 10.0f, "%.3f")) rendererChanged = true;
+                    tip("Normal map scroll in uv per second (running water, rain on glass).");
+                    fieldRow("Blur");
+                    if (ImGui::SliderFloat("##MirrorBlur", &mirror.blur, 0.0f, 2.0f, "%.2f")) rendererChanged = true;
+
+                    fieldRow("Max Distance");
+                    if (ImGui::DragFloat("##MirrorMaxDistance", &mirror.maxRenderDistance, 0.1f, 0.0f, 10000.0f, "%.1f")) {
+                        mirror.maxRenderDistance = std::max(0.0f, mirror.maxRenderDistance);
+                        rendererChanged = true;
+                    }
+                    tip("Beyond this distance the mirror stops rendering and shows the Fade Color.");
+                    fieldRow("Fade Distance");
+                    if (ImGui::SliderFloat("##MirrorFadeDistance", &mirror.fadeDistance, 0.0f, 1.0f, "%.2f")) rendererChanged = true;
+                    tip("Fraction of Max Distance over which the reflection fades out.");
+                    fieldRow("Max Blend");
+                    if (ImGui::SliderFloat("##MirrorMaxBlend", &mirror.maxBlend, 0.0f, 1.0f, "%.2f")) rendererChanged = true;
+                    fieldRow("Fade Color");
+                    if (ImGui::ColorEdit3("##MirrorFadeColor", &mirror.fadeColor.x)) rendererChanged = true;
+
+                    fieldRow("Recursions");
+                    if (ImGui::SliderInt("##MirrorRecursions", &mirror.recursions, 1, 8)) {
+                        mirror.recursions = std::clamp(mirror.recursions, 1, 8);
+                        rendererChanged = true;
+                    }
+                    tip("How many times mirrors seen in this mirror are rendered in turn.\n"
+                        "Each level costs another scene render.");
+                    if (boolRow("Recursive Darkening", &mirror.recursiveDarkening)) rendererChanged = true;
+                    fieldRow("Render Scale");
+                    if (ImGui::SliderFloat("##MirrorResolution", &mirror.resolutionScale, 0.05f, 2.0f, "%.2f")) {
+                        mirror.resolutionScale = std::clamp(mirror.resolutionScale, 0.05f, 2.0f);
+                        rendererChanged = true;
+                    }
+                    tip("Reflection texture size relative to the view.\n"
+                        "1 = full resolution, above 1 supersamples (costly).");
+                    if (boolRow("Filtering", &mirror.filtering)) rendererChanged = true;
+                    tip("Bilinear filtering of the reflection. Off samples it point-filtered,\n"
+                        "for a crisp pixelated look at low render scales.");
+                    if (boolRow("HDR", &mirror.hdr)) rendererChanged = true;
+                    tip("16-bit float reflection, so bright lights and emission keep their\n"
+                        "intensity. Off uses an 8-bit texture (less memory, clips at 1).");
+                    if (boolRow("Post Processing", &mirror.postProcessing)) rendererChanged = true;
+                    tip("Run the post processing stack on the reflection itself. The view\n"
+                        "post-processes the mirror again, so tone mapping and colour grading\n"
+                        "apply twice; mainly for effects the view's pass cannot reproduce.");
+                    if (boolRow("Render Shadows", &mirror.renderShadows)) rendererChanged = true;
+                    {
+                        const std::vector<std::string>& layers =
+                            projectManager.currentProject.physicsSettings.collisionLayers;
+                        const int layerCount = static_cast<int>(std::min<size_t>(layers.size(), 32));
+                        const uint32_t definedMask = (layerCount >= 32) ? 0xFFFFFFFFu : ((1u << layerCount) - 1u);
+                        const uint32_t maskedDefined = mirror.cullingMask & definedMask;
+                        const char* maskPreview = "Mixed";
+                        if (mirror.cullingMask == 0xFFFFFFFFu || maskedDefined == definedMask) maskPreview = "Everything";
+                        else if (maskedDefined == 0u) maskPreview = "Nothing";
+                        fieldRow("Render Layers");
+                        if (ImGui::BeginCombo("##MirrorCullingMask", maskPreview)) {
+                            if (ImGui::Selectable("Everything", mirror.cullingMask == 0xFFFFFFFFu, ImGuiSelectableFlags_DontClosePopups)) {
+                                mirror.cullingMask = 0xFFFFFFFFu;
+                                rendererChanged = true;
+                            }
+                            if (ImGui::Selectable("Nothing", maskedDefined == 0u, ImGuiSelectableFlags_DontClosePopups)) {
+                                mirror.cullingMask = 0u;
+                                rendererChanged = true;
+                            }
+                            ImGui::Separator();
+                            for (int layerIdx = 0; layerIdx < layerCount; ++layerIdx) {
+                                bool layerOn = (mirror.cullingMask & (1u << layerIdx)) != 0u;
+                                std::string layerLabel = layers[static_cast<size_t>(layerIdx)].empty()
+                                    ? ("Layer " + std::to_string(layerIdx))
+                                    : layers[static_cast<size_t>(layerIdx)];
+                                if (ImGui::Checkbox((layerLabel + "##MirrorLayer" + std::to_string(layerIdx)).c_str(), &layerOn)) {
+                                    if (layerOn) mirror.cullingMask |= (1u << layerIdx);
+                                    else mirror.cullingMask &= ~(1u << layerIdx);
+                                    rendererChanged = true;
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                    }
+                    if (boolRow("Clear To Color", &mirror.useClearColor)) rendererChanged = true;
+                    tip("Fill the reflection's background with Clear Color instead of the sky.");
+                    if (mirror.useClearColor) {
+                        fieldRow("Clear Color");
+                        if (ImGui::ColorEdit3("##MirrorClearColor", &mirror.clearColor.x)) rendererChanged = true;
+                    }
+                    fieldRow("Clip Plane Offset");
+                    if (ImGui::DragFloat("##MirrorClipOffset", &mirror.clipPlaneOffset, 0.001f, -1.0f, 1.0f, "%.3f")) rendererChanged = true;
+
+                    ImGui::Spacing();
+                    ImGui::TextDisabled("Environment In Reflection");
+                    if (boolRow("Fog", &mirror.envFog)) rendererChanged = true;
+                    if (boolRow("Particles", &mirror.envParticles)) rendererChanged = true;
+                    if (boolRow("Rain", &mirror.envRain)) rendererChanged = true;
+                    tip("3D weather rain, when the sky has it enabled.");
+                    if (boolRow("Volumetric Lighting", &mirror.envVolumetrics)) rendererChanged = true;
+                    tip("Light shafts from shadowed lights. Needs the sky's volumetrics on\n"
+                        "and Render Shadows on this mirror to have anything to scatter.");
+                    if (boolRow("Global Illumination", &mirror.envGlobalIllumination)) rendererChanged = true;
+                    tip("Sample the live voxel GI in the reflection (traced per pixel).\n"
+                        "Baked GI always shows in reflections.");
+                    endCompFields();
+                }
+                ImGui::PopID();
+            }
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::TextDisabled("Material Slots");
@@ -13787,9 +14162,8 @@ void Engine::renderInspectorPanel() {
         addEntry("Renderer/Mirror", true, [&]() {
             obj.hasRenderer = true;
             obj.renderType = RenderType::Mirror;
-            obj.useOverlay = true;
-            obj.material.textureMix = 1.0f;
             obj.material.color = glm::vec3(1.0f);
+            obj.mirror = MirrorSettings{};
             obj.scale = glm::vec3(2.0f, 2.0f, 0.05f);
             syncLocalTransform(obj);
             UpdateLegacyTypeFromComponents(obj);

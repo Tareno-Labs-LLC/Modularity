@@ -295,7 +295,9 @@ void Renderer::renderWeatherRain(const Camera& camera, const std::vector<SceneOb
 
     // Clock and camera velocity advance once per engine frame, however many views draw.
     const double now = RainWallSeconds();
-    if (rainState.clockFrame != frameSerial || frameSerial == 0) {
+    // Mirror reflections draw rain through a reflected camera; that camera must not drive the
+    // clock, the camera velocity or the occlusion map, which follow the views' own camera.
+    if (!reflectionCapturePass && (rainState.clockFrame != frameSerial || frameSerial == 0)) {
         const double dt = rainState.lastWallTime >= 0.0
                               ? std::clamp(now - rainState.lastWallTime, 0.0, 0.1) : 0.0;
         if (frameSerial != 0 || dt > 0.001) {
@@ -319,7 +321,9 @@ void Renderer::renderWeatherRain(const Camera& camera, const std::vector<SceneOb
         }
     }
 
-    updateRainOcclusion(camera.position, sceneObjects, resolveMesh, resolveContext);
+    if (!reflectionCapturePass || !rainState.occlusionValid) {
+        updateRainOcclusion(camera.position, sceneObjects, resolveMesh, resolveContext);
+    }
     const bool occlusionOn = rainState.occlusionValid && rainState.occlusionDepth != 0;
 
     if (rainState.vao == 0) {
@@ -379,7 +383,7 @@ void Renderer::renderWeatherRain(const Camera& camera, const std::vector<SceneOb
             program->setVec4(kRainLightDirNames[i], rainState.lightDirCone[i]);
             program->setFloat(kRainLightOuterNames[i], rainState.lightOuterCos[i]);
         }
-        program->setBool("fogEnabled", sky.fogEnabled);
+        program->setBool("fogEnabled", sky.fogEnabled && (!mirrorPassEnv.active || mirrorPassEnv.fog));
         program->setInt("fogMode", sky.fogMode);
         program->setVec3("fogColor", sky.fogColor);
         program->setFloat("fogStart", sky.fogStart);

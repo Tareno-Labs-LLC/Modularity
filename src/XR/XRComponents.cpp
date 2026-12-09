@@ -39,6 +39,39 @@ float DistanceSquared(const glm::vec3& a, const glm::vec3& b) {
     return glm::dot(d, d);
 }
 
+// A world-space ModuGUI canvas an XR pointer may drive.
+bool AcceptsXRPointer(const SceneObject& canvas, uint32_t interactionMask, int canvasId) {
+    if (!canvas.hasUI || canvas.ui.type != UIElementType::Canvas || !canvas.ui.renderIn3D ||
+        !canvas.ui.interactable || !IsObjectEnabledInHierarchy(canvas)) return false;
+    if (canvasId >= 0 && canvas.id != canvasId) return false;
+    if (canvas.layer >= 0 && canvas.layer < 32 && !(interactionMask & (1u << canvas.layer))) return false;
+    return std::abs(canvas.scale.x * canvas.scale.y * canvas.scale.z) >= 1e-8f;
+}
+
+// Same matrix the renderer draws the canvas quad with (BuildSceneObjectModelMatrix).
+glm::mat4 CanvasModelMatrix(const SceneObject& canvas) {
+    return glm::translate(glm::mat4(1), canvas.position) *
+        glm::mat4_cast(EulerXYZDegreesToQuat(canvas.rotation)) *
+        glm::scale(glm::mat4(1), canvas.scale);
+}
+
+ImVec2 CanvasLocalToPixels(const SceneObject& canvas, const glm::vec3& local) {
+    return ImVec2((local.x + 0.5f) * std::max(1.0f, canvas.ui.size.x),
+                  (0.5f - local.y) * std::max(1.0f, canvas.ui.size.y));
+}
+
+// Where a ray interactor's ray starts: its object, moved by the local Origin Offset.
+glm::vec3 XRRayOrigin(const SceneObject& interactor) {
+    return interactor.position +
+        EulerXYZDegreesToQuat(interactor.rotation) * interactor.xrRayInteractor.originOffset;
+}
+
+// How close to the surface a poke must come to press, and how far it may drift
+// back before releasing (hysteresis keeps tracking jitter from double-clicking).
+float XRPokeTouchDepth(float interactionRadius) {
+    return std::clamp(interactionRadius * 0.25f, 0.005f, 0.03f);
+}
+
 } // namespace
 
 const SceneObject* Engine::findXROriginObject() const {
@@ -241,17 +274,9 @@ int Engine::raycastXRCanvas(const SceneObject& interactor, float& distance,
     const glm::vec3 direction = EulerXYZDegreesToQuat(interactor.rotation) * glm::vec3(0, 0, -1);
     int hitId = -1;
     for (const SceneObject& canvas : sceneObjects) {
-        if (!canvas.hasUI || canvas.ui.type != UIElementType::Canvas || !canvas.ui.renderIn3D ||
-            !canvas.ui.interactable || !IsObjectEnabledInHierarchy(canvas)) continue;
-        if (canvasId >= 0 && canvas.id != canvasId) continue;
-        if (canvas.layer >= 0 && canvas.layer < 32 &&
-            !(interactor.xrRayInteractor.interactionMask & (1u << canvas.layer))) continue;
-        if (std::abs(canvas.scale.x * canvas.scale.y * canvas.scale.z) < 1e-8f) continue;
-        const glm::mat4 model = glm::translate(glm::mat4(1), canvas.position) *
-            glm::mat4_cast(EulerXYZDegreesToQuat(canvas.rotation)) *
-            glm::scale(glm::mat4(1), canvas.scale);
-        const glm::mat4 inverse = glm::inverse(model);
-        const glm::vec3 localOrigin(inverse * glm::vec4(interactor.position, 1));
+        if (!AcceptsXRPointer(canvas, interactor.xrRayInteractor.interactionMask, canvasId)) continue;
+        const glm::mat4 inverse = glm::inverse(CanvasModelMatrix(canvas));
+        const glm::vec3 localOrigin(inverse * glm::vec4(XRRayOrigin(interactor), 1));
         const glm::vec3 localDirection(inverse * glm::vec4(direction, 0));
         if (std::abs(localDirection.z) < 1e-6f) continue;
         const float t = -localOrigin.z / localDirection.z;
@@ -260,8 +285,30 @@ int Engine::raycastXRCanvas(const SceneObject& interactor, float& distance,
         // A captured drag may leave the quad; keep its coordinates until release.
         if (canvasId < 0 && (std::abs(local.x) > 0.5f || std::abs(local.y) > 0.5f)) continue;
         distance = t;
-        position = ImVec2((local.x + 0.5f) * std::max(1.0f, canvas.ui.size.x),
-                          (0.5f - local.y) * std::max(1.0f, canvas.ui.size.y));
+        position = CanvasLocalToPixels(canvas, local);
+        hitId = canvas.id;
+    }
+    return hitId;
+}
+
+// Nearest canvas whose quad the point is over, within `distance` (world units) of
+// its plane. On return `distance` is the point's unsigned distance to that plane.
+// With canvasId (a captured poke) the quad bounds and distance limit are not applied,
+// so a drag keeps its coordinates until release.
+int Engine::pokeXRCanvas(const glm::vec3& point, uint32_t interactionMask, float& distance,
+                         ImVec2& position, int canvasId) const {
+    int hitId = -1;
+    for (const SceneObject& canvas : sceneObjects) {
+        if (!AcceptsXRPointer(canvas, interactionMask, canvasId)) continue;
+        // The scale is diagonal, so the quad's plane normal is just the rotated +Z.
+        const glm::vec3 normal = EulerXYZDegreesToQuat(canvas.rotation) * glm::vec3(0, 0, 1);
+        const float planeDistance = std::abs(glm::dot(point - canvas.position, normal));
+        if (!std::isfinite(planeDistance)) continue;
+        if (canvasId < 0 && planeDistance > distance) continue;
+        const glm::vec3 local(glm::inverse(CanvasModelMatrix(canvas)) * glm::vec4(point, 1));
+        if (canvasId < 0 && (std::abs(local.x) > 0.5f || std::abs(local.y) > 0.5f)) continue;
+        distance = planeDistance;
+        position = CanvasLocalToPixels(canvas, local);
         hitId = canvas.id;
     }
     return hitId;
@@ -270,26 +317,112 @@ int Engine::raycastXRCanvas(const SceneObject& interactor, float& distance,
 void Engine::updateXRUiInput() {
 #if MODULARITY_HAS_OPENXR
     const auto& input = Modularity::XR::InputState();
-    const bool active = (isPlaying || playerMode) && isXRRequestedByProject() &&
-        input.sessionActive && input.hasFocus && projectManager.currentProject.openXRSettings.interaction.enabled;
+    const bool interactionOn = (isPlaying || playerMode) && isXRRequestedByProject() &&
+        projectManager.currentProject.openXRSettings.interaction.enabled;
+    // Editor Play with no headset: interactors work from wherever their objects are
+    // (drag the hands in the Scene view). Pokes click by touch; there is no trigger.
+    bool desktopPreview = false;
+#if !MODULARITY_RUNTIME_ONLY
+    desktopPreview = interactionOn && !playerMode && !input.sessionActive;
+#endif
+    const bool active = interactionOn && (desktopPreview || (input.sessionActive && input.hasFocus));
+    renderer.xrDesktopPreview = desktopPreview;
     SceneObject* pointer = nullptr;
     int canvasId = -1;
     ImVec2 position(-FLT_MAX, -FLT_MAX);
     float nearest = FLT_MAX;
     bool held = false;
     bool pressStarted = false;
-    if (active) {
+    bool pointerDirect = false;
+    bool pointerTouching = false;
+    const auto buttonStarted = [](const Modularity::XR::XRControllerState& state, int button) {
+        return button >= 0 && button < static_cast<int>(Modularity::XR::XRButton::Count) &&
+            state.buttons[static_cast<size_t>(button)] && !state.previousButtons[static_cast<size_t>(button)];
+    };
+    const XRActionBasedControllerComponent* directController = nullptr;
+    for (SceneObject& obj : sceneObjects) {
+        if (!obj.hasXRDirectInteractor) continue;
+        obj.xrDirectInteractor.uiHovering = false;
+        obj.xrDirectInteractor.uiTouching = false;
+    }
+    if (desktopPreview) {
         for (SceneObject& obj : sceneObjects) {
-            if (!obj.hasXRRayInteractor || !obj.xrRayInteractor.enabled ||
-                !obj.xrRayInteractor.uiInteraction || !IsObjectEnabledInHierarchy(obj)) continue;
-            if (xrUiCapturedInteractorId >= 0 && obj.id != xrUiCapturedInteractorId) continue;
+            if (!obj.hasXRRayInteractor) continue;
+            XRRayInteractorComponent& ray = obj.xrRayInteractor;
+            ray.hasHit = false;
+            if (!ray.enabled || !ray.uiInteraction || !IsObjectEnabledInHierarchy(obj)) continue;
+            float distance = std::max(0.01f, ray.maxDistance);
+            ImVec2 unused;
+            if (raycastXRCanvas(obj, distance, unused) >= 0) {
+                ray.hasHit = true;
+                ray.hitPoint = XRRayOrigin(obj) +
+                    EulerXYZDegreesToQuat(obj.rotation) * glm::vec3(0.0f, 0.0f, -distance);
+            }
+        }
+    }
+    if (active) {
+        // Direct interactors poke first. One touching or pressing owns the pointer over
+        // every ray; one merely hovering only keeps its own controller's ray off the
+        // canvas, so the hand holding a menu doesn't block the other hand's ray.
+        for (SceneObject& obj : sceneObjects) {
+            if (!obj.hasXRDirectInteractor || !obj.xrDirectInteractor.enabled ||
+                !obj.xrDirectInteractor.uiInteraction || !IsObjectEnabledInHierarchy(obj)) continue;
+            if (xrUiCapturedInteractorId >= 0 &&
+                (!xrUiCapturedDirect || obj.id != xrUiCapturedInteractorId)) continue;
             auto* controller = findXRActionController(obj);
             if (!controller) continue;
             const auto& state = input.controller(ToXRDevice(controller->hand));
-            if (!state.active || (!state.aimPose.isTracked() && !state.gripPose.isTracked())) continue;
-            const int button = controller->uiPressButton;
-            const bool started = button >= 0 && button < static_cast<int>(Modularity::XR::XRButton::Count) &&
-                state.buttons[static_cast<size_t>(button)] && !state.previousButtons[static_cast<size_t>(button)];
+            if (!desktopPreview &&
+                (!state.active || (!state.aimPose.isTracked() && !state.gripPose.isTracked()))) continue;
+            XRDirectInteractorComponent& direct = obj.xrDirectInteractor;
+            const float radius = std::max(0.001f, direct.interactionRadius);
+            const glm::vec3 pokePoint =
+                obj.position + EulerXYZDegreesToQuat(obj.rotation) * direct.uiPokeOffset;
+            float distance = radius;
+            ImVec2 hitPosition(-FLT_MAX, -FLT_MAX);
+            const int hit = pokeXRCanvas(pokePoint, direct.interactionMask,
+                                         distance, hitPosition, xrUiCapturedCanvasId);
+            const float touchDepth = XRPokeTouchDepth(radius);
+            const bool wasTouching = obj.id == xrUiPokeTouchingId;
+            const bool touching = hit >= 0 && distance <= (wasTouching ? touchDepth * 1.5f : touchDepth);
+            direct.uiPokePoint = pokePoint;
+            direct.uiHovering = hit >= 0;
+            direct.uiTouching = touching;
+            if (xrUiCapturedInteractorId >= 0) {
+                pointer = &obj;
+                canvasId = xrUiCapturedCanvasId;
+                position = hitPosition;
+                held = controller->uiPressHeld || touching;
+                pointerDirect = true;
+                pointerTouching = touching;
+                directController = controller;
+                break;
+            }
+            if (hit < 0 || distance >= nearest) continue;
+            pointer = &obj;
+            canvasId = hit;
+            position = hitPosition;
+            nearest = distance;
+            held = controller->uiPressHeld || touching;
+            pressStarted = buttonStarted(state, controller->uiPressButton) || (touching && !wasTouching);
+            pointerDirect = true;
+            pointerTouching = touching;
+            directController = controller;
+        }
+    }
+    if (active && (!pointer || (pointerDirect && !held && xrUiCapturedInteractorId < 0))) {
+        bool rayFound = false;
+        for (SceneObject& obj : sceneObjects) {
+            if (!obj.hasXRRayInteractor || !obj.xrRayInteractor.enabled ||
+                !obj.xrRayInteractor.uiInteraction || !IsObjectEnabledInHierarchy(obj)) continue;
+            if (xrUiCapturedInteractorId >= 0 &&
+                (xrUiCapturedDirect || obj.id != xrUiCapturedInteractorId)) continue;
+            auto* controller = findXRActionController(obj);
+            if (!controller || controller == directController) continue;
+            const auto& state = input.controller(ToXRDevice(controller->hand));
+            if (!desktopPreview &&
+                (!state.active || (!state.aimPose.isTracked() && !state.gripPose.isTracked()))) continue;
+            const bool started = buttonStarted(state, controller->uiPressButton);
             float distance = std::max(0.01f, obj.xrRayInteractor.maxDistance);
             ImVec2 hitPosition(-FLT_MAX, -FLT_MAX);
             const int hit = raycastXRCanvas(obj, distance, hitPosition, xrUiCapturedCanvasId);
@@ -300,16 +433,21 @@ void Engine::updateXRUiInput() {
                 held = controller->uiPressHeld;
                 break;
             }
-            if (hit < 0 || distance >= nearest) continue;
+            // Ray distances aren't comparable with a hovering poke's plane distance;
+            // any ray hit replaces that hover.
+            if (hit < 0 || (rayFound && distance >= nearest)) continue;
             // A nearer grabbed/hovered object takes precedence over UI behind it.
             if (obj.xrRayInteractor.hasHit && obj.xrRayInteractor.hoveredObjectId >= 0 &&
-                DistanceSquared(obj.position, obj.xrRayInteractor.hitPoint) < distance * distance) continue;
+                DistanceSquared(XRRayOrigin(obj), obj.xrRayInteractor.hitPoint) < distance * distance) continue;
+            rayFound = true;
             pointer = &obj;
             canvasId = hit;
             position = hitPosition;
             nearest = distance;
             held = controller->uiPressHeld;
             pressStarted = started;
+            pointerDirect = false;
+            pointerTouching = false;
         }
     }
     // One ImGui pointer owns a press until release. Pressing before entering a
@@ -320,20 +458,29 @@ void Engine::updateXRUiInput() {
             if (held) {
                 xrUiCapturedInteractorId = pointer->id;
                 xrUiCapturedCanvasId = canvasId;
+                xrUiCapturedDirect = pointerDirect;
             }
         }
+        // In the desktop preview the mouse over a Game View canvas wins unless a poke is pressing.
+        const auto existing = uiCanvas3DInputs.find(canvasId);
+        const bool mouseOwns = desktopPreview && !held && existing != uiCanvas3DInputs.end() &&
+                               existing->second.hasInput;
         auto& canvasInput = uiCanvas3DInputs[canvasId];
-        canvasInput.mousePos = position;
-        canvasInput.mouseDown[0] = held;
-        canvasInput.mouseDown[1] = canvasInput.mouseDown[2] = false;
-        canvasInput.mouseWheel = 0;
-        canvasInput.hasInput = true;
-        canvasInput.hitT = -FLT_MAX; // XR pointer takes priority over the desktop mirror.
+        if (!mouseOwns) {
+            canvasInput.mousePos = position;
+            canvasInput.mouseDown[0] = held;
+            canvasInput.mouseDown[1] = canvasInput.mouseDown[2] = false;
+            canvasInput.mouseWheel = 0;
+            canvasInput.hasInput = true;
+            canvasInput.hitT = -FLT_MAX; // XR pointer takes priority over the desktop mirror.
+        }
     }
     if (!held || !pointer) {
         xrUiCapturedInteractorId = -1;
         xrUiCapturedCanvasId = -1;
+        xrUiCapturedDirect = false;
     }
+    xrUiPokeTouchingId = (pointer && pointerDirect && pointerTouching) ? pointer->id : -1;
 #endif
 }
 
@@ -362,15 +509,11 @@ void Engine::updateXRInteraction(float deltaTime) {
         return (mask & (1u << static_cast<uint32_t>(layer))) != 0;
     };
 
-    for (SceneObject& interactorObj : sceneObjects) {
-        const bool isRay = interactorObj.hasXRRayInteractor && interactorObj.xrRayInteractor.enabled;
-        const bool isDirect =
-            interactorObj.hasXRDirectInteractor && interactorObj.xrDirectInteractor.enabled;
-        if (!isRay && !isDirect) continue;
-        if (!IsObjectEnabledInHierarchy(interactorObj)) continue;
-
-        XRActionBasedControllerComponent* controller = findXRActionController(interactorObj);
-
+    // One interactor component (ray or direct) on interactorObj. suppressHover keeps it
+    // from hovering or starting a grab, while still tracking its hit for the line visual.
+    const auto processInteractor = [&](SceneObject& interactorObj, bool isRay,
+                                       XRActionBasedControllerComponent* controller,
+                                       bool suppressHover) {
         int& hoveredId = isRay ? interactorObj.xrRayInteractor.hoveredObjectId
                                : interactorObj.xrDirectInteractor.hoveredObjectId;
         int& selectedId = isRay ? interactorObj.xrRayInteractor.selectedObjectId
@@ -382,7 +525,7 @@ void Engine::updateXRInteraction(float deltaTime) {
         if (isRay) {
             XRRayInteractorComponent& ray = interactorObj.xrRayInteractor;
             ray.hasHit = false;
-            const glm::vec3 origin = interactorObj.position;
+            const glm::vec3 origin = XRRayOrigin(interactorObj);
             // The engine's XYZ order; glm::quat(euler) composes the other way round and
             // points the ray wrong once the controller is turned on more than one axis.
             const glm::quat rotation = EulerXYZDegreesToQuat(interactorObj.rotation);
@@ -427,6 +570,7 @@ void Engine::updateXRInteraction(float deltaTime) {
                 newHover = candidateId;
             }
         }
+        if (suppressHover) newHover = -1;
 
         if (newHover != hoveredId) {
             if (SceneObject* previous = findObjectById(hoveredId)) {
@@ -479,6 +623,26 @@ void Engine::updateXRInteraction(float deltaTime) {
                 selectedId = -1;
             }
         }
+    };
+
+    for (SceneObject& interactorObj : sceneObjects) {
+        const bool hasRay = interactorObj.hasXRRayInteractor && interactorObj.xrRayInteractor.enabled;
+        const bool hasDirect =
+            interactorObj.hasXRDirectInteractor && interactorObj.xrDirectInteractor.enabled;
+        if (!hasRay && !hasDirect) continue;
+        if (!IsObjectEnabledInHierarchy(interactorObj)) continue;
+
+        XRActionBasedControllerComponent* controller = findXRActionController(interactorObj);
+
+        // Both may sit on one controller. Direct goes first and, while it is near or
+        // holding something, the ray on the same object stays out of the way.
+        bool directBusy = false;
+        if (hasDirect) {
+            processInteractor(interactorObj, false, controller, false);
+            directBusy = interactorObj.xrDirectInteractor.hoveredObjectId >= 0 ||
+                         interactorObj.xrDirectInteractor.selectedObjectId >= 0;
+        }
+        if (hasRay) processInteractor(interactorObj, true, controller, directBusy);
     }
 #endif
 }

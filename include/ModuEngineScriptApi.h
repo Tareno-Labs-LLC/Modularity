@@ -214,6 +214,68 @@ inline bool ApplyGraphicsPreset(int preset) { // 0 Low, 1 Balanced, 2 High
     return false;
 }
 
+// Screen border (ABI 91): the art around the game when the project's Screen Border is set up
+// (Project Settings > Player > Screen Border). Runtime-only; in the editor it reverts to the
+// project defaults when play stops. fadeSeconds < 0 uses the project's default fade time.
+// Paths are project-relative, e.g. "Assets/Borders/Forest.png". Borders only referenced from
+// scripts must live in the Screen Border folder so exports ship them.
+//   ScreenBorder.Set("Assets/Borders/Forest.png");                // crossfade to a new border
+//   ScreenBorder.SetAnimated("Assets/Borders/Stars.png", 4, 2, 8); // 4x2 sheet at 8 fps
+//   ScreenBorder.SetFrames("Assets/Borders/a.png;Assets/Borders/b.png", 2);
+//   ScreenBorder.SetScrolling("Assets/Borders/Pattern.png", 0.02, 0.01);
+//   ScreenBorder.Clear(1.0);  ScreenBorder.SetEnabled(false);  ScreenBorder.SetTint(0.4, 0.4, 0.4, 1, 0.5);
+namespace ScreenBorder {
+inline bool Set(const std::string& image, float fadeSeconds = -1.0f) {
+    if (ScriptContext* c = ctxPtr()) return c->ScreenBorderSet(image, fadeSeconds, 1, 1, 0, 0.0f, 0.0f, 0.0f);
+    return false;
+}
+inline bool SetAnimated(const std::string& spritesheet, int columns, int rows, float fps,
+                        float fadeSeconds = -1.0f, int frameCount = 0) {
+    if (ScriptContext* c = ctxPtr())
+        return c->ScreenBorderSet(spritesheet, fadeSeconds, columns, rows, frameCount, fps, 0.0f, 0.0f);
+    return false;
+}
+// frames: ';'-separated image paths, one per animation frame.
+inline bool SetFrames(const std::string& frames, float fps, float fadeSeconds = -1.0f) {
+    if (ScriptContext* c = ctxPtr()) return c->ScreenBorderSet(frames, fadeSeconds, 1, 1, 0, fps, 0.0f, 0.0f);
+    return false;
+}
+inline bool SetFrames(const std::vector<std::string>& frames, float fps, float fadeSeconds = -1.0f) {
+    std::string joined;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        if (i) joined += ';';
+        joined += frames[i];
+    }
+    return SetFrames(joined, fps, fadeSeconds);
+}
+// speedX/speedY: texture widths per second; the image tiles as it scrolls.
+inline bool SetScrolling(const std::string& image, float speedX, float speedY, float fadeSeconds = -1.0f) {
+    if (ScriptContext* c = ctxPtr()) return c->ScreenBorderSet(image, fadeSeconds, 1, 1, 0, 0.0f, speedX, speedY);
+    return false;
+}
+// Fades the border art out (the game stays framed; see SetEnabled to drop the frame).
+inline void Clear(float fadeSeconds = -1.0f) {
+    if (ScriptContext* c = ctxPtr()) c->ScreenBorderClear(fadeSeconds);
+}
+// false: the game eases back to filling the window (e.g. a "Borders: Off" option).
+inline void SetEnabled(bool enabled, float fadeSeconds = -1.0f) {
+    if (ScriptContext* c = ctxPtr()) c->ScreenBorderSetEnabled(enabled, fadeSeconds);
+}
+inline bool IsEnabled() {
+    if (ScriptContext* c = ctxPtr()) return c->ScreenBorderIsEnabled();
+    return false;
+}
+// Multiplies the border colour, e.g. (0.4, 0.4, 0.4, 1) to dim it during a cutscene.
+inline void SetTint(float r, float g, float b, float a = 1.0f, float fadeSeconds = 0.0f) {
+    if (ScriptContext* c = ctxPtr()) c->ScreenBorderSetTint(r, g, b, a, fadeSeconds);
+}
+// The border currently shown (its path, or ';'-joined frames); empty when cleared.
+inline std::string Current() {
+    if (ScriptContext* c = ctxPtr()) return c->ScreenBorderCurrent();
+    return std::string();
+}
+} // namespace ScreenBorder
+
 // Player prefs: key=value lines in <PersistentDataPath>/playerprefs.ini, written through on every set.
 namespace detail {
 inline std::map<std::string, std::string>& playerPrefMap() {

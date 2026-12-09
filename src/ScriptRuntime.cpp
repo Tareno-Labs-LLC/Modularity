@@ -1294,6 +1294,32 @@ bool ScriptContext::GetAvatarPose(int playerId, int slot, glm::vec3& position, g
     return true;
 }
 
+bool ScriptContext::NetworkSendEvent(const std::string& name, const std::string& payload, int target, bool reliable,
+                                     int targetPlayer) {
+    Net::NetworkSession* s = NetSession(this);
+    if (!s) return false;
+    Net::RpcTarget rpcTarget = Net::RpcTarget::Others;
+    switch (target) {
+        case 1: rpcTarget = Net::RpcTarget::All; break;
+        case 2: rpcTarget = Net::RpcTarget::Host; break;
+        case 3: rpcTarget = Net::RpcTarget::Target; break;
+        default: break;
+    }
+    return s->sendScriptEvent(name, payload, rpcTarget,
+                              reliable ? Net::SendMode::Reliable : Net::SendMode::Unreliable,
+                              static_cast<Net::PlayerId>(targetPlayer));
+}
+
+bool ScriptContext::NetworkPopEvent(const std::string& name, int& outSender, std::string& outPayload) {
+    Net::NetworkSession* s = NetSession(this);
+    if (!s) return false;
+    Net::NetworkSession::ScriptEvent event;
+    if (!s->popScriptEvent(name, event)) return false;
+    outSender = static_cast<int>(event.sender);
+    outPayload = std::move(event.payload);
+    return true;
+}
+
 unsigned int ScriptContext::HttpSend(const std::string& method, const std::string& url, const std::string& headers,
                                      const std::string& body, int timeoutSeconds,
                                      HttpCompleteFn onComplete, HttpReleaseFn onRelease, void* user) {
@@ -3168,6 +3194,45 @@ bool ScriptContext::SetGraphicsOption(const std::string& key, float value) {
 bool ScriptContext::ApplyGraphicsPreset(int preset) {
     if (!engine) return false;
     return engine->applyRuntimeGraphicsPreset(preset);
+}
+
+bool ScriptContext::ScreenBorderSet(const std::string& frames, float fadeSeconds, int columns, int rows,
+                                    int frameCount, float fps, float scrollX, float scrollY) {
+    if (!engine) return false;
+    ProjectScreenBorderSettings spec = engine->getProjectScreenBorderSettings();
+    spec.image = frames;
+    spec.columns = std::clamp(columns, 1, 256);
+    spec.rows = std::clamp(rows, 1, 256);
+    spec.frameCount = std::max(0, frameCount);
+    spec.fps = std::clamp(fps, 0.0f, 240.0f);
+    spec.scrollX = scrollX;
+    spec.scrollY = scrollY;
+    ScreenBorderLayer layer = ScreenBorderSystem::layerFromSettings(spec);
+    if (layer.empty()) {
+        engine->getScreenBorder().clear(fadeSeconds);
+        return true;
+    }
+    return engine->getScreenBorder().setLayer(layer, fadeSeconds);
+}
+
+void ScriptContext::ScreenBorderClear(float fadeSeconds) {
+    if (engine) engine->getScreenBorder().clear(fadeSeconds);
+}
+
+void ScriptContext::ScreenBorderSetEnabled(bool enabled, float fadeSeconds) {
+    if (engine) engine->getScreenBorder().setEnabled(enabled, fadeSeconds);
+}
+
+bool ScriptContext::ScreenBorderIsEnabled() const {
+    return engine && engine->getScreenBorder().isEnabled();
+}
+
+void ScriptContext::ScreenBorderSetTint(float r, float g, float b, float a, float fadeSeconds) {
+    if (engine) engine->getScreenBorder().setTint(ImVec4(r, g, b, a), fadeSeconds);
+}
+
+std::string ScriptContext::ScreenBorderCurrent() const {
+    return engine ? engine->getScreenBorder().currentDescription() : std::string();
 }
 
 void ScriptContext::MarkDirty() {

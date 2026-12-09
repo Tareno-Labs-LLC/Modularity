@@ -55,13 +55,27 @@ void Engine::renderPlayerViewport() {
       ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
   const ImVec2 availableSize = ImGui::GetContentRegionAvail();
   const ImVec2 panelMin = ImGui::GetCursorScreenPos();
+  // Screen border: the game sits inside a border canvas fit to the window. Without
+  // one, the game is aspect-fit and centred as before.
+  const ScreenBorderLayout borderLayout = updateScreenBorderLayout(
+      panelMin, availableSize, runtimeRenderWidth, runtimeRenderHeight);
   const ImVec2 imageSize =
-      ComputeAspectFitSize(availableSize, getRuntimeInternalAspect());
+      borderLayout.active
+          ? ImVec2(borderLayout.gameMax.x - borderLayout.gameMin.x,
+                   borderLayout.gameMax.y - borderLayout.gameMin.y)
+          : ComputeAspectFitSize(availableSize, getRuntimeInternalAspect());
   const ImVec2 cursorStart = ImGui::GetCursorPos();
   const float imageOffsetX =
-      std::max(0.0f, (availableSize.x - imageSize.x) * 0.5f);
+      borderLayout.active
+          ? borderLayout.gameMin.x - panelMin.x
+          : std::max(0.0f, (availableSize.x - imageSize.x) * 0.5f);
   const float imageOffsetY =
-      std::max(0.0f, (availableSize.y - imageSize.y) * 0.5f);
+      borderLayout.active
+          ? borderLayout.gameMin.y - panelMin.y
+          : std::max(0.0f, (availableSize.y - imageSize.y) * 0.5f);
+  if (borderLayout.active && rendererInitialized) {
+    screenBorder.draw(ImGui::GetWindowDrawList(), borderLayout, renderer);
+  }
   ImGui::SetCursorPos(
       ImVec2(cursorStart.x + imageOffsetX, cursorStart.y + imageOffsetY));
 

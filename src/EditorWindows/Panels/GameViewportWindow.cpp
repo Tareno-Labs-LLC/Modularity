@@ -512,8 +512,20 @@ void Engine::renderGameViewportWindow() {
                           : ViewportDisplayMode::Stretch;
   const ImVec2 panelMin = ImGui::GetCursorScreenPos();
   const ImVec2 panelSize(std::max(1.0f, avail.x), std::max(1.0f, avail.y));
+  // Screen border: the game gets the sub-rect inside the border canvas, and the
+  // embedded layout (zoom, mouse mapping) works within that rect.
+  const ScreenBorderLayout borderLayout =
+      updateScreenBorderLayout(panelMin, panelSize, renderWidth, renderHeight);
+  const ImVec2 gamePanelMin = borderLayout.active ? borderLayout.gameMin : panelMin;
+  const ImVec2 gamePanelSize =
+      borderLayout.active
+          ? ImVec2(std::max(1.0f, borderLayout.gameMax.x - borderLayout.gameMin.x),
+                   std::max(1.0f, borderLayout.gameMax.y - borderLayout.gameMin.y))
+          : panelSize;
+  const ViewportDisplayMode gameDisplayMode =
+      borderLayout.active ? ViewportDisplayMode::Stretch : activeDisplayMode;
   const EmbeddedViewportLayout gameLayout = BuildEmbeddedViewportLayout(
-      panelMin, panelSize, renderWidth, renderHeight, activeDisplayMode,
+      gamePanelMin, gamePanelSize, renderWidth, renderHeight, gameDisplayMode,
       gameViewportZoom);
   const ImVec2 frameSize = gameLayout.displaySize;
 
@@ -631,6 +643,9 @@ void Engine::renderGameViewportWindow() {
     ImVec2 imageMin = gameLayout.displayMin;
     ImVec2 imageMax = gameLayout.displayMax;
     ImDrawList *drawList = ImGui::GetWindowDrawList();
+    if (borderLayout.active && rendererInitialized) {
+      screenBorder.draw(drawList, borderLayout, renderer);
+    }
     drawList->AddRectFilled(gameLayout.panelMin, gameLayout.panelMax,
                             IM_COL32(12, 14, 20, 255), 6.0f);
 
@@ -658,7 +673,7 @@ void Engine::renderGameViewportWindow() {
     }
 
     const EmbeddedViewportLayout outputLayout = BuildEmbeddedViewportLayout(
-        panelMin, panelSize, renderWidth, renderHeight, activeDisplayMode,
+        gamePanelMin, gamePanelSize, renderWidth, renderHeight, gameDisplayMode,
         effectiveOutputZoom);
     imageSize = outputLayout.displaySize;
     imageMin = outputLayout.displayMin;

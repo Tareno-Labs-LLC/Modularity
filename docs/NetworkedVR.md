@@ -189,6 +189,28 @@ a Euler round trip, and the engine composes Euler as `Rx*Ry*Rz` which is not glm
 default - the two are 111 degrees apart at (80, 70, 50). Convert with
 `Net.QuatToEuler()` at the point you apply a pose to a transform, never by hand.
 
+### Script events
+
+For anything the avatar channel and networked objects do not cover - a beam firing, a hit
+landing, a door opening - send a named string message:
+
+```cpp
+// sender
+Net.SendOthers("pw.hit", "3 0.5 0 1");                  // everyone else, reliable
+Net.SendEventTo(victimId, "pw.hit", payload, true);     // one player
+Net.SendOthers("pw.beam", payload, false);              // unreliable: a per-frame stream
+
+// receiver, once per frame
+int sender = 0;
+std::string payload;
+while (Net.PopEvent("pw.hit", sender, payload)) { /* parse payload */ }
+```
+
+Events are **not echoed to the sender** with `Others`, so apply your own effects locally. They ride
+the existing RPC channel as `ev:<name>`, queue in a 512-entry inbox, and are removed by `PopEvent`
+(the oldest with that name first). Keep payloads short - one packet each. The Recharge power
+system packs floats as a space-separated list (`PW::Pack` in `Powers/PowerCore.h`).
+
 ## Gotchas found writing these scripts
 
 - **`state` is taken.** The transpiler injects the script's persistent state object

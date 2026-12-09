@@ -623,15 +623,22 @@ private:
         Mesh* mesh = nullptr;
         glm::mat4 model{1.0f};
     };
-    struct MirrorUpdateState {
-        glm::vec3 lastCameraPos = glm::vec3(FLT_MAX);
-        glm::vec3 lastCameraFront = glm::vec3(0.0f);
-        glm::vec3 lastCameraUp = glm::vec3(0.0f);
-        glm::vec3 lastMirrorPos = glm::vec3(FLT_MAX);
-        glm::vec3 lastMirrorRot = glm::vec3(FLT_MAX);
-        glm::vec3 lastMirrorScale = glm::vec3(FLT_MAX);
-        double lastUpdateTime = -1.0;
+    // Mirror reflections (MirrorV2 port, see updateMirrorTargets). Textures are pooled per
+    // view: every mirror visible in the tree gets its own entry for the length of one view,
+    // and entries of other sizes stay allocated for the other views drawn this frame.
+    struct MirrorPoolEntry {
+        RenderTarget target;
+        RenderTarget post;         // post FX output, only allocated for mirrors that use it
+        bool inUse = false;
+        uint64_t lastUsedSerial = 0;
     };
+    // What a mirror draws with in the current pass: per eye (0 = mono/left, 1 = right).
+    struct MirrorBinding {
+        unsigned int texture[2] = {0, 0};
+        float blend[2] = {0.0f, 0.0f};
+    };
+    struct MirrorView;
+    struct MirrorTreeContext;
     struct ReflectionCastTarget {
         unsigned int fbo = 0;
         unsigned int cube = 0;
@@ -987,8 +994,27 @@ private:
     // Per-light scratch lists, kept between frames so the shadow pass does not allocate.
     std::vector<ShadowCasterRef> shadowCasterScratch;
     std::vector<std::pair<uint32_t, Mesh*>> shadowCasterOptScratch;
-    std::unordered_map<int, RenderTarget> mirrorTargets;
-    std::unordered_map<int, MirrorUpdateState> mirrorUpdateStates;
+    std::vector<MirrorPoolEntry> mirrorTexturePool;
+    std::unordered_map<int, MirrorBinding> mirrorBindings;
+    uint64_t mirrorUpdateSerial = 0;
+    int mirrorBindingEye = 0;        // binding slot mono passes read
+    int mirrorPassSkipId = -1;       // the mirror a reflection pass is looking through
+    bool invertFrontFace = false;    // reflection passes flip triangle winding
+    // Environment effects a mirror lets into its reflection (reflection passes skip them
+    // otherwise). Only meaningful while active, i.e. inside renderMirrorLevel's scene draw.
+    struct MirrorPassEnvironment {
+        bool active = false;
+        bool fog = true;
+        bool particles = false;
+        bool rain = false;
+        bool volumetrics = false;
+        bool gi = false;
+    };
+    MirrorPassEnvironment mirrorPassEnv;
+    RenderTarget mirrorVolumetricTarget;      // mirrors' own, so the view's are not resized
+    RenderTarget mirrorVolumetricBlurTarget;
+    BloomChain mirrorBloomChain;
+    BloomChain* postFxBloomChainOverride = nullptr;
     std::unordered_map<int, ReflectionCastTarget> reflectionCastTargets;
     SkyboxReflectionTarget skyboxReflectionTarget;
     std::unordered_map<int, RenderTarget> uiTargets;
@@ -1012,6 +1038,8 @@ private:
     PostProcessStats previewPostStats;
     bool reflectionCapturePass = false;
     const glm::mat4* sceneProjectionOverride = nullptr;
+    const glm::mat4* sceneViewOverride = nullptr;
+    const glm::mat4* skyProjectionOverride = nullptr; // un-clipped projection for the sky ray rebuild
     RenderStats* activeStats = nullptr;
     float selectionOutlineBlend = 0.0f;
     double selectionOutlineLastUpdateSec = 0.0;
@@ -1076,11 +1104,24 @@ public:
 private:
     void releaseReflectionCastTarget(ReflectionCastTarget& target);
     void releaseSkyboxReflectionTarget(SkyboxReflectionTarget& target);
+    // Renders every mirror visible from the view (and, up to each mirror's recursion count,
+    // the mirrors visible in those) and leaves mirrorBindings ready for the view's own pass.
+    // eyeCount 2 prepares both eyes of a multiview pass (cameras/projections are arrays).
+    void updateMirrorTargets(const Camera* cameras, const glm::mat4* projections, int eyeCount,
+                             const std::vector<SceneObject>& sceneObjects, int width, int height,
+                             float nearPlane, float farPlane);
     void updateMirrorTargets(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane);
+    void renderMirrorLevel(MirrorTreeContext& ctx, const MirrorView& view, int depth, int rootRecursions, int parentId);
+    void releaseMirrorTargets();
+    void applyFrontFace(bool ccw) const;
     void updateReflectionCastTargets(const std::vector<SceneObject>& sceneObjects, float nearPlane, float farPlane);
     void updateSkyboxReflectionTarget();
     void ensureQuad();
     void drawFullscreenQuad();
+public:
+    // Editor Play without a headset: draw ray lines and poke dots from the objects as placed.
+    bool xrDesktopPreview = false;
+private:
     // Every Particle System as camera-facing quads in the 3D scene: depth-tested against what
     // is already drawn, drawn after the scene's transparent surfaces. RenderParticles.cpp.
     void renderXRRayVisuals(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
