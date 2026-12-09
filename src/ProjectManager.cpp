@@ -451,6 +451,7 @@ bool Project::load(const fs::path& projectFilePath) {
             const size_t equals = line.find('=');
             const std::string key = equals == std::string::npos ? line : line.substr(0, equals);
             const std::string value = equals == std::string::npos ? std::string() : line.substr(equals + 1);
+            bool projectKeyHandledEarly = true;
             if (line.find("name=") == 0) {
                 name = value;
             } else if (line.find("lastScene=") == 0) {
@@ -594,6 +595,13 @@ bool Project::load(const fs::path& projectFilePath) {
                 consoleSettings.alwaysOpenOnLaunch = ParseProjectBool(value);
             } else if (key == "consoleOpenOnlyOnErrors") {
                 consoleSettings.openOnlyOnErrors = ParseProjectBool(value);
+            } else {
+                projectKeyHandledEarly = false;
+            }
+            // Split in two: one else-if chain this long exceeds MSVC's block nesting limit
+            // (C1061 "blocks nested too deeply"). Only runs when no key above matched.
+            if (projectKeyHandledEarly) {
+                // handled above
             } else if (key == "consoleTone") {
                 consoleSettings.tone = ParseProjectConsoleTone(value);
             } else if (key == "moducppSyntaxLanguage") {
