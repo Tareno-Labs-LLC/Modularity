@@ -2347,12 +2347,14 @@ void ModelLoader::processMesh(aiMesh* mesh, const aiMatrix4x4& transform,
 
     // Process each face
     for (unsigned int i = 0; i < mesh->mNumFaces; i++) {
-        aiFace face = mesh->mFaces[i];
-        if (face.mNumIndices == 3) {
-            indices.push_back(static_cast<uint32_t>(baseIndex + face.mIndices[0]));
-            indices.push_back(static_cast<uint32_t>(baseIndex + face.mIndices[1]));
-            indices.push_back(static_cast<uint32_t>(baseIndex + face.mIndices[2]));
-        }
+        const aiFace& face = mesh->mFaces[i];
+        // Line and point primitives survive aiProcess_Triangulate. Skipping
+        // them here keeps the de-indexed triangle stream aligned (loadModelScene
+        // already does the same).
+        if (face.mNumIndices != 3) continue;
+        indices.push_back(static_cast<uint32_t>(baseIndex + face.mIndices[0]));
+        indices.push_back(static_cast<uint32_t>(baseIndex + face.mIndices[1]));
+        indices.push_back(static_cast<uint32_t>(baseIndex + face.mIndices[2]));
 
         // Process each vertex of the face
         for (unsigned int j = 0; j < face.mNumIndices; j++) {

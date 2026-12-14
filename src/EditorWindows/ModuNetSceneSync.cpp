@@ -819,8 +819,12 @@ struct ModuNetSceneSyncAccess {
     }
 
     static float WrapDegrees(float d) {
-        while (d > 180.0f) d -= 360.0f;
-        while (d < -180.0f) d += 360.0f;
+        // Values come from the network; a loop never ends for inf or huge
+        // values, so guard non-finite input and wrap in one step.
+        if (!std::isfinite(d)) return 0.0f;
+        d = std::fmod(d, 360.0f);
+        if (d > 180.0f) d -= 360.0f;
+        else if (d < -180.0f) d += 360.0f;
         return d;
     }
 

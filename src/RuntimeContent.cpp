@@ -513,7 +513,13 @@ bool ReadV1Index(Modularity::Platform::AssetStream& stream, RuntimeBundleIndex& 
         return false;
     }
     out.format = RuntimeBundleFormat::V1Sequential;
-    out.entries.reserve(entryCount);
+    // entryCount comes from the file; only reserve what the file could hold
+    // (each entry is at least 13 bytes) so a corrupt count can't throw here.
+    {
+        const int64_t streamSize = stream.Size();
+        const uint64_t maxEntries = streamSize > 0 ? static_cast<uint64_t>(streamSize) / 13u : 0u;
+        out.entries.reserve(static_cast<size_t>(std::min<uint64_t>(entryCount, maxEntries)));
+    }
     for (uint32_t i = 0; i < entryCount; ++i) {
         uint32_t pathLen = 0;
         uint64_t fileSize = 0;
@@ -564,6 +570,18 @@ bool ReadV2Index(Modularity::Platform::AssetStream& stream, uint32_t flags,
         error = "Runtime bundle footer is corrupt.";
         return false;
     }
+    // The footer values come from the file. Check them against the space
+    // before the footer so a corrupt bundle fails cleanly instead of throwing
+    // from reserve() or allocating a huge buffer later in ReadAll.
+    const uint64_t payloadEnd = static_cast<uint64_t>(fileSize) - kBundleV2FooterSize;
+    constexpr uint64_t kMinDirRecordSize = 4 + 1 + 8 + 8;
+    if (dirOffset > payloadEnd ||
+        entryCount > (payloadEnd - dirOffset) / kMinDirRecordSize ||
+        (codeCount > 0 && (codeDirOffset > payloadEnd ||
+                           codeCount > (payloadEnd - codeDirOffset) / kMinDirRecordSize))) {
+        error = "Runtime bundle directory is corrupt.";
+        return false;
+    }
     out.format = RuntimeBundleFormat::V2Directory;
     std::memcpy(out.bundleHash, storedHash, sizeof(storedHash));
     out.hasBundleHash = true;
@@ -585,6 +603,10 @@ bool ReadV2Index(Modularity::Platform::AssetStream& stream, uint32_t flags,
         if (!ReadStreamPod(stream, path.data(), path.size()) ||
             !ReadStreamValue(stream, entry.offset) || !ReadStreamValue(stream, entry.size)) {
             error = "Failed to read runtime bundle directory entry.";
+            return false;
+        }
+        if (entry.offset > payloadEnd || entry.size > payloadEnd - entry.offset) {
+            error = "Runtime bundle entry is out of range.";
             return false;
         }
         entry.path = NormalizeBundleKey(path);
@@ -614,6 +636,10 @@ bool ReadV2Index(Modularity::Platform::AssetStream& stream, uint32_t flags,
         if (!ReadStreamPod(stream, name.data(), name.size()) ||
             !ReadStreamValue(stream, unit.offset) || !ReadStreamValue(stream, unit.size)) {
             error = "Failed to read runtime bundle code entry.";
+            return false;
+        }
+        if (unit.offset > payloadEnd || unit.size > payloadEnd - unit.offset) {
+            error = "Runtime bundle code entry is out of range.";
             return false;
         }
         unit.name = name;

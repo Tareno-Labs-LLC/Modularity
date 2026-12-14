@@ -128,6 +128,9 @@ private:
                         pos += 2;
                         uint32_t low = 0;
                         if (!hex4(low)) return false;
+                        // A high surrogate must be followed by a low one;
+                        // anything else would build an invalid code point.
+                        if (low < 0xDC00 || low > 0xDFFF) return false;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
                     }
                     appendUtf8(out, cp);

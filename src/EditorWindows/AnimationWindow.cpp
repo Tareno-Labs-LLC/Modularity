@@ -202,6 +202,10 @@ struct CopiedKey {
 
 struct AnimationEditorState {
     bool initialized = false;
+    // Set by Clear Root so the "no root yet" fallback below doesn't pick the
+    // selection's root again on the next frame. Cleared when the selection
+    // changes or a root is set.
+    bool rootCleared = false;
     AnimClip clip;
     BindingTreeNode tree;
     EditorSelection selection;
@@ -2287,13 +2291,15 @@ void Engine::renderAnimationWindow() {
         const int resolved = resolveSelectionAnimationRoot(animationTargetId);
         state.clip.rootObjectId = (resolved >= 0) ? resolved : animationTargetId;
         state.lastObservedSelectedObjectId = animationTargetId;
+        state.rootCleared = false;
         animationTargetId = -1;
     } else if (selectedObjectId != state.lastObservedSelectedObjectId) {
         state.lastObservedSelectedObjectId = selectedObjectId;
+        state.rootCleared = false;
         if (selectedObjectId >= 0) {
             state.clip.rootObjectId = resolveSelectionAnimationRoot(selectedObjectId);
         }
-    } else if (state.clip.rootObjectId < 0 && selectedObjectId >= 0) {
+    } else if (state.clip.rootObjectId < 0 && selectedObjectId >= 0 && !state.rootCleared) {
         state.clip.rootObjectId = resolveSelectionAnimationRoot(selectedObjectId);
     }
 
@@ -2445,11 +2451,13 @@ void Engine::renderAnimationWindow() {
                                 "Set Root\nUse the selected object as the animation root.")
         && selectedObjectId >= 0) {
         state.clip.rootObjectId = selectedObjectId;
+        state.rootCleared = false;
     }
     ImGui::SameLine();
     if (drawAnimationIconButton("##anim_clear_root", iconClearRoot, "Clear",
                                 "Clear Root\nDetach the current animation root.")) {
         state.clip.rootObjectId = -1;
+        state.rootCleared = true;
     }
     ImGui::SameLine();
     if (ImGui::Button("Bind Hierarchy")) {

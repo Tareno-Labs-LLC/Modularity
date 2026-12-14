@@ -221,6 +221,12 @@ namespace {
             return a.path().filename().native() < b.path().filename().native();
         });
 
+        // The browser indexes entries[i] and cachedEntries[i] together, so keep
+        // them parallel: an entry that gets no cached row (transcoded .exr.png
+        // sidecar, unreadable item) must be dropped from entries too. Otherwise
+        // every row after it renames/deletes/opens the wrong file.
+        std::vector<fs::directory_entry> keptEntries;
+        keptEntries.reserve(result.entries.size());
         result.cachedEntries.reserve(result.entries.size());
         for (const fs::directory_entry& entry : result.entries) {
             if (Modularity::IsTranscodedTexturePath(pathToUtf8(entry.path()))) {
@@ -256,7 +262,9 @@ namespace {
                 }
             }
             result.cachedEntries.push_back(std::move(cached));
+            keptEntries.push_back(entry);
         }
+        result.entries = std::move(keptEntries);
 
         if (skippedEntries > 0 && result.scanError.empty()) {
             result.scanError = std::to_string(skippedEntries) + " item(s) in " +
@@ -464,13 +472,25 @@ void FileBrowser::navigateTo(const fs::path& path) {
             const bool goingUp = !fromNew.empty() && *fromNew.begin() != fs::path("..");
             ImGui::ReportWidgetFeedback(goingUp ? ImGuiWidgetFeedback_SlideClose : ImGuiWidgetFeedback_SlideOpen);
         }
-        // Add to history
-        if (historyIndex < 0 || pathHistory.empty() || pathHistory[historyIndex] != currentPath) {
-            // Clear forward history
-            if (historyIndex >= 0 && historyIndex < (int)pathHistory.size() - 1) {
-                pathHistory.erase(pathHistory.begin() + historyIndex + 1, pathHistory.end());
+        // Add to history. The history holds every visited folder including the
+        // current one, so Back returns to the previous folder. It used to store
+        // only the folder being left, which disabled Back after the first
+        // navigation and skipped a folder on later ones.
+        if (path != currentPath) {
+            auto truncateForward = [this]() {
+                if (historyIndex >= 0 && historyIndex < (int)pathHistory.size() - 1) {
+                    pathHistory.erase(pathHistory.begin() + historyIndex + 1, pathHistory.end());
+                }
+            };
+            if (historyIndex < 0 || historyIndex >= (int)pathHistory.size() ||
+                pathHistory[historyIndex] != currentPath) {
+                // currentPath was set without navigateTo (project root); record it first.
+                truncateForward();
+                pathHistory.push_back(currentPath);
+                historyIndex = (int)pathHistory.size() - 1;
             }
-            pathHistory.push_back(currentPath);
+            truncateForward();
+            pathHistory.push_back(path);
             historyIndex = (int)pathHistory.size() - 1;
         }
         currentPath = path;

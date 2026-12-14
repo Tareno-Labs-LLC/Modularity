@@ -733,15 +733,25 @@ public:
             Log("session %s ended (host did not come back)", s.repo.c_str());
             it = sessions.erase(it);
         }
-        std::vector<ConnId> stale;
+        // Each connection is closed once, with the reason that applies.
+        std::vector<std::pair<ConnId, bool>> stale;  // (id, missed the auth deadline)
         for (const auto& kv : clients) {
             const ClientState& c = kv.second;
-            if (!c.authed && !c.authPending && now - c.connectedAt > kAuthDeadlineSeconds) stale.push_back(c.id);
-            if (now - c.lastSeen > kClientTimeoutSeconds) stale.push_back(c.id);
+            if (!c.authed && !c.authPending && now - c.connectedAt > kAuthDeadlineSeconds) {
+                stale.emplace_back(c.id, true);
+            } else if (now - c.lastSeen > kClientTimeoutSeconds) {
+                stale.emplace_back(c.id, false);
+            }
         }
-        for (ConnId id : stale) {
-            Log("closing a silent connection (%u): no message for %.0f s", id, kClientTimeoutSeconds);
-            ws.close(id);
+        for (const auto& entry : stale) {
+            if (entry.second) {
+                Log("closing an unauthenticated connection (%u): no login within %.0f s", entry.first,
+                    static_cast<double>(kAuthDeadlineSeconds));
+            } else {
+                Log("closing a silent connection (%u): no message for %.0f s", entry.first,
+                    static_cast<double>(kClientTimeoutSeconds));
+            }
+            ws.close(entry.first);
         }
     }
 };

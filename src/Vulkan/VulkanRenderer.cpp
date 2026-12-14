@@ -540,13 +540,17 @@ bool VulkanRenderer::renderFrame(ImDrawData* drawData, const ImVec4& clearColor)
     }
     imagesInFlight[imageIndex] = frame.inFlight;
 
-    vkResetFences(device, 1, &frame.inFlight);
     vkResetCommandBuffer(commandBuffers[imageIndex], 0);
 
     if (!recordCommandBuffer(commandBuffers[imageIndex], imageIndex, drawData, clearColor)) {
         setError("Failed to record Vulkan command buffer.");
         return false;
     }
+
+    // Reset the fence only once we know it will be submitted. Resetting it
+    // before a failed record left it unsignaled forever, so the next wait on
+    // this frame slot hung.
+    vkResetFences(device, 1, &frame.inFlight);
 
     VkPipelineStageFlags waitStages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
     VkSubmitInfo submitInfo{};
