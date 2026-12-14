@@ -115,7 +115,7 @@ private:
     static bool isCompatibleVersionString(const std::string& rule, const std::string& currentVersion);
     static std::string trim(const std::string& value);
     static std::string slugify(const std::string& value);
-    static bool runCommand(const std::string& command, std::string& output);
+    static bool runCommand(const std::vector<std::string>& args, std::string& output);
     bool ensureProjectRoot() const;
     void invalidateInstallationStateCache();
     std::vector<std::string> split(const std::string& input, char delim) const;

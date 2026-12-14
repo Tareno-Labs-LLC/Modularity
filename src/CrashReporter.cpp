@@ -12,6 +12,7 @@ namespace Modularity::CrashReporter {
 #else
 #include "../include/Graphics/OpenGL.h"
 #include "AudioSystem.h"
+#include "Platform/ProcessLaunch.h"
 #include "ThirdParty/glfw/include/GLFW/glfw3.h"
 #include "ThirdParty/ModuGUI/backends/imgui_impl_glfw.h"
 #include "ThirdParty/ModuGUI/backends/imgui_impl_opengl3.h"
@@ -815,35 +816,18 @@ namespace Modularity::CrashReporter {
         };
         TeeStreamBuf*& coutTee() {static TeeStreamBuf* tee = nullptr; return tee;}
         TeeStreamBuf*& cerrTee() {static TeeStreamBuf* tee = nullptr; return tee;}
-        std::string quoteArg(const std::string& value) {
-            std::string out = "\"";
-            for (char c : value) {
-                if (c == '"') out += "\\\"";
-                else          out += c;
-            }
-            out += "\"";
-            return out;
-        }
         void launchUrl(const std::string& url) {
         #if defined(_WIN32)
             ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        #elif defined(__APPLE__)
-            std::string command = "open " + quoteArg(url);
-            std::system(command.c_str());
         #else
-            std::string command = "xdg-open " + quoteArg(url) + " >/dev/null 2>&1 &";
-            std::system(command.c_str());
+            (void)Process::OpenWithSystemHandler(url);
         #endif
         }
         void openPath(const fs::path& path) {
         #if defined(_WIN32)
             ShellExecuteA(nullptr, "open", path.string().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        #elif defined(__APPLE__)
-            std::string command = "open " + quoteArg(path.string());
-            std::system(command.c_str());
         #else
-            std::string command = "xdg-open " + quoteArg(path.string()) + " >/dev/null 2>&1 &";
-            std::system(command.c_str());
+            (void)Process::OpenWithSystemHandler(path.string());
         #endif
         }
         fs::path crashDirectory() {
@@ -869,21 +853,14 @@ namespace Modularity::CrashReporter {
             auto& ctx = context();
             writeCrashSummary(reason, details);
             if (ctx.executablePath.empty()) return;
-        #if defined(_WIN32)
-            std::string commandLine = quoteArg(ctx.executablePath.string()) + " --crash-reporter" + " --product-name " + quoteArg(ctx.productName) + " --crash-reason " + quoteArg(reason) + " --crash-details " + quoteArg(details) + " --crash-log " + quoteArg(ctx.sessionLogPath.string());
-            STARTUPINFOA startupInfo{};
-            startupInfo.cb = sizeof(startupInfo);
-            PROCESS_INFORMATION processInfo{};
-            std::vector<char> mutableCommand(commandLine.begin(), commandLine.end());
-            mutableCommand.push_back('\0');
-            if (CreateProcessA(nullptr, mutableCommand.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &startupInfo, &processInfo)) {
-                CloseHandle(processInfo.hThread);
-                CloseHandle(processInfo.hProcess);
-            }
-        #else
-            const std::string command = quoteArg(ctx.executablePath.string()) + " --crash-reporter" + " --product-name " + quoteArg(ctx.productName) + " --crash-reason " + quoteArg(reason) + " --crash-details " + quoteArg(details) + " --crash-log " + quoteArg(ctx.sessionLogPath.string()) + " >/dev/null 2>&1 &";
-            std::system(command.c_str());
-        #endif
+            // The exception text in `details` can hold anything (file names, user input), so it
+            // goes to the reporter as its own argument: no shell on POSIX, and on Windows a
+            // command line escaped so backslashes and quotes cannot split it into extra flags.
+            (void)Process::Spawn({ctx.executablePath.string(), "--crash-reporter",
+                                  "--product-name", ctx.productName,
+                                  "--crash-reason", reason,
+                                  "--crash-details", details,
+                                  "--crash-log", ctx.sessionLogPath.string()});
         }
         [[noreturn]] void handleCrash(const std::string& reason, const std::string& details, int exitCode) {
             auto& ctx = context();

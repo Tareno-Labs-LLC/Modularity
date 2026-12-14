@@ -1435,6 +1435,10 @@ private:
     void saveScriptEditorWindowProbeCache();
     std::deque<fs::path> autoCompileQueue;
     std::unordered_set<std::string> autoCompileQueued;
+    // Scripts written by a ModuNet collaborator (EditorWindows/ModuNetFileSync.cpp). Auto-compile
+    // leaves them alone until this user compiles them, so nobody else's code is built and
+    // loaded into this editor without being looked at first.
+    std::unordered_set<std::string> autoCompileHeldScripts;
     std::unordered_set<std::string> nativeScriptMissingLogged;
     std::unordered_set<std::string> nativeScriptLoadErrorLogged;
     // lastBinaryPath string -> parsed fs::path, a pure memo (never erased) for updateScripts.

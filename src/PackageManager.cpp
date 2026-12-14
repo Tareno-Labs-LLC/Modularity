@@ -1,4 +1,6 @@
 #include "PackageManager.h"
+#include "Platform/ProcessLaunch.h"
+#include "Sha256.h"
 
 #include <unordered_set>
 #include <array>
@@ -6,6 +8,7 @@
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -28,6 +31,83 @@ fs::path normalizePath(const fs::path& p) {
         canonical = fs::absolute(p, ec);
     }
     return canonical.lexically_normal();
+}
+
+#ifdef _WIN32
+// A PowerShell single-quoted literal. Inside one, only a quote character is special and
+// is escaped by doubling it. PowerShell also treats the typographic single quotes
+// (U+2018..U+201B) as quotes, so those are doubled as well.
+std::string quotePowerShellLiteral(const std::string& value) {
+    std::string out = "'";
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c == '\'') {
+            out += "''";
+            continue;
+        }
+        if (c == 0xE2 && i + 2 < value.size() && static_cast<unsigned char>(value[i + 1]) == 0x80) {
+            const unsigned char third = static_cast<unsigned char>(value[i + 2]);
+            if (third >= 0x98 && third <= 0x9B) {
+                const std::string quote = value.substr(i, 3);
+                out += quote + quote;
+                i += 2;
+                continue;
+            }
+        }
+        out += static_cast<char>(c);
+    }
+    out += "'";
+    return out;
+}
+#endif
+
+// True when `candidate` names something strictly below `root` once both are resolved
+// (symlinks included, as far as they exist). Registry fields end up as folder names, so
+// every path built from them is checked against its root before anything is written to
+// or deleted from it.
+bool isStrictlyInside(const fs::path& root, const fs::path& candidate) {
+    if (root.empty() || candidate.empty()) return false;
+    const fs::path normalizedRoot = normalizePath(root);
+    const fs::path normalizedCandidate = normalizePath(candidate);
+    auto rootIt = normalizedRoot.begin();
+    auto candIt = normalizedCandidate.begin();
+    for (; rootIt != normalizedRoot.end(); ++rootIt, ++candIt) {
+        if (rootIt->empty()) continue;  // trailing separator
+        if (candIt == normalizedCandidate.end() || *rootIt != *candIt) return false;
+    }
+    for (; candIt != normalizedCandidate.end(); ++candIt) {
+        if (!candIt->empty()) return true;
+    }
+    return false;
+}
+
+// Registry PackageID, Version and Author become folder names under the project and the
+// user's global package folder. Only allow values that are one plain folder name on every
+// platform: no separators, no "." or "..", nothing Windows would rewrite or reserve.
+bool isSafeRegistryPathComponent(const std::string& value) {
+    if (value.empty() || value.size() > 128) return false;
+    if (value == "." || value == "..") return false;
+    if (value.front() == '.' || value.front() == ' ' || value.back() == '.' || value.back() == ' ') return false;
+    for (const char ch : value) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7f) return false;
+        switch (c) {
+            case '/': case '\\': case ':': case '*': case '?': case '"': case '<': case '>': case '|':
+                return false;
+            default:
+                break;
+        }
+    }
+    std::string stem = value.substr(0, value.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    for (char& c : stem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    static const char* kReserved[] = {"CON", "PRN", "AUX", "NUL",
+                                      "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                                      "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+    for (const char* reserved : kReserved) {
+        if (stem == reserved) return false;
+    }
+    return true;
 }
 
 std::string trimCopy(const std::string& value) {
@@ -564,6 +644,10 @@ bool PackageManager::installRegistryPackageToProject(const std::string& id) {
     }
 
     const fs::path destination = projectRegistryPackagePath(*pkg);
+    if (!isStrictlyInside(packagesFolder(), destination)) {
+        lastError = "Package folder for " + id + " is not inside the project's package folder.";
+        return false;
+    }
     if (!fs::exists(destination)) {
         fs::path source = isGloballyInstalled(id) ? findVersionedPackageAtAnyVersion(globalPackagesFolder(), *pkg).value_or(fs::path())
                                                   : resolveRegistrySourcePath(*pkg);
@@ -604,6 +688,10 @@ bool PackageManager::installRegistryPackageGlobally(const std::string& id) {
     }
 
     const fs::path destination = globalRegistryPackagePath(*pkg);
+    if (!isStrictlyInside(globalPackagesFolder(), destination)) {
+        lastError = "Package folder for " + id + " is not inside the global package folder.";
+        return false;
+    }
     if (fs::exists(destination)) {
         return true;
     }
@@ -642,7 +730,10 @@ bool PackageManager::remove(const std::string& id) {
     if (pkg->registryPackage) {
         const fs::path root = packagesFolder();
         std::error_code ec;
-        fs::remove_all(projectRegistryPackagePath(*pkg), ec);
+        const fs::path packagePath = projectRegistryPackagePath(*pkg);
+        if (isStrictlyInside(root, packagePath)) {
+            fs::remove_all(packagePath, ec);
+        }
         if (fs::exists(root, ec) && fs::is_directory(root, ec)) {
             const std::string prefix = pkg->id + "-";
             for (const auto& entry : fs::directory_iterator(root, ec)) {
@@ -663,10 +754,8 @@ bool PackageManager::remove(const std::string& id) {
             std::error_code ec;
             fs::path relPath = fs::relative(pkg->localPath, projectRoot, ec);
             std::string rel = (!ec ? relPath : pkg->localPath).generic_string();
-            std::string deinitCmd = "git -C \"" + projectRoot.string() + "\" submodule deinit -f \"" + rel + "\"";
-            runCommand(deinitCmd, log); // best-effort
-            std::string rmCmd = "git -C \"" + projectRoot.string() + "\" rm -f \"" + rel + "\"";
-            if (!runCommand(rmCmd, log)) {
+            runCommand({"git", "-C", projectRoot.string(), "submodule", "deinit", "-f", "--", rel}, log); // best-effort
+            if (!runCommand({"git", "-C", projectRoot.string(), "rm", "-f", "--", rel}, log)) {
                 lastError = "Failed to remove submodule. Git log:\n" + log;
                 return false;
             }
@@ -717,7 +806,7 @@ bool PackageManager::removeRegistryPackageGlobally(const std::string& id) {
             }
 
             const fs::path direct = versionDir.path() / expected;
-            if (fs::exists(direct, ec) && fs::is_directory(direct, ec)) {
+            if (isStrictlyInside(globalRoot, direct) && fs::exists(direct, ec) && fs::is_directory(direct, ec)) {
                 fs::remove_all(direct, ec);
             }
 
@@ -986,6 +1075,14 @@ bool PackageManager::loadRegistryMetadata(const fs::path& engineRoot) {
 
     auto finalizePackage = [&]() {
         if (currentPackage.id.empty()) {
+            currentPackage = PackageInfo{};
+            return;
+        }
+        // The listing is downloaded, and these three fields become folder names that are
+        // later written to and deleted. Skip any entry that would point outside its folder.
+        if (!isSafeRegistryPathComponent(currentPackage.id) ||
+            (!currentPackage.version.empty() && !isSafeRegistryPathComponent(currentPackage.version)) ||
+            (!currentPackage.author.empty() && !isSafeRegistryPathComponent(currentPackage.author))) {
             currentPackage = PackageInfo{};
             return;
         }
@@ -1461,11 +1558,15 @@ bool PackageManager::downloadFile(const std::string& url, const fs::path& destin
         return false;
     }
 
-    std::string escapedUrl = url;
-    std::string escapedDestination = destination.string();
-    const std::string command =
-        "curl -fsSL --retry 2 --connect-timeout 10 \"" + escapedUrl + "\" -o \"" + escapedDestination + "\" 2>&1";
-    if (!runCommand(command, outLog)) {
+    // The URL comes from the registry listing (or an environment override), so it is passed
+    // to curl as its own argument after "--": it can never be read as a shell command or as
+    // a curl option.
+    if (url.empty() || url[0] == '-') {
+        outLog = "refusing to download from an invalid URL";
+        return false;
+    }
+    if (!runCommand({"curl", "-fsSL", "--retry", "2", "--connect-timeout", "10",
+                     "-o", destination.string(), "--", url}, outLog)) {
         if (outLog.empty()) {
             outLog = "curl download failed";
         }
@@ -1484,6 +1585,10 @@ bool PackageManager::downloadRegistryPackageToCache(const PackageInfo& pkg, fs::
     }
 
     fs::path extractedRoot = registryPackageCachePath(pkg);
+    if (!isStrictlyInside(packageCacheFolder() / "Extracted", extractedRoot)) {
+        lastError = "Package cache folder for " + pkg.id + " is not inside the package cache.";
+        return false;
+    }
     fs::path resolvedCachedRoot = resolveExtractedPackageRoot(extractedRoot);
     if (!resolvedCachedRoot.empty()) {
         outSourcePath = resolvedCachedRoot;
@@ -1512,6 +1617,10 @@ bool PackageManager::downloadRegistryPackageToCache(const PackageInfo& pkg, fs::
     }
 
     const fs::path archivePath = archiveDir / (registryPackageFolderName(pkg).string() + archiveExtension);
+    if (!isStrictlyInside(archiveDir, archivePath)) {
+        lastError = "Package archive path for " + pkg.id + " is not inside the package cache.";
+        return false;
+    }
     std::string downloadLog;
     if (!downloadFile(pkg.downloadUrl, archivePath, downloadLog)) {
         lastError = "Download failed for " + pkg.id + ". " + downloadLog;
@@ -1555,17 +1664,18 @@ bool PackageManager::extractArchive(const fs::path& archivePath,
                                     std::string& outLog) const {
     outLog.clear();
     const std::string normalizedType = trimCopy(archiveType);
-    std::string command;
+    std::vector<std::string> command;
 
     if (normalizedType.empty() || normalizedType == "modupak" || normalizedType == "tar" ||
         normalizedType == "tar.gz" || normalizedType == "tgz") {
-        command = "tar -xf \"" + archivePath.string() + "\" -C \"" + destinationRoot.string() + "\" 2>&1";
+        command = {"tar", "-xf", archivePath.string(), "-C", destinationRoot.string()};
     } else if (normalizedType == "zip") {
 #ifdef _WIN32
-        command = "powershell -NoProfile -Command \"Expand-Archive -Force '"
-                  + archivePath.string() + "' '" + destinationRoot.string() + "'\" 2>&1";
+        command = {"powershell", "-NoProfile", "-NonInteractive", "-Command",
+                   "Expand-Archive -Force -LiteralPath " + quotePowerShellLiteral(archivePath.string()) +
+                   " -DestinationPath " + quotePowerShellLiteral(destinationRoot.string())};
 #else
-        command = "unzip -oq \"" + archivePath.string() + "\" -d \"" + destinationRoot.string() + "\" 2>&1";
+        command = {"unzip", "-oq", archivePath.string(), "-d", destinationRoot.string()};
 #endif
     } else {
         outLog = "unsupported archive type: " + normalizedType;
@@ -1612,34 +1722,30 @@ bool PackageManager::verifyChecksum(const fs::path& filePath, const std::string&
         expected = expected.substr(7);
     }
 
-    std::string output;
-    std::string command;
-#ifdef _WIN32
-    command = "certutil -hashfile \"" + filePath.string() + "\" SHA256 2>&1";
-#else
-    command = "sha256sum \"" + filePath.string() + "\" 2>&1";
-#endif
-    if (!runCommand(command, output)) {
-        outError = "failed to compute SHA-256";
-        return false;
-    }
-
+    // Hashed in-process: no sha256sum/certutil command line built from the file path.
     std::string actual;
-#ifdef _WIN32
-    std::istringstream lines(output);
-    std::string line;
-    while (std::getline(lines, line)) {
-        std::string cleaned = trim(line);
-        if (cleaned.empty()) continue;
-        if (cleaned.find("SHA256") != std::string::npos) continue;
-        if (cleaned.find("CertUtil:") != std::string::npos) continue;
-        actual = cleaned;
-        break;
+    {
+        std::ifstream in(filePath, std::ios::binary);
+        if (!in) {
+            outError = "failed to compute SHA-256";
+            return false;
+        }
+        Modularity::Sha256 hasher;
+        hasher.init();
+        std::array<char, 64 * 1024> buffer{};
+        while (in) {
+            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const std::streamsize got = in.gcount();
+            if (got > 0) hasher.update(buffer.data(), static_cast<size_t>(got));
+        }
+        if (in.bad()) {
+            outError = "failed to compute SHA-256";
+            return false;
+        }
+        uint8_t digest[32];
+        hasher.finish(digest);
+        actual = Modularity::Sha256::toHex(digest);
     }
-#else
-    std::istringstream lines(output);
-    lines >> actual;
-#endif
 
     actual = trim(actual);
     expected = trim(expected);
@@ -1859,66 +1965,12 @@ std::string PackageManager::slugify(const std::string& value) {
     return out;
 }
 
-bool PackageManager::runCommand(const std::string& command, std::string& output) {
-#ifdef _WIN32
-    {
-        SECURITY_ATTRIBUTES sa{};
-        sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
-
-        HANDLE readPipe = nullptr;
-        HANDLE writePipe = nullptr;
-        if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
-        if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)) {
-            CloseHandle(readPipe);
-            CloseHandle(writePipe);
-            return false;
-        }
-
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdOutput = writePipe;
-        si.hStdError = writePipe;
-
-        std::string commandLine = "cmd.exe /d /s /c \"" + command + "\"";
-        std::vector<char> mutableCommand(commandLine.begin(), commandLine.end());
-        mutableCommand.push_back('\0');
-
-        PROCESS_INFORMATION pi{};
-        const BOOL launched = CreateProcessA(nullptr, mutableCommand.data(), nullptr, nullptr,
-                                             TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-        CloseHandle(writePipe);
-        if (!launched) {
-            CloseHandle(readPipe);
-            return false;
-        }
-
-        char buf[512];
-        DWORD read = 0;
-        while (ReadFile(readPipe, buf, sizeof(buf) - 1, &read, nullptr) && read > 0) {
-            buf[read] = '\0';
-            output += buf;
-        }
-        CloseHandle(readPipe);
-
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD exitCode = 1;
-        GetExitCodeProcess(pi.hProcess, &exitCode);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        return exitCode == 0;
-    }
-#else
-    std::array<char, 256> buffer{};
-    FILE* pipe = popen(command.c_str(), "r");
-    if (!pipe) return false;
-    const int buffer_len = static_cast<int>(buffer.size());
-    while (fgets(buffer.data(), buffer_len, pipe) != nullptr) {
-        output += buffer.data();
-    }
-    return pclose(pipe) == 0;
-#endif
+bool PackageManager::runCommand(const std::vector<std::string>& args, std::string& output) {
+    // No shell: each argument reaches the program exactly as given, so paths, URLs and
+    // registry fields cannot inject commands (see Platform/ProcessLaunch.h).
+    const Modularity::Process::RunResult result = Modularity::Process::Run(args);
+    output += result.output;
+    return result.ok();
 }
 
 bool PackageManager::ensureProjectRoot() const {
@@ -1985,14 +2037,19 @@ bool PackageManager::installGitPackage(const std::string& url,
     fs::path dest = normalizePath(packagesFolder() / id);
     fs::create_directories(dest.parent_path());
 
-    std::string cmd;
+    if (url[0] == '-') {
+        lastError = "Git URL is not valid: " + url;
+        return false;
+    }
+
+    std::vector<std::string> cmd;
     if (isGitRepo(projectRoot)) {
         std::error_code ec;
         fs::path relPath = fs::relative(dest, projectRoot, ec);
         std::string rel = (!ec ? relPath : dest).generic_string();
-        cmd = "git -C \"" + projectRoot.string() + "\" submodule add --force \"" + url + "\" \"" + rel + "\"";
+        cmd = {"git", "-C", projectRoot.string(), "submodule", "add", "--force", "--", url, rel};
     } else {
-        cmd = "git clone \"" + url + "\" \"" + dest.string() + "\"";
+        cmd = {"git", "clone", "--", url, dest.string()};
     }
     std::string log;
     if (!runCommand(cmd, log)) {
@@ -2073,9 +2130,7 @@ bool PackageManager::installModuPak(const fs::path& modupakPath, std::string& ou
         }
     } else {
         std::string tarLog;
-        const std::string extractCmd =
-            "tar -xf \"" + source.string() + "\" -C \"" + unpackRoot.string() + "\" 2>&1";
-        if (!runCommand(extractCmd, tarLog)) {
+        if (!runCommand({"tar", "-xf", source.string(), "-C", unpackRoot.string()}, tarLog)) {
             cleanup();
             lastError = "Failed to extract .modupak with tar.\n" + tarLog;
             return false;
@@ -2194,11 +2249,9 @@ bool PackageManager::checkGitStatus(const std::string& id, std::string& outStatu
         return false;
     }
 
-    std::string fetchCmd = "git -C \"" + pkg->localPath.string() + "\" fetch --quiet";
-    runCommand(fetchCmd, outStatus); // ignore fetch failures here
+    runCommand({"git", "-C", pkg->localPath.string(), "fetch", "--quiet"}, outStatus); // ignore fetch failures here
 
-    std::string statusCmd = "git -C \"" + pkg->localPath.string() + "\" status -sb";
-    if (!runCommand(statusCmd, outStatus)) {
+    if (!runCommand({"git", "-C", pkg->localPath.string(), "status", "-sb"}, outStatus)) {
         lastError = "Failed to read git status.";
         return false;
     }
@@ -2213,8 +2266,7 @@ bool PackageManager::updateGitPackage(const std::string& id, std::string& outLog
         lastError = "Package is not a Git package or was not found.";
         return false;
     }
-    std::string cmd = "git -C \"" + pkg->localPath.string() + "\" pull --ff-only";
-    if (!runCommand(cmd, outLog)) {
+    if (!runCommand({"git", "-C", pkg->localPath.string(), "pull", "--ff-only"}, outLog)) {
         lastError = "git pull failed.";
         return false;
     }

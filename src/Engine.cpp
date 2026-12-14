@@ -10266,6 +10266,11 @@ void Engine::queueAutoCompile(const fs::path& scriptPath, const fs::file_time_ty
     fs::path scriptAbs = fs::absolute(scriptPath, ec);
     if (ec) scriptAbs = scriptPath;
     std::string key = scriptAbs.lexically_normal().string();
+    if (autoCompileHeldScripts.count(key)) {
+        // Remember the time so the next scan does not offer the same source again.
+        scriptLastAutoCompileTime[key] = sourceTime;
+        return;
+    }
     if (!autoCompileQueued.insert(key).second) return;
 
     autoCompileQueue.push_back(scriptAbs);
@@ -21591,6 +21596,13 @@ void Engine::compileScriptFile(const fs::path& scriptPath) {
     if (!projectManager.currentProject.isLoaded) {
         addConsoleMessage("No project is loaded", ConsoleMessageType::Warning);
         return;
+    }
+    if (!autoCompileHeldScripts.empty()) {
+        // Compiling it is the user's go-ahead for a script a collaborator sent.
+        std::error_code heldEc;
+        fs::path heldAbs = fs::absolute(scriptPath, heldEc);
+        if (heldEc) heldAbs = scriptPath;
+        autoCompileHeldScripts.erase(heldAbs.lexically_normal().string());
     }
 
     std::string ext = scriptPath.extension().string();
