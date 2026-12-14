@@ -891,8 +891,16 @@ namespace {
         return static_cast<uint64_t>(std::hash<std::string>{}(path.generic_string()));
     }
 
+    // Model thumbnails get their own render-target slots, well above the fixed
+    // slots other panels use (material previews 1001-1003, Game Viewport 5001,
+    // AutoShot 5099). The old 1000/3000 + hash % 8192 ranges overlapped those,
+    // so a thumbnail could show the live game view and vice versa. The wider
+    // range also makes two models sharing one slot much less likely.
+    constexpr int kFileBrowserModelPreviewSlotBase = 1 << 20;
+    constexpr uint64_t kFileBrowserModelPreviewSlotRange = 1ull << 20;
+
     int AllocatePreviewSlotForPath(const fs::path& path, int slotBase) {
-        return slotBase + static_cast<int>(HashPreviewPath(path) % 8192ull);
+        return slotBase + static_cast<int>(HashPreviewPath(path) % kFileBrowserModelPreviewSlotRange);
     }
 
     template <typename CacheT>
@@ -3228,7 +3236,7 @@ void Engine::renderFileBrowserPanel() {
                             drewPreview = DrawTexturePreview(renderer, drawList, cached, previewMin, previewMax, 9.0f);
                             DrawTexturePreviewErrorTooltip(renderer, cached, previewMin, previewMax);
                         } else if (category == FileCategory::Model) {
-                            drewPreview = DrawModelPreview(renderer, drawList, cached, previewMin, previewMax, 1000, 9.0f);
+                            drewPreview = DrawModelPreview(renderer, drawList, cached, previewMin, previewMax, kFileBrowserModelPreviewSlotBase, 9.0f);
                         } else if (category == FileCategory::Video) {
                             drewPreview = DrawVideoPreview(renderer, drawList, cached, previewMin, previewMax, 9.0f);
                         }
@@ -3558,7 +3566,7 @@ void Engine::renderFileBrowserPanel() {
                     } else if (category == FileCategory::Video) {
                         drewPreview = DrawVideoPreview(renderer, drawList, cached, previewMin, previewMax, 4.0f);
                     } else {
-                        drewPreview = DrawModelPreview(renderer, drawList, cached, previewMin, previewMax, 3000, 4.0f);
+                        drewPreview = DrawModelPreview(renderer, drawList, cached, previewMin, previewMax, kFileBrowserModelPreviewSlotBase, 4.0f);
                     }
                 }
                 if (!drewPreview) {
