@@ -8623,9 +8623,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         const bool cullingMaskAllowsAll = (camera.cullingMask == 0xFFFFFFFFu) &&
                                           texelSplatPass == TexelSplatPass::None;
 
-        auto gatherRenderItemsRange = [&](size_t beginIndex, size_t endIndex) {
-            std::vector<RenderItem> localItems;
-            localItems.reserve(endIndex > beginIndex ? (endIndex - beginIndex) : 0);
+        auto gatherRenderItemsInto = [&](size_t beginIndex, size_t endIndex, std::vector<RenderItem>& localItems) {
 
             for (size_t objIndex = beginIndex; objIndex < endIndex; ++objIndex) {
                 const auto& obj = sceneObjects[objIndex];
@@ -8704,7 +8702,11 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 item.cameraDistanceSq = glm::dot(toCamera, toCamera);
                 localItems.push_back(std::move(item));
             }
-
+        };
+        auto gatherRenderItemsRange = [&](size_t beginIndex, size_t endIndex) {
+            std::vector<RenderItem> localItems;
+            localItems.reserve(endIndex > beginIndex ? (endIndex - beginIndex) : 0);
+            gatherRenderItemsInto(beginIndex, endIndex, localItems);
             return localItems;
         };
 
@@ -8716,7 +8718,9 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             : 1;
 
         if (taskCount <= 1) {
-            drawItems = gatherRenderItemsRange(0, sceneObjects.size());
+            // Straight into drawItems: keeps the reserve above instead of building a second
+            // N-item vector and move-assigning it.
+            gatherRenderItemsInto(0, sceneObjects.size(), drawItems);
         } else {
             std::vector<std::future<std::vector<RenderItem>>> gatherFutures;
             gatherFutures.reserve(taskCount);
@@ -8814,25 +8818,50 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         {
             MODU_PROFILE_SCOPE("Renderer::MaterialSorting", ProfilerSampleCategory::RenderDetail);
             if (drawItems.size() > 1) {
-                std::stable_sort(drawItems.begin(), drawItems.end(),
-                                 [](const RenderItem& a, const RenderItem& b) {
-                                     if (a.sortOpaque != b.sortOpaque) return a.sortOpaque > b.sortOpaque;
-                                     if (!a.sortOpaque) {
+                // Sort small keys, then move each item once. RenderItem carries a full material
+                // copy (well over 1 KB), and sorting the items themselves moved every one of them
+                // O(log N) times. Same order as before: same comparison, stable on ties.
+                struct DrawSortKey {
+                    uint64_t opaqueKey;
+                    float cameraDepth;
+                    float cameraDistanceSq;
+                    int id;
+                    uint32_t index;
+                    bool opaque;
+                };
+                std::vector<DrawSortKey> sortKeys(drawItems.size());
+                for (size_t i = 0; i < drawItems.size(); ++i) {
+                    const RenderItem& it = drawItems[i];
+                    sortKeys[i] = {it.opaqueSortKey, it.cameraDepth, it.cameraDistanceSq,
+                                   it.obj ? it.obj->id : -1, static_cast<uint32_t>(i), it.sortOpaque};
+                }
+                std::stable_sort(sortKeys.begin(), sortKeys.end(),
+                                 [](const DrawSortKey& a, const DrawSortKey& b) {
+                                     if (a.opaque != b.opaque) return a.opaque > b.opaque;
+                                     if (!a.opaque) {
                                          if (a.cameraDepth != b.cameraDepth) {
                                              return a.cameraDepth > b.cameraDepth;
                                          }
                                          if (a.cameraDistanceSq != b.cameraDistanceSq) {
                                              return a.cameraDistanceSq > b.cameraDistanceSq;
                                          }
-                                         int aId = a.obj ? a.obj->id : -1;
-                                         int bId = b.obj ? b.obj->id : -1;
-                                         return aId < bId;
+                                         return a.id < b.id;
                                      }
-                                     if (a.opaqueSortKey != b.opaqueSortKey) return a.opaqueSortKey < b.opaqueSortKey;
-                                     int aId = a.obj ? a.obj->id : -1;
-                                     int bId = b.obj ? b.obj->id : -1;
-                                     return aId < bId;
+                                     if (a.opaqueKey != b.opaqueKey) return a.opaqueKey < b.opaqueKey;
+                                     return a.id < b.id;
                                  });
+                bool alreadySorted = true;
+                for (size_t i = 0; i < sortKeys.size(); ++i) {
+                    if (sortKeys[i].index != i) { alreadySorted = false; break; }
+                }
+                if (!alreadySorted) {
+                    std::vector<RenderItem> sortedItems;
+                    sortedItems.reserve(drawItems.size());
+                    for (const DrawSortKey& key : sortKeys) {
+                        sortedItems.push_back(std::move(drawItems[key.index]));
+                    }
+                    drawItems.swap(sortedItems);
+                }
 
                 std::vector<size_t> canvasSlots;
                 for (size_t i = 0; i < drawItems.size(); ++i) {
