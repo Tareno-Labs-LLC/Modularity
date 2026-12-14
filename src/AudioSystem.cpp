@@ -1427,6 +1427,12 @@ bool AudioSystem::playObjectOneShot(const SceneObject& obj, const std::string& c
 
     if (ma_sound_start(&oneShot->sound) != MA_SUCCESS) {
         ma_sound_uninit(&oneShot->sound);
+        // The send node is attached to the reverb bus; it must leave the node
+        // graph before oneShot is freed or the audio thread reads freed memory.
+        if (oneShot->sendNodeReady) {
+            ReverbSendNodeUninit(&oneShot->sendNode);
+            oneShot->sendNodeReady = false;
+        }
         releaseDecodedAudio(oneShot->decodedData);
         return false;
     }

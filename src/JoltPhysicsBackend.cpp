@@ -759,7 +759,9 @@ void JoltPhysicsBackend::clearBodies() {
         }
         for (auto& [id, rec] : mBodies) {
             if (!rec.bodyId.IsInvalid()) {
-                bi.RemoveBody(rec.bodyId);
+                // Bodies of objects disabled during play were already removed
+                // from the world in simulate(); removing twice is invalid in Jolt.
+                if (bi.IsAdded(rec.bodyId)) bi.RemoveBody(rec.bodyId);
                 bi.DestroyBody(rec.bodyId);
             }
         }
@@ -1020,7 +1022,7 @@ bool JoltPhysicsBackend::refreshObject(const SceneObject& obj) {
     const JPH::BodyID oldBody = existing->second.bodyId;
     if (!oldBody.IsInvalid()) {
         mIdsByBody.erase(oldBody.GetIndexAndSequenceNumber());
-        bodies.RemoveBody(oldBody);
+        if (bodies.IsAdded(oldBody)) bodies.RemoveBody(oldBody);
         bodies.DestroyBody(oldBody);
     }
     mBodies.erase(existing);
@@ -1223,7 +1225,7 @@ void JoltPhysicsBackend::simulate(float deltaTime, std::vector<SceneObject>& obj
             endCollisionPairsForObject(id);
             if (!rec.bodyId.IsInvalid()) {
                 mIdsByBody.erase(rec.bodyId.GetIndexAndSequenceNumber());
-                bi.RemoveBody(rec.bodyId);
+                if (bi.IsAdded(rec.bodyId)) bi.RemoveBody(rec.bodyId);
                 bi.DestroyBody(rec.bodyId);
                 rec.bodyId = JPH::BodyID();
             }
@@ -1336,8 +1338,6 @@ void JoltPhysicsBackend::simulate(float deltaTime, std::vector<SceneObject>& obj
     }
 
     int substeps = 0;
-    const SceneObject* objectsDataBeforeSteps = objects.data();
-    const size_t objectCountBeforeSteps = objects.size();
     while (mTimeAccumulator >= fixedDt && substeps < kMaxSubsteps) {
         // Script FixedUpdate hooks. Forces/torques they add are consumed by this Update and
         // then cleared by Jolt (kCollisionSteps == 1, so every Update is a single last step).
@@ -1347,8 +1347,10 @@ void JoltPhysicsBackend::simulate(float deltaTime, std::vector<SceneObject>& obj
         ++substeps;
     }
     if (substeps == kMaxSubsteps) mTimeAccumulator = 0.0f;
-    if (objects.data() != objectsDataBeforeSteps || objects.size() != objectCountBeforeSteps) {
-        // A FixedUpdate hook created or deleted scene objects; the cached pointers are stale.
+    if (substeps > 0) {
+        // A FixedUpdate hook may have created or deleted scene objects. Comparing
+        // data()/size() misses a delete + create in the same step (same buffer,
+        // same count, shifted elements), so rebuild whenever a step ran.
         objectsById.clear();
         for (SceneObject& obj : objects) objectsById[obj.id] = &obj;
     }

@@ -18064,13 +18064,21 @@ void Engine::performLoadScene(const std::string& sceneName) {
     SkyboxSettings loadedSkyboxSettings;
     SceneSerializer::Metadata loadedMetadata;
     const auto __lsBeforeLoad = std::chrono::steady_clock::now();
+    // Load into temporaries so a scene that fails partway through (bad number,
+    // truncated file, allocation failure) leaves the open scene untouched.
+    // Otherwise the editor keeps a cleared or half-filled scene under the old
+    // name and the next save overwrites the good file.
+    std::vector<SceneObject> loadedObjects;
+    int loadedNextObjectId = nextObjectId;
     if (SceneSerializer::loadScene(scenePath,
-                                   sceneObjects,
-                                   nextObjectId,
+                                   loadedObjects,
+                                   loadedNextObjectId,
                                    sceneVersion,
                                    &loadedTimeOfDay,
                                    &loadedSkyboxSettings,
                                    &loadedMetadata)) {
+        sceneObjects = std::move(loadedObjects);
+        nextObjectId = loadedNextObjectId;
         const auto __lsAfterLoad = std::chrono::steady_clock::now();
         markRuntimeScriptBindingsDirty();
         const auto __lsAfterMark = std::chrono::steady_clock::now();

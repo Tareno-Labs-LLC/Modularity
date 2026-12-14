@@ -1125,6 +1125,10 @@ void PhysicsSystem::simulate(float deltaTime, std::vector<SceneObject>& objects)
     }
     // PhysX steps once per frame with the frame dt, so FixedUpdate runs once with that dt.
     invokePreStepCallback(deltaTime);
+    // FixedUpdate scripts can create or delete scene objects, which may
+    // reallocate `objects`; rebuild the cached pointers before using them.
+    objectsById.clear();
+    for (SceneObject& obj : objects) objectsById[obj.id] = &obj;
     mScene->simulate(deltaTime);
     mScene->fetchResults(true);
     for (auto& [id, rec] : mActors) {

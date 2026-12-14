@@ -409,9 +409,15 @@ void Engine::togglePlayMode() {
 }
 
 void Engine::togglePause() {
+    if (!isPlaying) {
+      // Pausing from edit mode enters play mode paused. Going through
+      // togglePlayMode() takes the play-mode snapshot and starts physics/audio,
+      // so Stop restores the edit scene instead of keeping runtime changes.
+      togglePlayMode();
+      isPaused = true;
+      return;
+    }
     isPaused = !isPaused;
-    if (isPaused)
-      isPlaying = true;
 }
 
 void Engine::toggleSpecMode() {
