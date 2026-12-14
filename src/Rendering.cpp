@@ -4444,6 +4444,12 @@ void Renderer::updateReflectionCastTargets(const std::vector<SceneObject>& scene
             !obj.reflectionCast.baked ||
             !target.hasCapture;
         if (!shouldCapture) continue;
+        // The capture is drawn from the probe, not the view, so a second view in the same
+        // frame would render the identical six faces again.
+        if (!targetMissing && !sizeChanged && target.hasCapture && frameSerial != 0 &&
+            target.capturedFrame == frameSerial) {
+            continue;
+        }
 
         if (targetMissing || sizeChanged) {
             releaseReflectionCastTarget(target);
@@ -4488,6 +4494,7 @@ void Renderer::updateReflectionCastTargets(const std::vector<SceneObject>& scene
         reflectionCapturePass = false;
         target.maxLod = GenerateCubeMipChain(target.cube, resolution);
         target.hasCapture = true;
+        target.capturedFrame = frameSerial;
         const_cast<SceneObject&>(obj).reflectionCast.baked = true;
     }
 
@@ -7539,9 +7546,20 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             const auto usable = [&](Shader* program) {
                 return (program && program != defaultShader && program->ID != 0) ? program : nullptr;
             };
+            // The batch holds only opaque, non-alpha casters, so it uses the variant without
+            // the alpha test: no discard keeps early depth testing (and hidden-surface
+            // removal on tile-based mobile GPUs) working.
             directionalCasterBatch = usable(getShader(kShadowDirectionalMultiDrawVertPath,
-                                                      directionalShadowDepthFragPath));
-            cubeCasterBatch = usable(getShader(kShadowCubeMultiDrawVertPath, shadowDepthFragPath));
+                                                      directionalShadowDepthFragPath + "?SHADOW_OPAQUE"));
+            cubeCasterBatch = usable(getShader(kShadowCubeMultiDrawVertPath, shadowDepthFragPath + "?SHADOW_OPAQUE"));
+        }
+        // Plain directional casters (no alpha sampling, no project shader) draw first with the
+        // discard-free variant; alpha-tested casters follow on the regular program.
+        Shader* directionalShadowOpaque = nullptr;
+        if (directionalShadowDepthShader && directionalShadowDepthShader->ID != 0) {
+            Shader* candidate = getShader(directionalShadowDepthVertPath,
+                                          directionalShadowDepthFragPath + "?SHADOW_OPAQUE");
+            if (candidate && candidate != defaultShader && candidate->ID != 0) directionalShadowOpaque = candidate;
         }
         const auto batchedCasterSlot = [&](uint32_t objectIndex, Shader* batchProgram) {
             return batchProgram ? optState->shadowBatch.objectSlot[objectIndex] : UINT32_MAX;
@@ -8049,6 +8067,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 if (shadowMap.fbo == 0 || shadowMap.depthTexture == 0) continue;
 
                 activeDirectionalShadowIds.insert(light.sourceId);
+                shadowMap.lastUsedFrame = frameSerial;
                 light.shadowMapIndex = shadowSlot;
                 light.shadowKind = 2;
                 light.shadowFar = glm::max(light.shadowFar, 1.0f);
@@ -8175,12 +8194,26 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 if (optPass) {
                     // Already culled and LOD-tested by the gather above.
                     size_t queued = 0;
+                    if (directionalShadowOpaque) {
+                        directionalShadowOpaque->use();
+                        directionalShadowOpaque->setMat4("lightSpaceMatrix", light.shadowMatrix);
+                        for (const auto& caster : shadowCasterOptScratch) {
+                            if (batchedCasterSlot(caster.first, directionalCasterBatch) != UINT32_MAX ||
+                                shadowKindOf(caster.first) != 0) {
+                                continue;
+                            }
+                            directionalShadowOpaque->setMat4("model", optState->cache[caster.first].model);
+                            caster.second->draw();
+                        }
+                        directionalShadowDepthShader->use();
+                    }
                     for (const auto& caster : shadowCasterOptScratch) {
                         const uint32_t batchSlot = batchedCasterSlot(caster.first, directionalCasterBatch);
                         if (batchSlot != UINT32_MAX) {
                             queueBatchedCaster(queued, batchSlot);
                             continue;
                         }
+                        if (directionalShadowOpaque && shadowKindOf(caster.first) == 0) continue;
                         drawShadowCaster(directionalShadowDepthShader, caster.first, caster.second,
                                          optState->cache[caster.first].model);
                     }
@@ -8200,7 +8233,18 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     }
                     continue;
                 }
+                if (directionalShadowOpaque) {
+                    directionalShadowOpaque->use();
+                    directionalShadowOpaque->setMat4("lightSpaceMatrix", light.shadowMatrix);
+                    for (const ShadowCasterRef& caster : shadowCasterScratch) {
+                        if (shadowKindOf(caster.index) != 0) continue;
+                        directionalShadowOpaque->setMat4("model", caster.model);
+                        caster.mesh->draw();
+                    }
+                    directionalShadowDepthShader->use();
+                }
                 for (const ShadowCasterRef& caster : shadowCasterScratch) {
+                    if (directionalShadowOpaque && shadowKindOf(caster.index) == 0) continue;
                     drawShadowCaster(directionalShadowDepthShader, caster.index, caster.mesh, caster.model);
                 }
                 flushProjectShadowCasters(false, directionalShadowDepthShader, light.shadowMatrix,
@@ -8251,6 +8295,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             if (shadowMap.fbo == 0 || shadowMap.depthCube == 0) continue;
 
             activeCubeShadowIds.insert(light.sourceId);
+            shadowMap.lastUsedFrame = frameSerial;
             light.shadowFar = glm::max(light.shadowFar, 1.0f);
             light.shadowMapIndex = shadowSlot;
             light.shadowKind = 1;
@@ -8474,8 +8519,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
 
+    // Free a map only once no view has used it for a while. Mirrors and the texel-splat
+    // sprite pass render with shadows off; freeing on their absence made the main view
+    // re-create every shadow texture and FBO and re-render every map, every frame.
+    constexpr uint64_t kShadowMapGraceFrames = 120;
+    auto shadowMapExpired = [&](uint64_t lastUsedFrame) {
+        return frameSerial == 0 || frameSerial > lastUsedFrame + kShadowMapGraceFrames;
+    };
     for (auto it = shadowCubeMaps.begin(); it != shadowCubeMaps.end(); ) {
-        if (activeCubeShadowIds.find(it->first) == activeCubeShadowIds.end()) {
+        if (activeCubeShadowIds.find(it->first) == activeCubeShadowIds.end() &&
+            shadowMapExpired(it->second.lastUsedFrame)) {
             releaseShadowCubeMap(it->second);
             it = shadowCubeMaps.erase(it);
         } else {
@@ -8483,7 +8536,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
     for (auto it = shadowDirectionalMaps.begin(); it != shadowDirectionalMaps.end(); ) {
-        if (activeDirectionalShadowIds.find(it->first) == activeDirectionalShadowIds.end()) {
+        if (activeDirectionalShadowIds.find(it->first) == activeDirectionalShadowIds.end() &&
+            shadowMapExpired(it->second.lastUsedFrame)) {
             releaseDirectionalShadowMap(it->second);
             it = shadowDirectionalMaps.erase(it);
         } else {
@@ -8857,18 +8911,22 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     }
 
     GLint currentActiveTexture = GL_TEXTURE0;
-    std::array<GLuint, 16> boundTexture2D;
+    // Covers every 2D material unit (0-19: albedo through the separate metallic,
+    // roughness and opacity maps on 17-19), so an unchanged map costs no GL call.
+    std::array<GLuint, 20> boundTexture2D;
     boundTexture2D.fill(std::numeric_limits<GLuint>::max());
+    // Reflection cube on unit 11; only this loop binds that unit.
+    GLuint boundReflectionCube = std::numeric_limits<GLuint>::max();
     auto bindTexture2D = [&](GLenum unit, GLuint textureId) {
-        if (currentActiveTexture != static_cast<GLint>(unit)) {
-            glActiveTexture(unit);
-            currentActiveTexture = static_cast<GLint>(unit);
-            Runtime2DCountStateBind();
-        }
         int slot = static_cast<int>(unit - GL_TEXTURE0);
         if (slot >= 0 && slot < static_cast<int>(boundTexture2D.size()) &&
             boundTexture2D[slot] == textureId) {
             return;
+        }
+        if (currentActiveTexture != static_cast<GLint>(unit)) {
+            glActiveTexture(unit);
+            currentActiveTexture = static_cast<GLint>(unit);
+            Runtime2DCountStateBind();
         }
         glBindTexture(GL_TEXTURE_2D, textureId);
         Runtime2DCountTextureBind();
@@ -8965,24 +9023,41 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     }();
 
     Shader* currentShader = nullptr;
+    // Active reflection probes, collected once per pass. The per-item lookup used to walk
+    // every scene object for every draw item (O(items x objects) per pass).
+    struct ActiveReflectionProbe {
+        glm::vec3 position;
+        float range;
+        float intensity;
+        unsigned int cube;
+    };
+    std::vector<ActiveReflectionProbe> activeReflectionProbes;
+    if (!reflectionCastTargets.empty()) {
+        for (const SceneObject& probeObj : sceneObjects) {
+            if (!probeObj.hasReflectionCast || !probeObj.reflectionCast.enabled || !IsObjectEnabledInHierarchy(probeObj)) continue;
+            auto targetIt = reflectionCastTargets.find(probeObj.id);
+            if (targetIt == reflectionCastTargets.end() || targetIt->second.cube == 0 || !targetIt->second.hasCapture) continue;
+            activeReflectionProbes.push_back({probeObj.position,
+                                              std::max(0.01f, probeObj.reflectionCast.blendDistance),
+                                              probeObj.reflectionCast.intensity,
+                                              targetIt->second.cube});
+        }
+    }
     auto findReflectionCastForItem = [&](const RenderItem& item, float& outIntensity) -> unsigned int {
         outIntensity = 0.0f;
-        if (reflectionCastTargets.empty()) return 0;
+        if (activeReflectionProbes.empty()) return 0;
         float bestDistSq = std::numeric_limits<float>::max();
         unsigned int bestCube = 0;
         float bestIntensity = 0.0f;
-        for (const SceneObject& probeObj : sceneObjects) {
-            if (!IsObjectEnabledInHierarchy(probeObj) || !probeObj.hasReflectionCast || !probeObj.reflectionCast.enabled) continue;
-            auto targetIt = reflectionCastTargets.find(probeObj.id);
-            if (targetIt == reflectionCastTargets.end() || targetIt->second.cube == 0 || !targetIt->second.hasCapture) continue;
-            const glm::vec3 delta = item.sortCenter - probeObj.position;
+        for (const ActiveReflectionProbe& probe : activeReflectionProbes) {
+            const glm::vec3 delta = item.sortCenter - probe.position;
             const float distSq = glm::dot(delta, delta);
-            const float range = std::max(0.01f, probeObj.reflectionCast.blendDistance);
+            const float range = probe.range;
             if (distSq > range * range || distSq >= bestDistSq) continue;
             bestDistSq = distSq;
-            bestCube = targetIt->second.cube;
+            bestCube = probe.cube;
             const float distance = std::sqrt(std::max(0.0f, distSq));
-            bestIntensity = probeObj.reflectionCast.intensity * glm::clamp(1.0f - distance / range, 0.0f, 1.0f);
+            bestIntensity = probe.intensity * glm::clamp(1.0f - distance / range, 0.0f, 1.0f);
         }
         outIntensity = bestIntensity;
         return bestCube;
@@ -9323,6 +9398,23 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         currentActiveTexture = GL_TEXTURE0;
     }
     GLenum currentSurfaceDepthFunction = GL_LESS;
+    // Items are sorted by shader, so consecutive items nearly always resolve the same
+    // (vert, frag) pair. getShader builds about six strings per call; resolve once per run.
+    std::string memoShaderVert, memoShaderFrag;
+    bool memoShaderMultiview = false;
+    Shader* memoShader = nullptr;
+    auto resolveItemShader = [&](const std::string& vertPath, const std::string& fragPath) -> Shader* {
+        const bool multiview = stereoState && stereoState->geometryActive;
+        if (memoShader && multiview == memoShaderMultiview &&
+            vertPath == memoShaderVert && fragPath == memoShaderFrag) {
+            return memoShader;
+        }
+        memoShader = getShader(vertPath, fragPath);
+        memoShaderVert = vertPath;
+        memoShaderFrag = fragPath;
+        memoShaderMultiview = multiview;
+        return memoShader;
+    };
     for (const RenderItem& item : drawItems) {
         if (item.instanceFollower) continue;
         if (skyboxPending && !item.sortOpaque) {
@@ -9340,7 +9432,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
         Shader* active = item.instanceGroup >= 0
             ? instanceState->groups[static_cast<size_t>(item.instanceGroup)].program
-            : item.shader ? item.shader : getShader(vertPath, fragPath);
+            : item.shader ? item.shader : resolveItemShader(vertPath, fragPath);
         if (!active) continue;
         shader = active;
         // A project shader program that failed to build came back as the default program: that item
@@ -9436,6 +9528,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     glActiveTexture(GL_TEXTURE16);
                     glBindTexture(GL_TEXTURE_3D, bakedGI.gridTex);
                     glActiveTexture(GL_TEXTURE0);
+                    currentActiveTexture = GL_TEXTURE0;
                     const SkyboxSettings& bakedSky = SkySettingsOrDefault(skybox);
                     shader->setVec3("bakedGiOrigin", bakedGI.origin);
                     shader->setFloat("bakedGiSpacing", bakedGI.spacing);
@@ -9852,10 +9945,12 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             }
         }
         const bool reflectionUsed = reflectionCube != 0 && reflectionIntensity > 0.001f;
-        if (reflectionUsed) {
+        if (reflectionUsed && boundReflectionCube != reflectionCube) {
             glActiveTexture(GL_TEXTURE11);
             glBindTexture(GL_TEXTURE_CUBE_MAP, reflectionCube);
             glActiveTexture(GL_TEXTURE0);
+            currentActiveTexture = GL_TEXTURE0;
+            boundReflectionCube = reflectionCube;
         }
         if (!matCache.valid || matCache.hasReflectionCast != reflectionUsed) {
             shader->setBool("hasReflectionCast", reflectionUsed);
@@ -10310,6 +10405,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             // The second eye starts with fresh bindings: the first eye's effects
             // used the same texture units as the scene's sprite/UI helpers.
             boundTexture2D.fill(std::numeric_limits<GLuint>::max());
+            boundReflectionCube = std::numeric_limits<GLuint>::max();
             glActiveTexture(GL_TEXTURE0); currentActiveTexture = GL_TEXTURE0;
             currentShader = nullptr;
             currentBlendEnabled = glIsEnabled(GL_BLEND) == GL_TRUE;

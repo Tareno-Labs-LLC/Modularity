@@ -608,6 +608,9 @@ private:
         // Only trusted while casterSignatureValid; re-creating the map clears it.
         uint64_t casterSignature = 0;
         bool casterSignatureValid = false;
+        // Last frame any view used this map. Side views that skip shadows (mirrors,
+        // texel-splat sprites) must not free maps the main view still needs.
+        uint64_t lastUsedFrame = 0;
     };
     struct ShadowDirectionalMap {
         unsigned int fbo = 0;
@@ -616,6 +619,7 @@ private:
         uint64_t renderedFrame = UINT64_MAX, contentKey = 0;
         uint64_t casterSignature = 0;
         bool casterSignatureValid = false;
+        uint64_t lastUsedFrame = 0;
     };
     // One light's casters, gathered once so the signature and every cube face share the walk.
     struct ShadowCasterRef {
@@ -657,6 +661,9 @@ private:
         // Filled from the baked GI file instead of a live capture.
         bool fromBake = false;
         uint64_t bakeRevision = 0;
+        // Frame of the last live capture. An EveryFrame probe is captured once per frame,
+        // not once per view (editor scene view, game view, previews and mirrors).
+        uint64_t capturedFrame = UINT64_MAX;
     };
     bool uploadBakedReflection(ReflectionCastTarget& target, const GIBakeReflection& baked);
     struct SkyboxReflectionTarget {

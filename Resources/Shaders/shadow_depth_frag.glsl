@@ -34,7 +34,11 @@ uniform float farPlane;
 
 void main()
 {
+    // SHADOW_OPAQUE: casters that never sample alpha. Without a discard the GPU keeps
+    // early depth testing, and tile-based mobile GPUs keep hidden-surface removal.
+#ifndef SHADOW_OPAQUE
     testShadowAlpha();
+#endif
     float dist = length(WorldPos - lightPos);
     gl_FragDepth = clamp(dist / max(farPlane, 0.001), 0.0, 1.0);
 }
