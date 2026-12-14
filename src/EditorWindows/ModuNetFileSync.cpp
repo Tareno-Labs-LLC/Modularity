@@ -138,6 +138,50 @@ bool EndsWith(const std::string& s, const char* suffix) {
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
+// A received file may only be written or deleted at a real location inside the clone: no
+// folder on the way may be a symlink (or a junction, which canonical resolves), so a link
+// committed or synced earlier cannot carry a write out of the project.
+bool InsideCloneWithoutLinks(const fs::path& root, const fs::path& relative) {
+    std::error_code ec;
+    fs::path current = root;
+    const fs::path parent = relative.parent_path();
+    for (const fs::path& part : parent) {
+        current /= part;
+        const fs::file_status status = fs::symlink_status(current, ec);
+        if (ec || !fs::exists(status)) break;  // nothing below this exists yet
+        if (fs::is_symlink(status)) return false;
+    }
+    const fs::path file = root / relative;
+    if (fs::is_symlink(fs::symlink_status(file, ec))) return false;
+
+    ec.clear();
+    const fs::path canonicalRoot = fs::weakly_canonical(root, ec);
+    if (ec) return false;
+    const fs::path canonicalFile = fs::weakly_canonical(file, ec);
+    if (ec) return false;
+    auto rootIt = canonicalRoot.begin();
+    auto fileIt = canonicalFile.begin();
+    for (; rootIt != canonicalRoot.end(); ++rootIt, ++fileIt) {
+        if (rootIt->empty()) continue;
+        if (fileIt == canonicalFile.end() || *rootIt != *fileIt) return false;
+    }
+    return fileIt != canonicalFile.end();
+}
+
+// Windows device names, which open the device rather than a file in any folder and with
+// any extension ("nul.png").
+bool IsWindowsDeviceName(const std::string& lowerSegment) {
+    std::string stem = lowerSegment.substr(0, lowerSegment.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    static const char* kNames[] = {"con", "prn", "aux", "nul", "conin$", "conout$",
+                                   "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+                                   "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+    for (const char* name : kNames) {
+        if (stem == name) return true;
+    }
+    return false;
+}
+
 // Also the guard on every path that arrives from the network: relative, no traversal,
 // nothing outside the clone's own files.
 bool Syncable(const std::string& path) {
@@ -145,12 +189,21 @@ bool Syncable(const std::string& path) {
         path.find(':') != std::string::npos || path.find('\0') != std::string::npos) {
         return false;
     }
+    for (const char ch : path) {
+        if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f) return false;
+    }
     size_t start = 0;
     while (start <= path.size()) {
         size_t end = path.find('/', start);
         if (end == std::string::npos) end = path.size();
         const std::string segment = path.substr(start, end - start);
         if (segment.empty() || segment == "." || segment == "..") return false;
+        // Windows drops trailing dots and spaces (".git." and ".git " are ".git") and
+        // answers to 8.3 short names ("GIT~1" can be ".git"), so neither may reach the disk.
+        if (segment.back() == '.' || segment.back() == ' ') return false;
+        const std::string lowerSegment = Lower(segment);
+        if (lowerSegment == ".git" || lowerSegment.compare(0, 4, "git~") == 0) return false;
+        if (IsWindowsDeviceName(lowerSegment)) return false;
         start = end + 1;
     }
     const std::string lower = Lower(path);
@@ -329,7 +382,15 @@ struct ModuNetFileSyncAccess {
             e.renderer.invalidateTexture(rel.string());
         }
         if (ext == ".moducpp" || ext == ".cpp" || ext == ".c" || ext == ".cc") {
-            e.queueAutoCompile(file, fs::last_write_time(file, ec));
+            // Code from another machine is never built on its own: hold it back from
+            // auto-compile until this user compiles it.
+            fs::path abs = fs::absolute(file, ec);
+            if (ec) abs = file;
+            e.autoCompileHeldScripts.insert(abs.lexically_normal().string());
+            e.addConsoleMessage("ModuNet: " + path +
+                                    " was changed by a collaborator. It won't compile on its own; look it over and "
+                                    "press Compile when you're happy with it.",
+                                ConsoleMessageType::Warning);
         } else if (ext == ".fbx" || ext == ".obj" || ext == ".gltf" || ext == ".glb" || ext == ".dae" || ext == ".blend") {
             e.addConsoleMessage("ModuNet: " + path + " was updated by a collaborator; reopen the scene to see the new model.",
                                 ConsoleMessageType::Info);
@@ -348,11 +409,19 @@ struct ModuNetFileSyncAccess {
         const fs::path file = root / FromUtf8(path);
 
         if (offset == 0) {
+            if (!InsideCloneWithoutLinks(root, FromUtf8(path))) {
+                e.addConsoleMessage("ModuNet: ignored " + path + " from a collaborator; it would be written through a link "
+                                    "or outside the project.", ConsoleMessageType::Warning);
+                return;
+            }
             Incoming in;
             in.temp = file;
             in.temp += ".modunet-part";
             std::error_code ec;
             fs::create_directories(file.parent_path(), ec);
+            // Never write through whatever already sits at the temporary name (a symlink would
+            // be followed by the open below).
+            fs::remove(in.temp, ec);
             in.out.open(in.temp, std::ios::binary | std::ios::trunc);
             if (!in.out) {
                 e.addConsoleMessage("ModuNet: could not write " + path, ConsoleMessageType::Error);
@@ -381,6 +450,11 @@ struct ModuNetFileSyncAccess {
             fs::remove(temp, ec);
             return;
         }
+        if (!InsideCloneWithoutLinks(root, FromUtf8(path))) {
+            // A folder on the way was swapped for a link while the file was arriving.
+            fs::remove(temp, ec);
+            return;
+        }
         BackupIfOwn(e, path, file);
         fs::rename(temp, file, ec);
         if (ec) {
@@ -404,6 +478,7 @@ struct ModuNetFileSyncAccess {
         const fs::path root = RepoRoot(e);
         if (root.empty()) return;
         const fs::path file = root / FromUtf8(path);
+        if (!InsideCloneWithoutLinks(root, FromUtf8(path))) return;
         BackupIfOwn(e, path, file);
         std::error_code ec;
         fs::remove(file, ec);
