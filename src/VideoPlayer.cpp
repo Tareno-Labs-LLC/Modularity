@@ -264,6 +264,24 @@ struct VideoPlayer::AudioBufferSource {
 };
 
 struct VideoPlayer::DecoderState {
+    // OpenDecoder builds a DecoderState and returns early on many failures
+    // (no stream info, unsupported codec, ...). Free everything here so those
+    // paths don't leak the open file and FFmpeg contexts. All calls accept
+    // null, and ShutdownDecoder nulls the fields first, so nothing is freed twice.
+    ~DecoderState() {
+        av_packet_free(&videoPacket);
+        av_frame_free(&videoFrame);
+        av_packet_free(&audioPacket);
+        av_frame_free(&audioFrame);
+        sws_freeContext(swsContext);
+        swsContext = nullptr;
+        swr_free(&swrContext);
+        avcodec_free_context(&videoCodecContext);
+        avcodec_free_context(&audioCodecContext);
+        avformat_close_input(&videoFormatContext);
+        avformat_close_input(&audioFormatContext);
+    }
+
     AVFormatContext* videoFormatContext = nullptr;
     AVCodecContext* videoCodecContext = nullptr;
     SwsContext* swsContext = nullptr;

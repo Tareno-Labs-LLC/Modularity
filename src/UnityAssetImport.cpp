@@ -565,6 +565,12 @@ bool BuildMeshData(const UnityMeshRaw& m, MeshData& out, std::string& error) {
             error = "unsupported Unity vertex stream " + std::to_string(c.stream);
             return false;
         }
+        // offset comes straight from the file: a negative value reads before
+        // the vertex data and a huge one overflows the stride computation.
+        if (c.offset < 0 || c.offset > 1024) {
+            error = "invalid Unity vertex channel offset " + std::to_string(c.offset) + " on channel " + std::to_string(i);
+            return false;
+        }
         Chan& ch = chans[i];
         ch.present = true;
         ch.stream = c.stream;
@@ -1018,7 +1024,12 @@ bool LoadTexture2DArray(const std::string& path, TextureArrayData& out, std::str
                 ") is not supported; use RGB24, RGBA32, ARGB32, DXT1 or DXT5";
         return false;
     }
-    if (mipCount < 1) mipCount = 1;
+    // width >> mip is undefined for mip >= 32; a 16384 texture has 15 mips.
+    mipCount = std::max(1, std::min(mipCount, 31));
+    if (streamOffset < 0 || streamSize < 0 || streamSize > (1ll << 31)) {
+        error = "Texture2DArray stream data offset or size is invalid";
+        return false;
+    }
 
     // External data: image data is 0 and the bytes live in a .resS next to the asset.
     if ((data.empty() || imageDataSize == 0) && streamSize > 0 && !streamPath.empty()) {
