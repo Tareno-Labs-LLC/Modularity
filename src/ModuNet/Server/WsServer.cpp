@@ -372,6 +372,11 @@ bool WsServer::handleFrames(Conn& c) {
             ok = false;
             break;
         }
+        if ((opcode & 0x8) != 0 && (!fin || len > 125)) {  // RFC 6455 5.5: control frames
+            if (c.closeReason.empty()) c.closeReason = "protocol error: bad control frame";
+            ok = false;
+            break;
+        }
         if (len > opts.maxMessageBytes || c.message.size() + len > opts.maxMessageBytes) {
             const uint8_t tooBig[2] = {0x03, 0xF1};  // 1009 Message Too Big
             if (c.closeReason.empty()) c.closeReason = "message too large";
