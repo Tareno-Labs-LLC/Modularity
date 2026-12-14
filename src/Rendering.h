@@ -626,6 +626,11 @@ private:
         uint32_t index = 0;
         Mesh* mesh = nullptr;
         glm::mat4 model{1.0f};
+        // Cube faces whose frustum the caster's bounding sphere touches (bit per face).
+        uint8_t faceMask = 0x3F;
+        bool hasBounds = false;
+        glm::vec3 boundsCenter{0.0f};
+        float boundsRadius = 0.0f;
     };
     // Mirror reflections (MirrorV2 port, see updateMirrorTargets). Textures are pooled per
     // view: every mirror visible in the tree gets its own entry for the length of one view,

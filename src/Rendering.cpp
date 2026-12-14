@@ -8351,7 +8351,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     glm::mat4 model = buildModelMatrix(obj);
                     glm::vec3 boundsCenter(0.0f);
                     float boundsRadius = 0.0f;
-                    if (TryComputeObjectCullSphere(obj, model, boundsCenter, boundsRadius)) {
+                    const bool hasBounds = TryComputeObjectCullSphere(obj, model, boundsCenter, boundsRadius);
+                    if (hasBounds) {
                         glm::vec3 lightDelta = boundsCenter - light.pos;
                         float maxDistance = light.shadowFar + boundsRadius;
                         if (glm::dot(lightDelta, lightDelta) > maxDistance * maxDistance) {
@@ -8362,6 +8363,9 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     ref.index = static_cast<uint32_t>(&obj - sceneObjects.data());
                     ref.mesh = shadowMesh;
                     ref.model = model;
+                    ref.hasBounds = hasBounds;
+                    ref.boundsCenter = boundsCenter;
+                    ref.boundsRadius = boundsRadius;
                     shadowCasterScratch.push_back(ref);
                     hashShadowCaster(casterSignature, ref.index, shadowMesh, model);
                 }
@@ -8410,6 +8414,25 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 glm::lookAt(light.pos, light.pos + glm::vec3(0.0f, 0.0f, 1.0f),  glm::vec3(0.0f, -1.0f, 0.0f)),
                 glm::lookAt(light.pos, light.pos + glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, -1.0f, 0.0f))
             };
+
+            // Which faces each caster touches. A caster used to be drawn into all six faces
+            // whenever it was in range; most only reach one to three.
+            if (!optPass) {
+                std::array<FrustumPlanes, 6> faceFrusta;
+                for (int face = 0; face < 6; ++face) {
+                    faceFrusta[face] = BuildFrustumPlanes(shadowProj * shadowViews[face]);
+                }
+                for (ShadowCasterRef& caster : shadowCasterScratch) {
+                    if (!caster.hasBounds) { caster.faceMask = 0x3F; continue; }
+                    uint8_t mask = 0;
+                    for (int face = 0; face < 6; ++face) {
+                        if (SphereInsideFrustum(faceFrusta[face], caster.boundsCenter, caster.boundsRadius)) {
+                            mask = static_cast<uint8_t>(mask | (1u << face));
+                        }
+                    }
+                    caster.faceMask = mask;
+                }
+            }
 
             shadowDepthShader->use();
             shadowDepthShader->setVec3("lightPos", light.pos);
@@ -8490,6 +8513,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 }
 
                 for (const ShadowCasterRef& caster : shadowCasterScratch) {
+                    if ((caster.faceMask & (1u << face)) == 0) continue;
                     drawShadowCaster(shadowDepthShader, caster.index, caster.mesh, caster.model);
                 }
                 flushProjectShadowCasters(true, shadowDepthShader, shadowProj * shadowViews[face],
