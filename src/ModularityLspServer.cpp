@@ -74,6 +74,27 @@ namespace {
         object.AddMember(jsonKey, value, alloc);
     }
 
+    // Reads params.textDocument.uri and, when line/character are given,
+    // params.position.{line,character}, checking each member's presence and
+    // type. Unchecked operator[] + GetString() on a missing member hands a null
+    // pointer to std::string, which throws or crashes the server.
+    static bool readDocumentPosition(const JsonValue& params, std::string& uri, int* line, int* character) {
+        if (!params.IsObject() || !params.HasMember("textDocument") || !params["textDocument"].IsObject()) return false;
+        const JsonValue& textDocument = params["textDocument"];
+        if (!textDocument.HasMember("uri") || !textDocument["uri"].IsString()) return false;
+        uri = textDocument["uri"].GetString();
+        if (line == nullptr || character == nullptr) return true;
+        if (!params.HasMember("position") || !params["position"].IsObject()) return false;
+        const JsonValue& position = params["position"];
+        if (!position.HasMember("line") || !position["line"].IsInt() ||
+            !position.HasMember("character") || !position["character"].IsInt()) {
+            return false;
+        }
+        *line = position["line"].GetInt();
+        *character = position["character"].GetInt();
+        return true;
+    }
+
     static std::string percentDecode(std::string value) {
         std::string decoded;
         decoded.reserve(value.size());
@@ -208,7 +229,14 @@ int ModularityLspServer::run(int argc, char** argv) {
         if (request.HasParseError() || !request.IsObject()) {
             continue;
         }
-        handleMessage(request);
+        // One bad request shouldn't take the whole language server down.
+        try {
+            handleMessage(request);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[ModuCPP LSP] request handler threw: %s\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[ModuCPP LSP] request handler threw unknown exception\n");
+        }
     }
 
     return 0;
@@ -276,7 +304,10 @@ bool ModularityLspServer::readMessage(std::string& outJson) {
         }
     }
 
-    if (contentLength == 0) {
+    // A garbage or huge Content-Length would make resize() throw and end the
+    // server; treat it like a missing header.
+    static const size_t kMaxLspMessageBytes = 64u * 1024u * 1024u;
+    if (contentLength == 0 || contentLength > kMaxLspMessageBytes) {
         return false;
     }
 
@@ -738,8 +769,12 @@ void ModularityLspServer::handleDidOpen(const JsonDocument& request) {
         doc.text = readFileText(doc.path);
     }
     doc.analysis = ScriptLanguageService::analyzeDocument(doc.path, doc.text);
-    openDocuments[doc.uri] = std::move(doc);
-    publishDiagnostics(openDocuments[doc.uri]);
+    // Keep the key: doc.uri is empty after the move, so looking it up again
+    // published diagnostics for "" and left the opened file without any.
+    const std::string uri = doc.uri;
+    DocumentState& stored = openDocuments[uri];
+    stored = std::move(doc);
+    publishDiagnostics(stored);
 }
 
 void ModularityLspServer::handleDidChange(const JsonDocument& request) {
@@ -801,15 +836,19 @@ void ModularityLspServer::handleCompletion(const JsonDocument& request) {
         return;
     }
 
-    const std::string uri = params["textDocument"]["uri"].GetString();
+    std::string uri;
+    int line = 0;
+    int character = 0;
+    if (!readDocumentPosition(params, uri, &line, &character)) {
+        sendErrorResponse(*id, -32602, "Invalid completion params");
+        return;
+    }
     auto it = openDocuments.find(uri);
     if (it == openDocuments.end()) {
         sendErrorResponse(*id, -32602, "Document not open");
         return;
     }
 
-    const int line = params["position"]["line"].GetInt();
-    const int character = params["position"]["character"].GetInt();
     const CompletionPrefix prefix = extractCompletionPrefix(
     it->second.text, line, character, it->second.analysis.language);
 
@@ -888,15 +927,19 @@ void ModularityLspServer::handleSignatureHelp(const JsonDocument& request) {
         return;
     }
     const JsonValue& params = request["params"];
-    const std::string uri = params["textDocument"]["uri"].GetString();
+    std::string uri;
+    int line = 0;
+    int character = 0;
+    if (!readDocumentPosition(params, uri, &line, &character)) {
+        sendErrorResponse(*id, -32602, "Invalid params");
+        return;
+    }
     auto it = openDocuments.find(uri);
     if (it == openDocuments.end()) {
         sendErrorResponse(*id, -32602, "Document not open");
         return;
     }
 
-    const int line = params["position"]["line"].GetInt();
-    const int character = params["position"]["character"].GetInt();
     const std::string currentLine = extractLine(it->second.text, line);
     ScriptLanguageServiceFunctionCallContext callCtx =
         ScriptLanguageService::detectFunctionCallContext(currentLine, character);
@@ -981,15 +1024,19 @@ void ModularityLspServer::handleHover(const JsonDocument& request) {
         return;
     }
 
-    const std::string uri = params["textDocument"]["uri"].GetString();
+    std::string uri;
+    int line = 0;
+    int character = 0;
+    if (!readDocumentPosition(params, uri, &line, &character)) {
+        sendErrorResponse(*id, -32602, "Invalid hover params");
+        return;
+    }
     auto it = openDocuments.find(uri);
     if (it == openDocuments.end()) {
         sendErrorResponse(*id, -32602, "Document not open");
         return;
     }
 
-    const int line = params["position"]["line"].GetInt();
-    const int character = params["position"]["character"].GetInt();
     const std::string symbol = wordAtPosition(it->second.text, line, character);
 
     JsonDocument result;
@@ -1068,7 +1115,11 @@ void ModularityLspServer::handleDocumentSymbol(const JsonDocument& request) {
         return;
     }
 
-    const std::string uri = request["params"]["textDocument"]["uri"].GetString();
+    std::string uri;
+    if (!readDocumentPosition(request["params"], uri, nullptr, nullptr)) {
+        sendErrorResponse(*id, -32602, "Invalid params");
+        return;
+    }
     auto it = openDocuments.find(uri);
     if (it == openDocuments.end()) {
         sendErrorResponse(*id, -32602, "Document not open");
@@ -1114,12 +1165,15 @@ fs::path ModularityLspServer::uriToPath(const std::string& uri) {
     if (decoded.rfind(prefix, 0) == 0) {
         decoded = decoded.substr(prefix.size());
     }
+    // Decode before checking for a drive letter: VS Code sends the colon as
+    // %3A (file:///c%3A/...), so decoded[2] isn't ':' until after decoding.
+    decoded = percentDecode(decoded);
 #if defined(_WIN32)
     if (!decoded.empty() && decoded[0] == '/' && decoded.size() > 2 && decoded[2] == ':') {
         decoded.erase(decoded.begin());
     }
 #endif
-    return fs::path(percentDecode(decoded)).lexically_normal();
+    return fs::path(decoded).lexically_normal();
 }
 
 std::string ModularityLspServer::pathToUri(const fs::path& path) {

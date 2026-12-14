@@ -595,9 +595,57 @@ namespace {
     static std::string preprocessDollarStrings(const std::string& source) {
         std::string out;
         out.reserve(source.size());
+        // Only treat $" as a dollar-string outside ordinary strings, char
+        // literals and comments. Without this, AddLog("$"); or "Cost: 5$" read
+        // the closing quote as the start of a dollar-string and swallowed the
+        // code after it.
+        enum class Mode { Normal, LineComment, BlockComment, StringLiteral, CharLiteral };
+        Mode mode = Mode::Normal;
         size_t i = 0;
         while (i < source.size()) {
-            if (source[i] == '$' && i + 1 < source.size() && source[i + 1] == '"') {
+            const char cur = source[i];
+            const char next = (i + 1 < source.size()) ? source[i + 1] : '\0';
+            if (mode != Mode::Normal) {
+                if (mode == Mode::LineComment) {
+                    if (cur == '\n') mode = Mode::Normal;
+                } else if (mode == Mode::BlockComment) {
+                    if (cur == '*' && next == '/') {
+                        out += "*/";
+                        i += 2;
+                        mode = Mode::Normal;
+                        continue;
+                    }
+                } else {
+                    if (cur == '\\' && i + 1 < source.size()) {
+                        out.push_back(cur);
+                        out.push_back(next);
+                        i += 2;
+                        continue;
+                    }
+                    if ((mode == Mode::StringLiteral && cur == '"') ||
+                        (mode == Mode::CharLiteral && cur == '\'')) {
+                        mode = Mode::Normal;
+                    }
+                }
+                out.push_back(cur);
+                ++i;
+                continue;
+            }
+            if (cur == '/' && next == '/') {
+                mode = Mode::LineComment;
+            } else if (cur == '/' && next == '*') {
+                out += "/*";
+                i += 2;
+                mode = Mode::BlockComment;
+                continue;
+            } else if (cur == '"') {
+                mode = Mode::StringLiteral;
+            } else if (cur == '\'' &&
+                       !(i > 0 && std::isdigit(static_cast<unsigned char>(source[i - 1])))) {
+                // A quote right after a digit is a C++14 digit separator (1'000).
+                mode = Mode::CharLiteral;
+            }
+            if (cur == '$' && next == '"') {
                 out.push_back('"');
                 i += 2;
                 while (i < source.size()) {

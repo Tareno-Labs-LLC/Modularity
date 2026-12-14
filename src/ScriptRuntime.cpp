@@ -1344,21 +1344,30 @@ unsigned int ScriptContext::HttpSend(const std::string& method, const std::strin
         Engine* owner = engine;
         const int objectId = object ? object->id : -1;
         long scriptIndex = -1;
+        std::string scriptPath;
         if (object && script && script >= object->scripts.data() &&
             script < object->scripts.data() + object->scripts.size()) {
             scriptIndex = static_cast<long>(script - object->scripts.data());
+            scriptPath = script->path;
         }
-        complete = [onComplete, user, owner, objectId, scriptIndex](const Net::Http::Response& response) {
+        complete = [onComplete, user, owner, objectId, scriptIndex, scriptPath](const Net::Http::Response& response) {
             ScriptContext ctx;
             ctx.engine = owner;
             if (owner && objectId >= 0) {
                 if (SceneObject* obj = owner->findObjectById(objectId)) {
                     ctx.object = obj;
-                    if (scriptIndex >= 0 && static_cast<size_t>(scriptIndex) < obj->scripts.size()) {
+                    // Scripts may have been added or removed since the request was
+                    // sent; only rebind to the same script, not whatever now sits
+                    // in that slot.
+                    if (scriptIndex >= 0 && static_cast<size_t>(scriptIndex) < obj->scripts.size() &&
+                        obj->scripts[static_cast<size_t>(scriptIndex)].path == scriptPath) {
                         ctx.script = &obj->scripts[static_cast<size_t>(scriptIndex)];
                     }
                 }
             }
+            // Like every other script dispatch, keep ctx.object/ctx.script valid
+            // if the callback creates or deletes objects or scripts.
+            ScriptContextBinding binding(ctx);
             onComplete(user, ctx, response.status, response.body.data(), response.body.size(), response.error.c_str());
         };
     }
