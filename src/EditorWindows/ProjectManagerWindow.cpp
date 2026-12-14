@@ -1,6 +1,7 @@
 #include "Engine.h"
 #include "ModelLoader.h"
 #include "BuildSettingsHints.h"
+#include "Platform/ProcessLaunch.h"
 #include "../EditorLocalization.h"
 #include "../ModuCPPLanguagePack.h"
 #include "../XR/XRDiagnostics.h"
@@ -2624,14 +2625,9 @@ void Engine::renderLauncher() {
 
         auto openInFileManager = [](const fs::path& target) {
             if (target.empty()) return;
-#ifdef _WIN32
-            const std::string cmd = "explorer \"" + target.string() + "\"";
-#elif defined(__APPLE__)
-            const std::string cmd = "open \"" + target.string() + "\" &";
-#else
-            const std::string cmd = "xdg-open \"" + target.string() + "\" >/dev/null 2>&1 &";
-#endif
-            system(cmd.c_str());
+            // ShellExecute / open / xdg-open with the folder as one argument; no shell, so a
+            // project folder name with "&", quotes or $(...) cannot run anything.
+            (void)Modularity::Process::OpenWithSystemHandler(PathToUtf8(target));
         };
 
         auto renderProjectsView = [&]() {

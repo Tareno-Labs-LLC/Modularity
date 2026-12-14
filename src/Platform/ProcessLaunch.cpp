@@ -24,12 +24,21 @@ namespace Process {
 
 namespace {
 
+// Arguments are UTF-8 (the editor and player ship a manifest that makes the ANSI code page
+// UTF-8, so path::string() is UTF-8 too). A build without that manifest hands over
+// path::string() in the ANSI code page, which is almost never valid UTF-8 once it holds a
+// non-ASCII character, so fall back to the ANSI code page for such text.
 std::wstring Widen(const std::string& text) {
     if (text.empty()) return std::wstring();
-    const int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    UINT codePage = CP_UTF8;
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (count <= 0) {
+        codePage = CP_ACP;
+        count = MultiByteToWideChar(CP_ACP, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    }
     if (count <= 0) return std::wstring();
     std::wstring wide(static_cast<size_t>(count), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &wide[0], count);
+    MultiByteToWideChar(codePage, 0, text.data(), static_cast<int>(text.size()), &wide[0], count);
     return wide;
 }
 

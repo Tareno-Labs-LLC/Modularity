@@ -1,6 +1,7 @@
 #include "../EditorLocalization.h"
 #include "Engine.h"
 #include "SceneObjectIcons.h"
+#include "Platform/ProcessLaunch.h"
 
 #if !MODULARITY_RUNTIME_ONLY
 
@@ -118,23 +119,17 @@ void OpenExternal(const fs::path& target, bool selectInFolder) {
         ShellExecuteW(nullptr, L"open", target.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 #else
+    // No shell: file names from the repository are passed to open/xdg-open as one argument.
     const fs::path open = selectInFolder ? target.parent_path() : target;
-#if defined(__APPLE__)
-    const std::string cmd = "open \"" + open.string() + "\" &";
-#else
-    const std::string cmd = "xdg-open \"" + open.string() + "\" >/dev/null 2>&1 &";
-#endif
-    (void)std::system(cmd.c_str());
+    (void)Modularity::Process::OpenWithSystemHandler(open.string());
 #endif
 }
 
 void OpenUrl(const char* url) {
 #ifdef _WIN32
     ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-    (void)std::system((std::string("open \"") + url + "\" &").c_str());
 #else
-    (void)std::system((std::string("xdg-open \"") + url + "\" >/dev/null 2>&1 &").c_str());
+    (void)Modularity::Process::OpenWithSystemHandler(url ? std::string(url) : std::string());
 #endif
 }
 

@@ -3,6 +3,7 @@
 #endif
 #include "Engine.h"
 #include "HardwareProfile.h"
+#include "Platform/ProcessLaunch.h"
 #include "ModelLoader.h"
 #include "../../include/Platform/AssetSource.h"
 #include "../../include/ThirdParty/stb_image.h"
@@ -1625,8 +1626,8 @@ namespace {
         #elif defined(__APPLE__)
         return Modularity::OpenMacPath(path);
         #elif __linux__
-        std::string cmd = "xdg-open \"" + PathToUtf8(path) + "\"";
-        return std::system(cmd.c_str()) == 0;
+        // No shell: a file name with quotes or $(...) in it is only a file name.
+        return Modularity::Process::OpenWithSystemHandler(PathToUtf8(path));
         #else
         return false;
         #endif
@@ -1647,8 +1648,7 @@ namespace {
         Modularity::RevealMacPath(path);
         #elif __linux__
         fs::path folder = fs::is_directory(path) ? path : path.parent_path();
-        std::string cmd = "xdg-open \"" + PathToUtf8(folder) + "\"";
-        std::system(cmd.c_str());
+        (void)Modularity::Process::OpenWithSystemHandler(PathToUtf8(folder));
         #endif
     }
 
