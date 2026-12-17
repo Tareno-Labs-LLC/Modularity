@@ -1939,6 +1939,13 @@ struct Renderer::InstancerState {
                        std::vector<SceneRenderItem>& items);
 };
 
+// Standard-material objects that share a mesh and every material input draw as one
+// instanced call (vert_mdi.glsl reads the model matrix per instance). Only items whose
+// per-draw uniforms are fully decided by the group key below qualify: the default vertex
+// stage, no per-object UV rect (UI sprite fields) or runtime texture swap, no bones, no
+// merged/terrain/vegetation batches. Flip to false to compare against one draw per object.
+constexpr bool kAutoInstanceStandard = true;
+
 // Renderer implementation
 // Reuse original mesh streams; only changed instance transforms are uploaded.
 struct Renderer::InstanceState {
@@ -1991,6 +1998,13 @@ struct Renderer::InstanceState {
     };
     std::vector<Group> groups;
     std::unordered_map<uint64_t, size_t> lookup;
+    static bool StandardItemInstanceable(const SceneRenderItem& item) {
+        const SceneObject& obj = *item.obj;
+        return item.staticBatch == nullptr && item.terrainBatch < 0 && item.grassBatch < 0 &&
+               item.waterBatch < 0 && !item.wantsGpuSkinning && !item.requiresBlending &&
+               (item.vertPath == nullptr || item.vertPath->empty()) &&
+               obj.vertexShaderPath.empty() && !obj.hasUI;
+    }
     std::vector<int> shadowGroups;
     uint64_t epoch = 0;
     ~InstanceState() { for (auto& g : groups) if (g.buffer) glDeleteBuffers(1, &g.buffer); }
@@ -2090,9 +2104,13 @@ struct Renderer::InstanceState {
                 item.isUiCanvas3D || item.mesh->isDynamic() || item.mesh->usesBones() ||
                 item.obj->hasSkeletalAnimation || item.obj->faceCamera ||
                 item.obj->renderType==RenderType::Sprite || item.obj->renderType==RenderType::Mirror ||
-                item.obj->runtimeHasAlbedoTextureOverride || !item.projectModel) continue;
-            const auto& profile=GetMaterialShaderProfile(item.projectModel);
-            if (!profile.instancing || (ssrOn && profile.gbufferFrag.empty())) continue;
+                item.obj->runtimeHasAlbedoTextureOverride) continue;
+            if (item.projectModel) {
+                const auto& profile=GetMaterialShaderProfile(item.projectModel);
+                if (!profile.instancing || (ssrOn && profile.gbufferFrag.empty())) continue;
+            } else if (!kAutoInstanceStandard || !StandardItemInstanceable(item)) {
+                continue;
+            }
             uint64_t batchKey=key(*item.obj,item.mesh,item.model);
             batchKey=HashCombine64(batchKey,item.reflectionCube);
             batchKey=HashCombine64(batchKey,HashFloat64(item.reflectionIntensity));
@@ -9379,8 +9397,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     submissionScope.emplace("Renderer::Submission", ProfilerSampleCategory::RenderDetail);
     {
         ProfilerScope reflectionScope("Submission::ReflectionLookup", ProfilerSampleCategory::RenderDetail);
+        // Every item, Standard ones included: instance groups key on the probe they read.
+        // Same lookup the forward loop would make per item, done before grouping.
         for (auto& item : drawItems) {
-            if (item.projectModel && !item.reflectionResolved) {
+            if (!item.reflectionResolved) {
                 item.reflectionCube=findReflectionCastForItem(item,item.reflectionIntensity);
                 item.reflectionResolved=true;
             }
@@ -10731,7 +10751,11 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 }
                 // Instancer parts with a Standard material write through the instanced vertex stage.
                 Shader* gbufferInstancedStandard = nullptr;
-                if (instancerState && !instancerState->viewBatches.empty()) {
+                bool standardGroupsPresent = instancerState && !instancerState->viewBatches.empty();
+                for (size_t i = 0; !standardGroupsPresent && i < drawItems.size(); ++i) {
+                    standardGroupsPresent = drawItems[i].instanceGroup >= 0 && drawItems[i].projectModel == 0;
+                }
+                if (standardGroupsPresent) {
                     gbufferInstancedStandard = getShader(kInstancerStandardVertPath, gbufferFragPath);
                     if (!gbufferInstancedStandard || gbufferInstancedStandard == defaultShader ||
                         gbufferInstancedStandard->ID == 0) {
@@ -10765,12 +10789,11 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     // Null when the item is not project shader or its project shader variant did not build (it then
                     // writes through the plain G-buffer program, unanimated).
                     Shader* const projectProgram = drawsBatch ? nullptr : gbufferProjectProgram(item.projectModel, item.instanceGroup >= 0);
-                    const bool standardInstanced = item.instancerBatch >= 0 && item.projectModel == 0 &&
-                                                   item.instanceGroup >= 0;
+                    const bool standardGroup = item.projectModel == 0 && item.instanceGroup >= 0;
+                    const bool standardInstanced = standardGroup && gbufferInstancedStandard != nullptr;
                     // An instancer leader has no meaningful non-instanced draw (its model is just
                     // the first instance), so without its instanced program it writes nothing.
-                    if (item.instancerBatch >= 0 && !projectProgram &&
-                        !(standardInstanced && gbufferInstancedStandard)) {
+                    if (item.instancerBatch >= 0 && !projectProgram && !standardInstanced) {
                         continue;
                     }
                     const bool projectCutoutItem =
@@ -10997,8 +11020,19 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         continue;
                     }
                     recordMeshDraw();
-                    if (item.instanceGroup >= 0 && (projectProgram || standardInstanced)) instanceState->draw(item.instanceGroup);
-                    else item.mesh->draw();
+                    if (item.instanceGroup >= 0 && (projectProgram || standardInstanced)) {
+                        instanceState->draw(item.instanceGroup);
+                    } else if (standardGroup) {
+                        // The instanced G-buffer program did not build: the followers are skipped
+                        // above, so write every member of the group one by one.
+                        for (const glm::mat4& member :
+                             instanceState->groups[static_cast<size_t>(item.instanceGroup)].matrices) {
+                            active->setMat4("model", member);
+                            item.mesh->draw();
+                        }
+                    } else {
+                        item.mesh->draw();
+                    }
                 }
                 applyFrontFace(true);
 
