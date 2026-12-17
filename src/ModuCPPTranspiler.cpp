@@ -50,6 +50,24 @@ namespace {
         bool hasSeparatorAttribute = false;
         bool hasInspectorMetadata = false;
         bool persist = false;
+        // V7 inspector attributes.
+        std::optional<std::string> tooltipExpr;   // [Tooltip("...")]
+        std::optional<std::string> labelText;     // [Label("...")] replaces the name-derived label
+        std::optional<std::string> minExpr;       // [Min(x)]
+        std::optional<std::string> tabName;       // [Tab("Name")] starts a tab for this and following fields
+        std::vector<std::string> soundSetTags;    // [SoundSet("Label", "Tag", ...)]
+        std::optional<std::string> fallbackSoundSet; // [FallbackSoundSet(otherField)]
+        bool isDefaultSoundSet = false;           // [DefaultSoundSet]
+        bool hasExposeAttribute = false;          // [Expose]
+        bool hasHideAttribute = false;            // [Hide]
+        bool hasReadOnlyAttribute = false;        // [ReadOnly]
+        bool usesV7Attributes = false;
+        // Declared as SceneObj/AudioSource (not a legacy [ObjectRef] string): method bodies
+        // see an ObjRef handle instead of the raw ref string.
+        bool isTypedObjectHandle = false;
+        bool isTimer = false;
+        // Asset path fields drawn as icon slots: 1 AudioClip, 2 Scene, 3 ModuOBJ (0 = none).
+        int assetKind = 0;
     };
     struct SubScriptSpec {
         std::string name;
@@ -72,11 +90,29 @@ namespace {
         bool autoInjectedDeltaTime = false;
         bool hasDeltaTimeParam = false;
         bool isCalc = false;
+        std::optional<std::string> buttonLabel; // [Button("Label")] on a parameterless void method
+        bool editorOnly = false;                 // body compiled out of runtime-only builds
         std::string collisionHoldDuration;
         std::string deltaTimeParamName = "dt";
     };
+    // V7 class-scope scheduling blocks: When/While/Until/After/Every(expr) { ... }
+    struct EventSpec {
+        std::string kind;
+        std::string expr;
+        std::string body;
+        int bodySourceLine = 0;
+    };
+    struct EnumSpec {
+        std::string name;
+        std::vector<std::string> values;
+    };
     struct ClassSpec {
         std::string name;
+        std::vector<EventSpec> events;
+        std::vector<EnumSpec> enums;
+        std::string editorInspectorBlock; // Editor Inspector() { ... }
+        bool editorOnly = false;          // ModuEditor base or a file wrapped in #if MODU_EDITOR
+        bool usesV7Syntax = false;
         std::vector<std::string> includeDirectives;
         std::vector<std::string> usingDirectives;
         std::vector<FieldSpec> fields;
@@ -89,6 +125,7 @@ namespace {
         std::string name;
         size_t position = std::string::npos;
         size_t end = std::string::npos;
+        std::string base;
     };
     size_t findTopLevelChar(const std::string& text, char needle);
     bool isVoidReturnType(const std::string& returnType);
@@ -133,12 +170,12 @@ namespace {
             pos = skipWhitespace(text, pos);
             if (pos >= text.size() || text[pos] != ':') {cursor = publicEnd; continue;}
             pos = skipWhitespace(text, pos + 1);
-            const char* bases[] = {"ModuBehaviour", "ModuNode"};
+            const char* bases[] = {"ModuBehaviour", "ModuNode", "ModuEditor"};
             for (const char* base : bases) {
                 const size_t baseLen = std::strlen(base);
                 if (text.compare(pos, baseLen, base) == 0 &&
                     (pos + baseLen >= text.size() || !isIdentifierChar(text[pos + baseLen]))) {
-                    return ModuClassMatch{className, publicPos, pos + baseLen};
+                    return ModuClassMatch{className, publicPos, pos + baseLen, base};
                 }
             }
             cursor = publicEnd;
@@ -863,6 +900,9 @@ namespace {
         if (normalized == "col") return "SceneObject*";
         if (normalized == "sceneobj*" || normalized == "sceneobject*") return "SceneObject*";
         if (normalized == "sceneobj" || normalized == "sceneobject") return "SceneObject";
+        if (normalized == "audiosource") return "SceneObj";
+        if (normalized == "scene" || normalized == "moduobj" || normalized == "audioclip") return "std::string";
+        if (normalized == "timer") return "::ModuCPP::Timer";
         return normalizedType;
     }
 
@@ -921,7 +961,8 @@ namespace {
         if (dims.size() == 1 && trimCopy(dims[0]).empty()) {
             if (normalized == "dialogueport::dialogueline") return FieldKind::DialogueLines;
             if (normalized == "sceneobj*" || normalized == "sceneobject*" ||
-                normalized == "sceneobj" || normalized == "sceneobject") {
+                normalized == "sceneobj" || normalized == "sceneobject" ||
+                toLowerCopy(removeWhitespaceCopy(baseType)) == "audiosource") {
                 return FieldKind::ObjectList;
             }
             return FieldKind::Custom;
@@ -935,6 +976,7 @@ namespace {
             normalized == "vector3") return FieldKind::Vec3;
         if (normalized == "string" || normalized == "std::string") return FieldKind::String;
         if (isSceneObjectRefType(baseType)) return FieldKind::ObjectRef;
+        if (toLowerCopy(removeWhitespaceCopy(baseType)) == "audiosource") return FieldKind::ObjectRef;
         if (isListType(baseType)) return FieldKind::ObjectList;
         return FieldKind::Custom;
     }
@@ -1063,16 +1105,112 @@ namespace {
         }
         if (name == "SoundSet") {
             const std::vector<std::string> parts = splitTopLevel(args, ',');
-            if (parts.size() != 1) {
-                error = "[SoundSet(label)] requires exactly one argument.";
+            if (parts.empty() || trimCopy(parts[0]).empty()) {
+                error = "[SoundSet(label, tags...)] requires a label.";
                 return false;
             }
             outField.soundSetLabel = trimCopy(parts[0]);
-            if (outField.soundSetLabel->empty()) {
-                error = "[SoundSet(label)] argument cannot be empty.";
-                return false;
+            for (size_t i = 1; i < parts.size(); ++i) {
+                const std::string tag = trimCopy(parts[i]);
+                if (tag.empty()) {
+                    error = "[SoundSet] tag arguments cannot be empty.";
+                    return false;
+                }
+                outField.soundSetTags.push_back(tag);
+                outField.usesV7Attributes = true;
             }
             outField.hasInspectorMetadata = true;
+            return true;
+        }
+        if (name == "FallbackSoundSet") {
+            if (args.empty() || !std::all_of(args.begin(), args.end(), [](char c) { return isIdentifierChar(c); })) {
+                error = "[FallbackSoundSet(field)] requires another SoundSet field name.";
+                return false;
+            }
+            outField.fallbackSoundSet = args;
+            outField.usesV7Attributes = true;
+            return true;
+        }
+        if (name == "DefaultSoundSet") {
+            if (!args.empty()) {
+                error = "[DefaultSoundSet] does not take arguments.";
+                return false;
+            }
+            outField.isDefaultSoundSet = true;
+            outField.usesV7Attributes = true;
+            return true;
+        }
+        if (name == "Range") {
+            // Alias of [Slider(min, max)]: Inspector slider limits, not a runtime clamp.
+            const std::vector<std::string> parts = splitTopLevel(args, ',');
+            if (parts.size() != 2 || trimCopy(parts[0]).empty() || trimCopy(parts[1]).empty()) {
+                error = "[Range(min, max)] requires exactly two arguments.";
+                return false;
+            }
+            outField.hasSliderAttribute = true;
+            outField.sliderMinExpr = trimCopy(parts[0]);
+            outField.sliderMaxExpr = trimCopy(parts[1]);
+            outField.hasInspectorMetadata = true;
+            return true;
+        }
+        if (name == "Min") {
+            const std::vector<std::string> parts = splitTopLevel(args, ',');
+            if (parts.size() != 1 || trimCopy(parts[0]).empty()) {
+                error = "[Min(value)] requires exactly one argument.";
+                return false;
+            }
+            outField.minExpr = trimCopy(parts[0]);
+            outField.hasInspectorMetadata = true;
+            outField.usesV7Attributes = true;
+            return true;
+        }
+        if (name == "Tooltip") {
+            const std::vector<std::string> parts = args.empty() ? std::vector<std::string>{} : splitTopLevel(args, ',');
+            if (parts.size() != 1 || trimCopy(parts[0]).empty()) {
+                error = "[Tooltip(text)] requires exactly one argument.";
+                return false;
+            }
+            outField.tooltipExpr = trimCopy(parts[0]);
+            outField.hasInspectorMetadata = true;
+            outField.usesV7Attributes = true;
+            return true;
+        }
+        if (name == "Label") {
+            static const std::regex literal(R"re(^"((?:[^"\\]|\\.)*)"$)re");
+            std::smatch match;
+            const std::string arg = trimCopy(args);
+            if (!std::regex_match(arg, match, literal)) {
+                error = "[Label(\"text\")] requires one string literal.";
+                return false;
+            }
+            outField.labelText = match[1].str();
+            outField.usesV7Attributes = true;
+            return true;
+        }
+        if (name == "Tab") {
+            const std::vector<std::string> parts = args.empty() ? std::vector<std::string>{} : splitTopLevel(args, ',');
+            if (parts.size() != 1 || trimCopy(parts[0]).empty()) {
+                error = "[Tab(name)] requires exactly one argument.";
+                return false;
+            }
+            outField.tabName = trimCopy(parts[0]);
+            outField.usesV7Attributes = true;
+            return true;
+        }
+        if (name == "Expose" || name == "Hide" || name == "ReadOnly") {
+            if (!args.empty()) {
+                error = "[" + name + "] does not take arguments.";
+                return false;
+            }
+            if (name == "Expose") {
+                outField.hasExposeAttribute = true;
+                outField.hasInspectorMetadata = true;
+            } else if (name == "Hide") {
+                outField.hasHideAttribute = true;
+            } else {
+                outField.hasReadOnlyAttribute = true;
+            }
+            outField.usesV7Attributes = true;
             return true;
         }
         if (name == "range") {
@@ -1104,7 +1242,9 @@ namespace {
         }
 
         error = "Unsupported field attribute '" + name +
-                "'. Supported attributes: [Header], [Slider], [ObjectRef], [ObjectList], [DialogueLines], [ClipGridPair], [Separator], [SoundSet], @range, @step.";
+                "'. Supported attributes: [Header], [Tab], [Tooltip], [Slider], [Range], [Min], [Expose], [Hide], [ReadOnly], "
+                "[ObjectRef], [ObjectList], [DialogueLines], [ClipGridPair], [Separator], [SoundSet], [FallbackSoundSet], "
+                "[DefaultSoundSet], @range, @step.";
         return false;
     }
 
@@ -1314,6 +1454,22 @@ namespace {
         }
 
         outField.kind = publicFieldKindForType(outField.rawType);
+        {
+            const std::string normalizedBase = toLowerCopy(removeWhitespaceCopy(outField.baseType));
+            outField.isTimer = outField.arrayDimensions.empty() &&
+                (normalizedBase == "timer" || normalizedBase == "moducpp::timer" || normalizedBase == "moducpp.timer");
+            outField.isTypedObjectHandle = outField.kind == FieldKind::ObjectRef && outField.arrayDimensions.empty() &&
+                (isSceneObjectRefType(outField.baseType) || normalizedBase == "audiosource");
+            if (outField.arrayDimensions.empty()) {
+                if (normalizedBase == "audioclip") outField.assetKind = 1;
+                else if (normalizedBase == "scene") outField.assetKind = 2;
+                else if (normalizedBase == "moduobj") outField.assetKind = 3;
+                if (outField.assetKind != 0) {
+                    outField.kind = FieldKind::String;
+                    outField.usesV7Attributes = true;
+                }
+            }
+        }
         if (outField.hasDialogueLinesAttribute) {
             outField.kind = FieldKind::DialogueLines;
         } else if (outField.hasObjectListAttribute) {
@@ -1529,6 +1685,25 @@ namespace {
         std::string signature = trimCopy(signatureDecl);
         if (signature.empty()) return false;
 
+        // Method attributes: [Button("Label")]
+        while (!signature.empty() && signature[0] == '[') {
+            const size_t close = findMatchingBracket(signature, 0);
+            if (close == std::string::npos) {
+                error = "Method attribute has unmatched '[' near: " + signature;
+                return false;
+            }
+            const std::string attribute = trimCopy(signature.substr(1, close - 1));
+            static const std::regex buttonPattern(R"(^Button\s*\(\s*("(?:[^"\\]|\\.)*")\s*\)$)");
+            std::smatch match;
+            if (std::regex_match(attribute, match, buttonPattern)) {
+                outMethod.buttonLabel = match[1].str();
+            } else {
+                error = "Unsupported method attribute [" + attribute + "]. Supported: [Button(\"Label\")].";
+                return false;
+            }
+            signature = trimCopy(signature.substr(close + 1));
+        }
+
         const std::string publicPrefix = "public ";
         const std::string privatePrefix = "private ";
         if (signature.rfind(publicPrefix, 0) == 0) {
@@ -1557,15 +1732,21 @@ namespace {
         bool hasExpressionBody = false;
         std::string expressionBody;
         if (!trailing.empty()) {
-            if (trailing.rfind("to ", 0) != 0) {
+            const bool startsWithTo = trailing.compare(0, 2, "to") == 0 &&
+                (trailing.size() == 2 || std::isspace(static_cast<unsigned char>(trailing[2])) != 0);
+            if (!startsWithTo) {
                 error = "Unsupported ModuCPP method declaration (trailing tokens): " + signature;
                 return false;
             }
-            hasExpressionBody = true;
-            expressionBody = trimCopy(trailing.substr(3));
+            expressionBody = trimCopy(trailing.substr(2));
             if (expressionBody.empty()) {
-                error = "Expression-bodied member is missing its body: " + signature;
-                return false;
+                // `void F() to { ... }`: the braced block is the body.
+                if (body.empty()) {
+                    error = "Expression-bodied member is missing its body: " + signature;
+                    return false;
+                }
+            } else {
+                hasExpressionBody = true;
             }
         }
 
@@ -1606,9 +1787,17 @@ namespace {
         outMethod.body = body;
         outMethod.bodySourceLine = bodySourceLine;
         if (hasExpressionBody) {
-            outMethod.body = isVoidReturnType(outMethod.returnType)
+            const bool alreadyReturns = expressionBody.compare(0, 6, "return") == 0 &&
+                (expressionBody.size() == 6 || !isIdentifierChar(expressionBody[6]));
+            outMethod.body = (isVoidReturnType(outMethod.returnType) || alreadyReturns)
                 ? (expressionBody + ";")
                 : ("return " + expressionBody + ";");
+        }
+        if (outMethod.buttonLabel.has_value() &&
+            (!isVoidReturnType(outMethod.returnType) || !trimCopy(outMethod.originalParams).empty() ||
+             isLifecycleMethodName(outMethod.name))) {
+            error = "[Button] can only be placed on a parameterless void method (" + outMethod.name + ").";
+            return false;
         }
         {
             const std::string bodyStripped = stripCommentsPreserveLayout(outMethod.body);
@@ -1717,11 +1906,13 @@ namespace {
     }
 
     std::string transformObjectRefAccess(const std::string& body,
-                                        const std::unordered_set<std::string>& objectRefFields) {
+                                        const std::unordered_set<std::string>& objectRefFields,
+                                        const std::unordered_set<std::string>& typedHandleFields = {}) {
         if (objectRefFields.empty()) return body;
         std::string out = body;
         for (const std::string& field : objectRefFields) {
             if (out.find(field) == std::string::npos) continue;
+            const bool typedHandle = typedHandleFields.count(field) > 0;
 
             const std::string esc = regexEscape(field);
 
@@ -1745,7 +1936,10 @@ namespace {
                 std::regex("\\b" + esc + "\\s*\\.\\s*UI\\s*\\.\\s*Exists\\b"),
                 "::ModuCPP::UIExists(" + field + ")");
 
-            // 3. Truthiness in plain `if (...)` heads.
+            // 3. Truthiness in plain `if (...)` heads: "the reference is assigned". Typed
+            //    handles keep this meaning too (a field may hold a literal clip path that
+            //    Audio::PlayOneShot accepts); every handle member is null-safe anyway.
+            (void)typedHandle;
             replaceRegexAll(out,
                 std::regex("\\bif\\s*\\(\\s*!\\s*" + esc + "\\s*\\)"),
                 "if (" + field + ".empty())");
@@ -1921,6 +2115,330 @@ namespace {
             searchPos = pos;
         }
 
+        out += body.substr(cursor);
+        return out;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // V7 body lowering
+    // ---------------------------------------------------------------------------------
+
+    // Same-length copy with comments and the inside of string/char literals blanked, so
+    // keyword scans never match text in strings. Quotes themselves are kept.
+    std::string maskLiteralsAndComments(const std::string& text) {
+        std::string out = stripCommentsPreserveLayout(text);
+        bool inString = false;
+        bool inChar = false;
+        bool escaped = false;
+        for (size_t i = 0; i < out.size(); ++i) {
+            const char c = out[i];
+            if (inString || inChar) {
+                const char quote = inString ? '"' : '\'';
+                if (escaped) { escaped = false; out[i] = ' '; continue; }
+                if (c == '\\') { escaped = true; out[i] = ' '; continue; }
+                if (c == quote) { inString = inChar = false; continue; }
+                if (c != '\n') out[i] = ' ';
+                continue;
+            }
+            if (c == '"') inString = true;
+            else if (c == '\'') inChar = true;
+        }
+        return out;
+    }
+
+    bool isWordAt(const std::string& text, size_t pos, const char* word) {
+        const size_t len = std::strlen(word);
+        if (text.compare(pos, len, word) != 0) return false;
+        if (pos > 0 && isIdentifierChar(text[pos - 1])) return false;
+        return pos + len >= text.size() || !isIdentifierChar(text[pos + len]);
+    }
+
+    // End of a statement starting at `pos`: the top-level ';' (inclusive index).
+    size_t findStatementEnd(const std::string& masked, size_t pos) {
+        int depth = 0;
+        for (size_t i = pos; i < masked.size(); ++i) {
+            const char c = masked[i];
+            if (c == '(' || c == '{' || c == '[') ++depth;
+            else if (c == ')' || c == '}' || c == ']') { if (--depth < 0) return std::string::npos; }
+            else if (c == ';' && depth == 0) return i;
+        }
+        return std::string::npos;
+    }
+
+    // ApplyFields { a = 1, b = 2; c = 3; }  ->  { a = 1; b = 2; c = 3; }
+    // Only class fields may be assigned, in source order.
+    bool lowerApplyFields(std::string& body, const std::unordered_set<std::string>& fieldNames, std::string& error) {
+        if (body.find("ApplyFields") == std::string::npos) return true;
+        std::string masked = maskLiteralsAndComments(body);
+        size_t searchPos = 0;
+        while (true) {
+            const size_t pos = masked.find("ApplyFields", searchPos);
+            if (pos == std::string::npos) break;
+            if (!isWordAt(masked, pos, "ApplyFields")) { searchPos = pos + 11; continue; }
+            const size_t open = skipWhitespace(masked, pos + 11);
+            if (open >= masked.size() || masked[open] != '{') {
+                error = "ApplyFields must be followed by { field = value, ... }";
+                return false;
+            }
+            const size_t close = findMatchingBrace(masked, open);
+            if (close == std::string::npos) {
+                error = "ApplyFields block has unmatched '{'";
+                return false;
+            }
+            std::string lowered = "{ ";
+            const std::string inner = body.substr(open + 1, close - open - 1);
+            for (const std::string& statement : splitTopLevel(inner, ';')) {
+                for (const std::string& rawItem : splitTopLevel(statement, ',')) {
+                    const std::string item = trimCopy(rawItem);
+                    if (item.empty()) continue;
+                    static const std::regex assignment(R"(^([A-Za-z_][A-Za-z0-9_]*)\s*(=|\+=|-=|\*=|/=)\s*([\s\S]+)$)");
+                    std::smatch match;
+                    if (!std::regex_match(item, match, assignment) || match[2].str() == "=" && match[3].str()[0] == '=') {
+                        error = "ApplyFields expects 'field = value' items, got: " + item;
+                        return false;
+                    }
+                    if (fieldNames.find(match[1].str()) == fieldNames.end()) {
+                        error = "ApplyFields assigns unknown field '" + match[1].str() + "'";
+                        return false;
+                    }
+                    lowered += match[1].str() + " " + match[2].str() + " " + trimCopy(match[3].str()) + "; ";
+                }
+            }
+            lowered += "}";
+            size_t end = close + 1;
+            const size_t after = skipWhitespace(masked, end);
+            if (after < masked.size() && masked[after] == ';') end = after + 1;
+            body.replace(pos, end - pos, lowered);
+            masked = maskLiteralsAndComments(body);
+            searchPos = pos + lowered.size();
+        }
+        return true;
+    }
+
+    // `x = (a, b, c);` / `return (a, b);` -> glm::vecN(...). C++ would otherwise read the
+    // parentheses as the comma operator. Only a whole right-hand side followed by ';' and
+    // holding 2-4 top-level items is rewritten.
+    std::string lowerVectorTuples(const std::string& body) {
+        if (body.find('(') == std::string::npos) return body;
+        const std::string masked = maskLiteralsAndComments(body);
+        std::string out;
+        size_t cursor = 0;
+        for (size_t i = 0; i < masked.size(); ++i) {
+            if (masked[i] != '(') continue;
+            // What introduces this parenthesis?
+            size_t back = i;
+            while (back > 0 && std::isspace(static_cast<unsigned char>(masked[back - 1])) != 0) --back;
+            bool introduced = false;
+            if (back > 0 && masked[back - 1] == '=') {
+                const char before = back > 1 ? masked[back - 2] : '\0';
+                introduced = before != '=' && before != '!' && before != '<' && before != '>';
+            } else if (back >= 6 && masked.compare(back - 6, 6, "return") == 0 &&
+                       (back == 6 || !isIdentifierChar(masked[back - 7]))) {
+                introduced = true;
+            }
+            if (!introduced) continue;
+            const size_t close = findMatchingParen(masked, i);
+            if (close == std::string::npos) continue;
+            const size_t after = skipWhitespace(masked, close + 1);
+            if (after >= masked.size() || masked[after] != ';') continue;
+            const std::vector<std::string> items = splitTopLevel(masked.substr(i + 1, close - i - 1), ',');
+            if (items.size() < 2 || items.size() > 4) continue;
+            out += body.substr(cursor, i - cursor);
+            out += "glm::vec" + std::to_string(items.size());
+            cursor = i;
+        }
+        out += body.substr(cursor);
+        return out;
+    }
+
+    std::string lowerV7BodySyntax(const std::string& body, const std::unordered_set<std::string>& fieldNames,
+                                  std::string& error) {
+        std::string out = body;
+        if (!lowerApplyFields(out, fieldNames, error)) return {};
+        out = lowerVectorTuples(out);
+        if (out.find("ChooseForTag") != std::string::npos) {
+            replaceRegexAll(out, std::regex(R"(\bSoundSets\s*\.\s*ChooseForTag\s*\()"), "_moduChooseSoundForTag(");
+        }
+        return out;
+    }
+
+    // Members of a SceneObj that an implicit `each list { ... }` block binds to the item.
+    const std::unordered_set<std::string>& eachImplicitMembers() {
+        static const std::unordered_set<std::string> members = {
+            "position", "rotation", "Transform", "Rigidbody3D", "Rigidbody", "Physics", "Audio",
+            "Invariable", "Id", "Name", "Enabled", "state", "State", "Play", "Stop", "SetPosition",
+            "SetRotation", "HasRigidbody", "HasAudio", "IsInvariable", "SetInvariable"
+        };
+        return members;
+    }
+
+    // Prefixes unqualified item members (`position`, `state(...)`) with `item.`.
+    std::string bindImplicitEachMembers(const std::string& text, const std::string& item) {
+        const std::string masked = maskLiteralsAndComments(text);
+        std::string out;
+        size_t cursor = 0;
+        for (size_t i = 0; i < masked.size();) {
+            if (!isIdentifierStartChar(masked[i]) || (i > 0 && isIdentifierChar(masked[i - 1]))) { ++i; continue; }
+            size_t end = i + 1;
+            while (end < masked.size() && isIdentifierChar(masked[end])) ++end;
+            const std::string word = masked.substr(i, end - i);
+            size_t back = i;
+            while (back > 0 && std::isspace(static_cast<unsigned char>(masked[back - 1])) != 0) --back;
+            const bool qualified = back > 0 && (masked[back - 1] == '.' ||
+                (back > 1 && masked[back - 1] == ':' && masked[back - 2] == ':') ||
+                (back > 1 && masked[back - 1] == '>' && masked[back - 2] == '-'));
+            if (!qualified && eachImplicitMembers().count(word) > 0) {
+                out += text.substr(cursor, i - cursor) + item + ".";
+                cursor = i;
+            }
+            i = end;
+        }
+        out += text.substr(cursor);
+        return out;
+    }
+
+    // Splits `expr where cond` at a top-level `where` keyword.
+    void splitWhereClause(const std::string& text, std::string& outExpr, std::string& outCond) {
+        const std::string masked = maskLiteralsAndComments(text);
+        int depth = 0;
+        for (size_t i = 0; i < masked.size(); ++i) {
+            const char c = masked[i];
+            if (c == '(' || c == '[' || c == '{') ++depth;
+            else if (c == ')' || c == ']' || c == '}') --depth;
+            else if (depth == 0 && isWordAt(masked, i, "where")) {
+                outExpr = trimCopy(text.substr(0, i));
+                outCond = trimCopy(text.substr(i + 5));
+                return;
+            }
+        }
+        outExpr = trimCopy(text);
+        outCond.clear();
+    }
+
+    // V7 `each` forms (the legacy `each list.state(b);` form is left for transformEachSyntax):
+    //   each list.Method(args);                       Method on every valid item
+    //   each list { position = v; state(true); }      implicit item members
+    //   each (item in list) { ... }                   named item
+    //   each (item in list where cond) to stmt;       filtered (`to` was lowered like `then`)
+    //   each (list where cond) to stmt;               filtered, implicit members
+    // Every form iterates EachItems(list): collection order, missing/destroyed refs skipped.
+    std::string transformEachV7Syntax(const std::string& body, std::string& error) {
+        if (body.find("each") == std::string::npos) return body;
+        const std::string masked = maskLiteralsAndComments(body);
+        std::string out;
+        size_t cursor = 0;
+        size_t i = 0;
+        int counter = 0;
+        while (i < masked.size()) {
+            const size_t pos = masked.find("each", i);
+            if (pos == std::string::npos) break;
+            if (!isWordAt(masked, pos, "each")) { i = pos + 4; continue; }
+            size_t p = skipWhitespace(masked, pos + 4);
+            if (p >= masked.size()) break;
+
+            std::string itemName;
+            std::string listExpr;
+            std::string condition;
+            bool implicit = false;
+            size_t headEnd = std::string::npos;      // index just after the head
+            std::string singleCall;                  // `.Method(args)` form
+
+            if (masked[p] == '(') {
+                const size_t close = findMatchingParen(masked, p);
+                if (close == std::string::npos) { error = "each (...) has unmatched '('"; return {}; }
+                const std::string head = body.substr(p + 1, close - p - 1);
+                static const std::regex namedHead(R"(^\s*([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([\s\S]+)$)");
+                std::smatch match;
+                std::string rest;
+                if (std::regex_match(head, match, namedHead)) {
+                    itemName = match[1].str();
+                    rest = match[2].str();
+                } else {
+                    implicit = true;
+                    rest = head;
+                }
+                splitWhereClause(rest, listExpr, condition);
+                if (listExpr.empty()) { error = "each (...) is missing its collection"; return {}; }
+                headEnd = close + 1;
+            } else if (isIdentifierStartChar(masked[p])) {
+                // Identifier chain a.b.c
+                size_t q = p;
+                std::vector<std::pair<size_t, size_t>> segments;
+                while (q < masked.size() && isIdentifierStartChar(masked[q])) {
+                    size_t e = q + 1;
+                    while (e < masked.size() && isIdentifierChar(masked[e])) ++e;
+                    segments.push_back({q, e});
+                    const size_t dot = skipWhitespace(masked, e);
+                    if (dot < masked.size() && masked[dot] == '.') {
+                        q = skipWhitespace(masked, dot + 1);
+                        continue;
+                    }
+                    q = e;
+                    break;
+                }
+                const size_t next = skipWhitespace(masked, q);
+                if (next < masked.size() && masked[next] == '{') {
+                    implicit = true;
+                    listExpr = body.substr(p, q - p);
+                    headEnd = next;
+                } else if (next < masked.size() && masked[next] == '(' && segments.size() >= 2) {
+                    const std::string method = masked.substr(segments.back().first, segments.back().second - segments.back().first);
+                    if (toLowerCopy(method) == "state") { i = pos + 4; continue; } // legacy form
+                    const size_t callClose = findMatchingParen(masked, next);
+                    if (callClose == std::string::npos) { error = "each " + method + "(...) has unmatched '('"; return {}; }
+                    const size_t semi = skipWhitespace(masked, callClose + 1);
+                    if (semi >= masked.size() || masked[semi] != ';') { i = pos + 4; continue; }
+                    size_t listEnd = segments[segments.size() - 2].second;
+                    listExpr = body.substr(p, listEnd - p);
+                    singleCall = body.substr(segments.back().first, callClose + 1 - segments.back().first);
+                    itemName = "_moduEachItem" + std::to_string(counter);
+                    out += body.substr(cursor, pos - cursor);
+                    out += "for (auto&& " + itemName + " : ::ModuCPP::EachItems(" + trimCopy(listExpr) + ")) { " +
+                        itemName + "." + singleCall + "; }";
+                    ++counter;
+                    cursor = semi + 1;
+                    i = semi + 1;
+                    continue;
+                } else {
+                    i = pos + 4;
+                    continue;
+                }
+            } else {
+                i = pos + 4;
+                continue;
+            }
+
+            // Body: a braced block or a single statement.
+            size_t bodyStart = skipWhitespace(masked, headEnd);
+            if (bodyStart < masked.size() && isWordAt(masked, bodyStart, "to")) bodyStart = skipWhitespace(masked, bodyStart + 2);
+            std::string loopBody;
+            size_t consumedEnd = 0;
+            if (bodyStart < masked.size() && masked[bodyStart] == '{') {
+                const size_t closeBrace = findMatchingBrace(masked, bodyStart);
+                if (closeBrace == std::string::npos) { error = "each block has unmatched '{'"; return {}; }
+                loopBody = body.substr(bodyStart + 1, closeBrace - bodyStart - 1);
+                consumedEnd = closeBrace + 1;
+            } else {
+                const size_t semi = findStatementEnd(masked, bodyStart);
+                if (semi == std::string::npos) { error = "each (...) statement is missing ';'"; return {}; }
+                loopBody = body.substr(bodyStart, semi - bodyStart + 1);
+                consumedEnd = semi + 1;
+            }
+            if (implicit) {
+                itemName = "_moduEachItem" + std::to_string(counter);
+                loopBody = bindImplicitEachMembers(loopBody, itemName);
+                if (!condition.empty()) condition = bindImplicitEachMembers(condition, itemName);
+            }
+            ++counter;
+            loopBody = transformEachV7Syntax(loopBody, error);
+            if (!error.empty()) return {};
+            out += body.substr(cursor, pos - cursor);
+            out += "for (auto&& " + itemName + " : ::ModuCPP::EachItems(" + trimCopy(listExpr) + ")) {";
+            if (!condition.empty()) out += " if (!(" + condition + ")) continue;";
+            out += loopBody + "}";
+            cursor = consumedEnd;
+            i = consumedEnd;
+        }
         out += body.substr(cursor);
         return out;
     }
@@ -2720,11 +3238,25 @@ namespace {
                     continue;
                 }
 
-                if (sourceText.compare(i, 4, "then") == 0 &&
+                bool isThen = sourceText.compare(i, 4, "then") == 0 &&
                     (i == 0 || !isIdentifierChar(sourceText[i - 1])) &&
-                    (i + 4 >= sourceText.size() || !isIdentifierChar(sourceText[i + 4]))) {
+                    (i + 4 >= sourceText.size() || !isIdentifierChar(sourceText[i + 4]));
+                size_t keywordLength = 4;
+                if (!isThen && sourceText.compare(i, 2, "to") == 0 &&
+                    i > 0 && !isIdentifierChar(sourceText[i - 1]) &&
+                    (i + 2 >= sourceText.size() || !isIdentifierChar(sourceText[i + 2]))) {
+                    // `if (x) to stmt;` / `each (...) to stmt;`: `to` straight after a closing
+                    // parenthesis is the same as `then`.
+                    size_t back = i;
+                    while (back > 0 && std::isspace(static_cast<unsigned char>(sourceText[back - 1])) != 0) --back;
+                    if (back > 0 && sourceText[back - 1] == ')') {
+                        isThen = true;
+                        keywordLength = 2;
+                    }
+                }
+                if (isThen) {
                     out += sourceText.substr(cursor, i - cursor);
-                    size_t afterThen = skipWhitespace(sourceText, i + 4);
+                    size_t afterThen = skipWhitespace(sourceText, i + keywordLength);
                     if (afterThen < sourceText.size() && sourceText[afterThen] == '[') {
                         const size_t close = findMatchingBracket(sourceText, afterThen);
                         if (close != std::string::npos) {
@@ -2794,6 +3326,15 @@ namespace {
         std::string out = rewriteThenSyntax(sourceText);
 
         replaceRegexAll(out, std::regex(R"(\bMath\s*\.)"), "Math::");
+        // V7 ctx conveniences built on existing ScriptContext calls (see CtxExt).
+        if (out.find("ctx") != std::string::npos) {
+            replaceRegexAll(out,
+                std::regex(R"(\bctx\s*\.\s*(PhysicsPose|TeleportRigidbodyAround|RigidbodyVelocity|RigidbodyAngularVelocity|ClearRigidbodyVelocity|IgnoreCollisionWith)\s*\(\s*\))"),
+                "::ModuCPP::CtxExt::$1(ctx)");
+            replaceRegexAll(out,
+                std::regex(R"(\bctx\s*\.\s*(PhysicsPose|TeleportRigidbodyAround|RigidbodyVelocity|RigidbodyAngularVelocity|ClearRigidbodyVelocity|IgnoreCollisionWith)\s*\()"),
+                "::ModuCPP::CtxExt::$1(ctx, ");
+        }
         // Beginner-friendly namespaces that user scripts access with `.` even on
         // lowercase members (e.g. `Ensure.obj`). Convert ALL members of these
         replaceRegexAll(out, std::regex(R"(\bEnsure\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b)"), "Ensure::$1");
@@ -2983,6 +3524,52 @@ namespace {
         return rebuilt;
     }
 
+    // `When(expr)`, `After(expr) to` ... -> kind/expr. Returns false when `signature` is not
+    // a V7 class-scope event head.
+    bool parseEventHead(const std::string& signature, std::string& outKind, std::string& outExpr, std::string& outTrailing) {
+        const std::string trimmed = trimCopy(signature);
+        static const char* kinds[] = {"When", "While", "Until", "After", "Every"};
+        for (const char* kind : kinds) {
+            const size_t len = std::strlen(kind);
+            if (trimmed.compare(0, len, kind) != 0) continue;
+            const size_t open = skipWhitespace(trimmed, len);
+            if (open >= trimmed.size() || trimmed[open] != '(') continue;
+            const size_t close = findMatchingParen(trimmed, open);
+            if (close == std::string::npos) return false;
+            outKind = kind;
+            outExpr = trimCopy(trimmed.substr(open + 1, close - open - 1));
+            outTrailing = trimCopy(trimmed.substr(close + 1));
+            return true;
+        }
+        return false;
+    }
+
+    // Collects `enum class X { A, B }` (public enums are already converted) so enum fields
+    // can get an automatic Inspector combo.
+    std::vector<EnumSpec> collectEnumSpecs(const std::string& sourceText) {
+        std::vector<EnumSpec> enums;
+        const std::string stripped = stripCommentsPreserveLayout(sourceText);
+        static const std::regex enumPattern(R"(\benum\s+(?:class\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[A-Za-z_][A-Za-z0-9_ ]*)?\{)");
+        for (auto it = std::sregex_iterator(stripped.begin(), stripped.end(), enumPattern);
+             it != std::sregex_iterator(); ++it) {
+            const size_t open = static_cast<size_t>(it->position() + it->length() - 1);
+            const size_t close = findMatchingBrace(stripped, open);
+            if (close == std::string::npos) continue;
+            EnumSpec spec;
+            spec.name = (*it)[1].str();
+            bool explicitValues = false;
+            for (const std::string& raw : splitTopLevel(stripped.substr(open + 1, close - open - 1), ',')) {
+                std::string value = trimCopy(raw);
+                if (value.empty()) continue;
+                if (value.find('=') != std::string::npos) explicitValues = true;
+                spec.values.push_back(trimCopy(value.substr(0, value.find('='))));
+            }
+            // Explicit numbering breaks the index == value mapping the combo relies on.
+            if (!explicitValues && !spec.values.empty()) enums.push_back(std::move(spec));
+        }
+        return enums;
+    }
+
     bool parseClass(const std::string& sourceText, ClassSpec& outClass, std::string& error) {
         std::istringstream input(sourceText);
         std::string line;
@@ -3001,6 +3588,7 @@ namespace {
         }
 
         outClass.name = classMatch->name;
+        outClass.editorOnly = classMatch->base == "ModuEditor";
         const size_t classDeclPos = classMatch->position;
         const size_t classDeclEnd = classMatch->end;
         const size_t classOpenBrace = stripped.find('{', classDeclEnd);
@@ -3033,7 +3621,38 @@ namespace {
         if (classEnd <= sourceText.size()) {
             outClass.passthroughCode += sourceText.substr(classEnd);
         }
+        {
+            // A file wrapped in `#if MODU_EDITOR ... #endif` is an editor-only script. The
+            // guard is lifted off the whole file (it would otherwise end up as an empty
+            // `#if/#endif` pair above the generated class) and applied to method bodies, so
+            // runtime-only builds still get every exported entry point, just empty.
+            std::vector<std::string> lines;
+            std::istringstream input(outClass.passthroughCode);
+            std::string line;
+            while (std::getline(input, line)) lines.push_back(line);
+            int first = -1;
+            int last = -1;
+            for (int li = 0; li < static_cast<int>(lines.size()); ++li) {
+                const std::string t = trimCopy(lines[li]);
+                if (t.empty() || t.rfind("//", 0) == 0 || t.rfind("#include", 0) == 0) continue;
+                if (first < 0) first = li;
+                last = li;
+            }
+            static const std::regex editorGuard(R"(^#\s*if\s+MODU_EDITOR\s*(//.*)?$)");
+            static const std::regex endifLine(R"(^#\s*endif\b.*$)");
+            if (first >= 0 && last > first &&
+                std::regex_match(trimCopy(lines[first]), editorGuard) &&
+                std::regex_match(trimCopy(lines[last]), endifLine)) {
+                lines[first].clear();
+                lines[last].clear();
+                std::string rebuilt;
+                for (const std::string& kept : lines) rebuilt += kept + "\n";
+                outClass.passthroughCode = rebuilt;
+                outClass.editorOnly = true;
+            }
+        }
         outClass.subScripts = parseSubScriptStructs(outClass.passthroughCode);
+        outClass.enums = collectEnumSpecs(outClass.passthroughCode);
 
         const size_t bodyStart = classOpenBrace + 1;
         const size_t bodyLen = classCloseBrace - bodyStart;
@@ -3108,8 +3727,14 @@ namespace {
                         angleDepth = 0;
                     }
                 }
-                else if (c == '<') ++angleDepth;
-                else if (c == '>') angleDepth = std::max(0, angleDepth - 1);
+                else if (c == '<' || c == '>') {
+                    // After a member's parameter list, < and > are comparisons (e.g. an
+                    // expression body `to return a < b;`), never template brackets.
+                    if (!(sawParenInSignature && parenDepth == 0)) {
+                        if (c == '<') ++angleDepth;
+                        else angleDepth = std::max(0, angleDepth - 1);
+                    }
+                }
                 else if (c == '[') ++bracketDepth;
                 else if (c == ']') bracketDepth = std::max(0, bracketDepth - 1);
                 else if (c == '{') {
@@ -3141,7 +3766,8 @@ namespace {
             if (nextOpenBrace != std::string::npos &&
                 (nextSemicolon == std::string::npos || nextOpenBrace < nextSemicolon)) {
                 const std::string signatureDecl = bodyRaw.substr(i, nextOpenBrace - i);
-                if (std::optional<size_t> missingSemicolonOffset =
+                const bool hasMethodAttributes = trimCopy(signatureDecl).rfind("[", 0) == 0;
+                if (std::optional<size_t> missingSemicolonOffset = hasMethodAttributes ? std::nullopt :
                         findLikelyMissingSemicolonBeforeMethod(signatureDecl)) {
                     error = formatLocatedParseError(
                         "Missing ';'",
@@ -3158,6 +3784,42 @@ namespace {
 
                 std::string methodBody = bodyRaw.substr(nextOpenBrace + 1, methodCloseBrace - nextOpenBrace - 1);
                 const std::string signatureTrimmed = trimCopy(signatureDecl);
+                {
+                    static const std::regex editorInspectorPattern(R"(^Editor\s+Inspector\s*\(\s*\)$)");
+                    if (std::regex_match(signatureTrimmed, editorInspectorPattern)) {
+                        if (!trimCopy(outClass.editorInspectorBlock).empty()) {
+                            error = "Only one 'Editor Inspector() { ... }' block is allowed per ModuCPP class.";
+                            return false;
+                        }
+                        outClass.editorInspectorBlock = methodBody;
+                        outClass.usesV7Syntax = true;
+                        i = methodCloseBrace + 1;
+                        if (i < bodyClean.size() && bodyClean[i] == ';') ++i;
+                        continue;
+                    }
+                    std::string eventKind, eventExpr, eventTrailing;
+                    if (parseEventHead(signatureTrimmed, eventKind, eventExpr, eventTrailing)) {
+                        if (!eventTrailing.empty() && eventTrailing != "to") {
+                            error = formatLocatedParseError("Unexpected '" + eventTrailing + "' after " + eventKind + "(...)",
+                                                            sourceText, bodyStart + i);
+                            return false;
+                        }
+                        if (eventExpr.empty()) {
+                            error = formatLocatedParseError(eventKind + "(...) requires an expression", sourceText, bodyStart + i);
+                            return false;
+                        }
+                        EventSpec event;
+                        event.kind = eventKind;
+                        event.expr = eventExpr;
+                        event.body = methodBody;
+                        event.bodySourceLine = lineNumberForOffset(sourceText, bodyStart + nextOpenBrace + 1);
+                        outClass.events.push_back(std::move(event));
+                        outClass.usesV7Syntax = true;
+                        i = methodCloseBrace + 1;
+                        if (i < bodyClean.size() && bodyClean[i] == ';') ++i;
+                        continue;
+                    }
+                }
                 if (signatureTrimmed == "inspector") {
                     if (!trimCopy(outClass.inspectorBlock).empty()) {
                         error = "Only one 'inspector { ... }' block is allowed per ModuCPP class.";
@@ -3187,6 +3849,24 @@ namespace {
 
             std::string statementDecl = bodyRaw.substr(i, nextSemicolon - i + 1);
             const std::string statementTrimmed = trimCopy(statementDecl);
+            {
+                std::string eventKind, eventExpr, eventTrailing;
+                std::string withoutSemicolon = statementTrimmed;
+                if (!withoutSemicolon.empty() && withoutSemicolon.back() == ';') withoutSemicolon.pop_back();
+                if (parseEventHead(withoutSemicolon, eventKind, eventExpr, eventTrailing) &&
+                    eventTrailing.compare(0, 2, "to") == 0 &&
+                    (eventTrailing.size() > 2 && std::isspace(static_cast<unsigned char>(eventTrailing[2])) != 0)) {
+                    EventSpec event;
+                    event.kind = eventKind;
+                    event.expr = eventExpr;
+                    event.body = trimCopy(eventTrailing.substr(2)) + ";";
+                    event.bodySourceLine = lineNumberForOffset(sourceText, bodyStart + i);
+                    outClass.events.push_back(std::move(event));
+                    outClass.usesV7Syntax = true;
+                    i = nextSemicolon + 1;
+                    continue;
+                }
+            }
             const size_t statementParen = findTopLevelChar(statementTrimmed, '(');
             if (statementParen != std::string::npos) {
                 const size_t statementAssign = findTopLevelChar(statementTrimmed, '=');
@@ -3217,7 +3897,9 @@ namespace {
                 return false;
             }
             FieldSpec field;
-            if (parseFieldDecl(statementDecl, field, error)) {
+            // Comments may sit between attributes and the declaration; parse the
+            // comment-stripped text (same layout, string literals intact).
+            if (parseFieldDecl(bodyClean.substr(i, nextSemicolon - i + 1), field, error)) {
                 if (!fieldNames.insert(field.name).second) {
                     error = "Duplicate field name in ModuCPP class: " + field.name;
                     return false;
@@ -3236,7 +3918,8 @@ namespace {
                 break;
             }
         }
-        if (outClass.methods.empty() && trimCopy(outClass.inspectorBlock).empty() && !hasInspectorDrivenField) {
+        if (outClass.methods.empty() && outClass.events.empty() && trimCopy(outClass.inspectorBlock).empty() &&
+            trimCopy(outClass.editorInspectorBlock).empty() && !hasInspectorDrivenField) {
             error = "ModuCPP class has no methods to transpile.";
             return false;
         }
@@ -3289,9 +3972,27 @@ namespace {
         };
 
         auto fieldPersists = [&](const FieldSpec& field) {
+            // [ReadOnly] fields show live runtime values and Timers are runtime state; neither
+            // is serialized.
+            if (field.hasReadOnlyAttribute || field.isTimer) return false;
             return field.visibility == FieldVisibility::Public ||
                 field.hasInspectorMetadata ||
                 clipGridFollowerFieldNames.find(field.name) != clipGridFollowerFieldNames.end();
+        };
+        auto findEnumSpec = [&](const FieldSpec& field) -> const EnumSpec* {
+            if (!field.arrayDimensions.empty() || field.kind != FieldKind::Custom) return nullptr;
+            std::string typeName = trimCopy(field.baseType);
+            const size_t lastDot = typeName.find_last_of(".:");
+            if (lastDot != std::string::npos) typeName = typeName.substr(lastDot + 1);
+            for (const EnumSpec& e : spec.enums) {
+                if (e.name == typeName) return &e;
+            }
+            return nullptr;
+        };
+        // Shown by the automatic inspector: persisted fields unless [Hide], plus [ReadOnly].
+        auto fieldInspectorVisible = [&](const FieldSpec& field) {
+            if (field.hasHideAttribute) return false;
+            return fieldPersists(field) || field.hasReadOnlyAttribute;
         };
 
         std::unordered_set<std::string> listFields;
@@ -3345,7 +4046,9 @@ namespace {
             }
             if (field.visibility == FieldVisibility::Public &&
                 field.kind == FieldKind::Custom &&
-                !fieldUsesSupportedSubScript(field)) {
+                !fieldUsesSupportedSubScript(field) &&
+                !field.isTimer && !field.hasHideAttribute && !field.hasReadOnlyAttribute &&
+                findEnumSpec(field) == nullptr) {
                 customPublicFieldNames.push_back(field.name + " : " + field.rawType);
             }
             if (fieldPersists(field) && fieldUsesSupportedSubScript(field)) {
@@ -3444,15 +4147,26 @@ namespace {
             }
         }
 
-        auto emitAutoInspectorField = [&](size_t fieldIndex, const FieldSpec& field,
-                                        std::unordered_set<std::string>& skippedFieldNames) -> bool {
-            if (!fieldPersists(field) || skippedFieldNames.find(field.name) != skippedFieldNames.end()) {
+        std::function<bool(size_t, const FieldSpec&, std::unordered_set<std::string>&, const std::string&)> emitAutoInspectorFieldImpl;
+        emitAutoInspectorFieldImpl = [&](size_t fieldIndex, const FieldSpec& field,
+                                        std::unordered_set<std::string>& skippedFieldNames,
+                                        const std::string& accessOverride) -> bool {
+            if ((!fieldPersists(field) && accessOverride.empty()) ||
+                skippedFieldNames.find(field.name) != skippedFieldNames.end()) {
                 return true;
             }
 
             const std::string indent = "    ";
-            const std::string fieldAccess = "config." + field.name;
-            const std::string label = inspectorLabelFromFieldName(field.name);
+            const std::string fieldAccess = accessOverride.empty() ? "config." + field.name : accessOverride;
+            // [Label] text is already an escaped literal body; unescape so it is escaped once below.
+            std::string label = inspectorLabelFromFieldName(field.name);
+            if (field.labelText) {
+                label.clear();
+                for (size_t li = 0; li < field.labelText->size(); ++li) {
+                    if ((*field.labelText)[li] == '\\' && li + 1 < field.labelText->size()) ++li;
+                    label.push_back((*field.labelText)[li]);
+                }
+            }
 
             if (field.inspectorHeader.has_value()) {
                 out << indent << "ModuGUI::TextUnformatted(" << *field.inspectorHeader << ");\n";
@@ -3544,13 +4258,21 @@ namespace {
                 }
                 return true;
             }
+            if (field.kind == FieldKind::String && field.assetKind != 0) {
+                static const char* kAssetTypeNames[] = {"Asset", "AudioClip", "Scene", "ModuOBJ"};
+                out << indent << "changed |= ::ModuCPP::DrawAssetRefInput(ctx, \"" << escapeCStringLiteral(label)
+                    << "\", " << fieldAccess << ", " << field.assetKind << ", \"" << kAssetTypeNames[field.assetKind] << "\");\n";
+                return true;
+            }
             if (field.kind == FieldKind::String || field.kind == FieldKind::ObjectRef) {
                 if (field.kind == FieldKind::ObjectRef || field.hasObjectRefAttribute) {
+                    const bool audioSource = toLowerCopy(removeWhitespaceCopy(field.baseType)) == "audiosource";
                     const std::string changedVar = "_moduChangedRef_" + std::to_string(fieldIndex);
                     out << indent << "{\n";
                     out << indent << "    const bool " << changedVar
                         << " = DrawObjectRefInput(ctx, \"" << escapeCStringLiteral(label)
-                        << "\", " << fieldAccess << ");\n";
+                        << "\", " << fieldAccess
+                        << (audioSource ? ", \"AudioSource\", 1" : "") << ");\n";
                     out << indent << "    changed |= " << changedVar << ";\n";
                     out << indent << "    if (" << changedVar << ") {\n";
                     out << indent << "        ctx.SetSetting(\"" << field.name
@@ -3625,6 +4347,77 @@ namespace {
                 return true;
             }
 
+            if (const EnumSpec* enumSpec = findEnumSpec(field)) {
+                out << indent << "{\n";
+                out << indent << "    static const char* const _moduItems[] = {";
+                for (size_t ei = 0; ei < enumSpec->values.size(); ++ei) {
+                    if (ei > 0) out << ", ";
+                    out << "\"" << escapeCStringLiteral(enumSpec->values[ei]) << "\"";
+                }
+                out << "};\n";
+                out << indent << "    int _moduIndex = static_cast<int>(" << fieldAccess << ");\n";
+                out << indent << "    if (ModuGUI::Combo(\"" << escapeCStringLiteral(label) << "\", &_moduIndex, _moduItems, "
+                    << enumSpec->values.size() << ")) {\n";
+                out << indent << "        " << fieldAccess << " = static_cast<" << cachedMapScriptTypeToCpp(field.rawType)
+                    << ">(_moduIndex);\n";
+                if (accessOverride.empty()) {
+                    out << indent << "        ctx.SetSetting(\"" << field.name << "\", std::to_string(_moduIndex));\n";
+                }
+                out << indent << "        changed = true;\n";
+                out << indent << "    }\n";
+                out << indent << "}\n";
+                return true;
+            }
+
+            return true;
+        };
+
+        // Wraps a field widget with the V7 attributes: [ReadOnly] (disabled, edits a copy),
+        // [Min] (clamps what the Inspector writes) and [Tooltip].
+        auto emitAutoInspectorField = [&](size_t fieldIndex, const FieldSpec& field,
+                                        std::unordered_set<std::string>& skippedFieldNames) -> bool {
+            if (field.hasReadOnlyAttribute) {
+                if (field.hasHideAttribute) return true;
+                const std::string source = (fieldPersists(field) ? "config." : "state.") + field.name;
+                out << "    {\n";
+                out << "    auto _moduReadOnly_" << field.name << " = " << source << ";\n";
+                out << "    bool changed = false;\n";
+                out << "    ModuGUI::BeginDisabled();\n";
+                if (!emitAutoInspectorFieldImpl(fieldIndex, field, skippedFieldNames, "_moduReadOnly_" + field.name)) {
+                    return false;
+                }
+                out << "    ModuGUI::EndDisabled();\n";
+                out << "    (void)changed;\n";
+                if (field.tooltipExpr) {
+                    out << "    if (ModuGUI::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ModuGUI::SetTooltip(\"%s\", "
+                        << *field.tooltipExpr << ");\n";
+                }
+                out << "    }\n";
+                return true;
+            }
+            if (!fieldPersists(field)) return true;
+            if (field.minExpr && field.kind != FieldKind::Float && field.kind != FieldKind::Int) {
+                error = "[Min] field '" + field.name + "' must be a float or int.";
+                return false;
+            }
+            if (field.minExpr) {
+                out << "    {\n";
+                out << "    const bool _moduChangedBefore_" << field.name << " = changed;\n";
+                out << "    changed = false;\n";
+            }
+            if (!emitAutoInspectorFieldImpl(fieldIndex, field, skippedFieldNames, std::string())) {
+                return false;
+            }
+            if (field.tooltipExpr) {
+                out << "    if (ModuGUI::IsItemHovered()) ModuGUI::SetTooltip(\"%s\", " << *field.tooltipExpr << ");\n";
+            }
+            if (field.minExpr) {
+                const std::string cppType = field.kind == FieldKind::Int ? "int" : "float";
+                out << "    if (changed && config." << field.name << " < static_cast<" << cppType << ">(" << *field.minExpr
+                    << ")) config." << field.name << " = static_cast<" << cppType << ">(" << *field.minExpr << ");\n";
+                out << "    changed = changed || _moduChangedBefore_" << field.name << ";\n";
+                out << "    }\n";
+            }
             return true;
         };
 
@@ -3823,6 +4616,24 @@ namespace {
             }
         }
         const bool hasInspectorBlock = !trimCopy(spec.inspectorBlock).empty();
+        const bool hasEditorInspectorBlock = !trimCopy(spec.editorInspectorBlock).empty();
+        const bool hasButtonMethods = std::any_of(spec.methods.begin(), spec.methods.end(),
+                                                  [](const MethodSpec& m) { return m.buttonLabel.has_value(); });
+        if (hasEditorInspectorBlock && (hasInspectorBlock || hasInspectorMethod)) {
+            error = "ModuCPP class '" + spec.name +
+                    "' cannot combine Editor Inspector() with inspector { ... } or Script_OnInspector(...).";
+            return {};
+        }
+        // [Button("Label")] methods: drawn after the fields; the method runs on click.
+        auto emitButtonMethods = [&]() {
+            for (const MethodSpec& method : spec.methods) {
+                if (!method.buttonLabel) continue;
+                out << "    if (ModuGUI::Button(" << *method.buttonLabel << ")) {\n";
+                out << "        " << method.name << "();\n";
+                out << "        changed = true;\n";
+                out << "    }\n";
+            }
+        };
         if (hasInspectorMethod && hasInspectorBlock) {
             error = "ModuCPP class '" + spec.name +
                     "' cannot declare both Script_OnInspector(...) and inspector { ... }.";
@@ -4414,6 +5225,13 @@ namespace {
         out << "}\n\n";
         out << "} // namespace " << supportNs << "\n\n";
 
+        auto emitPersistedFieldAlias = [&](const FieldSpec& field) {
+            if (field.isTypedObjectHandle) {
+                out << "    ::ModuCPP::ObjRef " << field.name << "(config." << field.name << ");\n";
+            } else {
+                out << "    auto& " << field.name << " = config." << field.name << ";\n";
+            }
+        };
         auto findPersistedFieldByName = [&](const std::string& fieldName) -> const FieldSpec* {
             for (const FieldSpec& field : spec.fields) {
                 if (fieldPersists(field) && field.name == fieldName) {
@@ -4434,37 +5252,7 @@ namespace {
             out << "\n";
         }
 
-            if (hasInspectorBlock) {
-            out << "extern \"C\" MODULARITY_SCRIPT_EXPORT void Script_OnInspector(ScriptContext& ctx) {\n";
-            out << "    MODU_SCRIPT(ctx);\n";
-            if (!spec.fields.empty()) {
-                out << "    auto& config = ::ModuCPP::Config<" << supportNs << "::" << configType << ">();\n";
-                out << "    " << supportNs << "::BindConfig(ctx, config);\n";
-                for (const FieldSpec& field : spec.fields) {
-                    if (!fieldPersists(field)) continue;
-                    out << "    auto& " << field.name << " = config." << field.name << ";\n";
-                }
-                if (hasTransientFields) {
-                    out << "    auto& state = ::ModuCPP::State<" << supportNs << "::" << stateType << ">();\n";
-                    for (const FieldSpec& field : spec.fields) {
-                        if (fieldPersists(field)) continue;
-                        out << "    auto& " << field.name << " = state." << field.name << ";\n";
-                    }
-                }
-            }
-            std::vector<const FieldSpec*> inspectorSnapshotFields;
-            for (const FieldSpec& field : spec.fields) {
-                if (!fieldPersists(field)) continue;
-                if (field.kind == FieldKind::DialogueLines || fieldLooksLikeDialogueLineArray(field)) {
-                    inspectorSnapshotFields.push_back(&field);
-                }
-            }
-            for (const FieldSpec* field : inspectorSnapshotFields) {
-                out << "    const std::string _moduBefore_" << field->name
-                    << " = DialoguePort::SerializeDialogueLines(config." << field->name << ");\n";
-            }
-            out << "    bool changed = false;\n";
-
+        // Inspector DSL emitters, shared by inspector { ... } and Editor Inspector() { ... }.
             int inspectorTempCounter = 0;
             bool hasExplicitInspectorSave = false;
             std::unordered_set<std::string> autoFieldsSkipped;
@@ -4754,7 +5542,7 @@ namespace {
                                 break;
                             }
                         }
-                        if (!field || !fieldPersists(*field)) {
+                        if (!field || !(fieldPersists(*field) || field->hasReadOnlyAttribute)) {
                             error = "inspector AutoFields references unknown field: " + fieldName;
                             return false;
                         }
@@ -5015,6 +5803,39 @@ namespace {
                         continue;
                     }
 
+                    if (callName == "Button") {
+                        // Button("Label") to Action();  binds the action; it is not called here.
+                        if (args.size() != 1) {
+                            error = "inspector Button(label) to Action(); expects exactly one label argument.";
+                            return false;
+                        }
+                        if (scopeText.compare(i, 2, "to") != 0 ||
+                            (i + 2 < scopeText.size() && isIdentifierChar(scopeText[i + 2]))) {
+                            error = "inspector Button(" + trimCopy(args[0]) + ") needs an action: Button(label) to Action();";
+                            return false;
+                        }
+                        size_t actionEnd = i + 2;
+                        int depth = 0;
+                        while (actionEnd < scopeText.size()) {
+                            const char ch = scopeText[actionEnd];
+                            if (ch == '(' || ch == '{' || ch == '[') ++depth;
+                            else if (ch == ')' || ch == '}' || ch == ']') --depth;
+                            else if (ch == ';' && depth == 0) break;
+                            ++actionEnd;
+                        }
+                        if (actionEnd >= scopeText.size()) {
+                            error = "Missing ';' after inspector Button action.";
+                            return false;
+                        }
+                        const std::string action = trimCopy(scopeText.substr(i + 2, actionEnd - i - 2));
+                        out << indent << "if (ModuGUI::Button(" << trimCopy(args[0]) << ")) {\n";
+                        out << indent << "    " << action << ";\n";
+                        out << indent << "    changed = true;\n";
+                        out << indent << "}\n";
+                        i = actionEnd + 1;
+                        continue;
+                    }
+
                     if (i >= scopeText.size() || scopeText[i] != ';') {
                         error = "Missing ';' after inspector statement: " + callName;
                         return false;
@@ -5028,10 +5849,42 @@ namespace {
                 return true;
             };
 
+            if (hasInspectorBlock) {
+            out << "extern \"C\" MODULARITY_SCRIPT_EXPORT void Script_OnInspector(ScriptContext& ctx) {\n";
+            out << "    MODU_SCRIPT(ctx);\n";
+            if (!spec.fields.empty()) {
+                out << "    auto& config = ::ModuCPP::Config<" << supportNs << "::" << configType << ">();\n";
+                out << "    " << supportNs << "::BindConfig(ctx, config);\n";
+                for (const FieldSpec& field : spec.fields) {
+                    if (!fieldPersists(field)) continue;
+                    out << "    auto& " << field.name << " = config." << field.name << ";\n";
+                }
+                if (hasTransientFields) {
+                    out << "    auto& state = ::ModuCPP::State<" << supportNs << "::" << stateType << ">();\n";
+                    for (const FieldSpec& field : spec.fields) {
+                        if (fieldPersists(field)) continue;
+                        out << "    auto& " << field.name << " = state." << field.name << ";\n";
+                    }
+                }
+            }
+            std::vector<const FieldSpec*> inspectorSnapshotFields;
+            for (const FieldSpec& field : spec.fields) {
+                if (!fieldPersists(field)) continue;
+                if (field.kind == FieldKind::DialogueLines || fieldLooksLikeDialogueLineArray(field)) {
+                    inspectorSnapshotFields.push_back(&field);
+                }
+            }
+            for (const FieldSpec* field : inspectorSnapshotFields) {
+                out << "    const std::string _moduBefore_" << field->name
+                    << " = DialoguePort::SerializeDialogueLines(config." << field->name << ");\n";
+            }
+            out << "    bool changed = false;\n";
+
             const std::string inspectorDsl = stripCommentsPreserveLayout(spec.inspectorBlock);
             if (!emitInspectorScope(inspectorDsl, "    ", false)) {
                 return {};
             }
+            emitButtonMethods();
 
             for (const FieldSpec* field : inspectorSnapshotFields) {
                 out << "    {\n";
@@ -5050,15 +5903,40 @@ namespace {
                 out << "    }\n";
             }
             out << "}\n\n";
-        } else if (hasAutoInspectorFields && !hasInspectorMethod) {
+        } else if ((hasAutoInspectorFields || hasButtonMethods || hasEditorInspectorBlock) && !hasInspectorMethod) {
             out << "extern \"C\" MODULARITY_SCRIPT_EXPORT void Script_OnInspector(ScriptContext& ctx) {\n";
             out << "    MODU_SCRIPT(ctx);\n";
             out << "    auto& config = ::ModuCPP::Config<" << supportNs << "::" << configType << ">();\n";
             out << "    " << supportNs << "::BindConfig(ctx, config);\n";
+            out << "    (void)config;\n";
+            if (hasTransientFields) {
+                out << "    auto& state = ::ModuCPP::State<" << supportNs << "::" << stateType << ">();\n";
+                out << "    (void)state;\n";
+            }
             out << "    bool changed = false;\n";
             std::unordered_set<std::string> skippedInspectorFields;
+            bool tabBarOpen = false;
+            bool tabItemOpen = false;
             for (size_t fieldIndex = 0; fieldIndex < spec.fields.size(); ++fieldIndex) {
-                if (!emitAutoInspectorField(fieldIndex, spec.fields[fieldIndex], skippedInspectorFields)) {
+                const FieldSpec& field = spec.fields[fieldIndex];
+                if (field.tabName) {
+                    // [Tab("Name")] starts a tab holding this and the following fields.
+                    if (tabItemOpen) out << "    ModuGUI::EndTabItem();\n    }\n";
+                    if (!tabBarOpen) out << "    const bool _moduTabBar = ModuGUI::BeginTabBar(\"##ModuCPPFieldTabs\");\n";
+                    tabBarOpen = true;
+                    out << "    if (_moduTabBar && ModuGUI::BeginTabItem(" << *field.tabName << ")) {\n";
+                    tabItemOpen = true;
+                }
+                if (!fieldInspectorVisible(field)) continue;
+                if (!emitAutoInspectorField(fieldIndex, field, skippedInspectorFields)) {
+                    return {};
+                }
+            }
+            if (tabItemOpen) out << "    ModuGUI::EndTabItem();\n    }\n";
+            if (tabBarOpen) out << "    if (_moduTabBar) ModuGUI::EndTabBar();\n";
+            emitButtonMethods();
+            if (hasEditorInspectorBlock) {
+                if (!emitInspectorScope(stripCommentsPreserveLayout(spec.editorInspectorBlock), "    ", false)) {
                     return {};
                 }
             }
@@ -5078,30 +5956,73 @@ namespace {
         }
         out << "\n";
 
+        // Typed SceneObj/AudioSource fields are ObjRef handles inside methods; legacy
+        // [ObjectRef] string fields stay plain strings.
+        std::unordered_set<std::string> typedHandleFields;
+        std::unordered_set<std::string> fieldNames;
+        for (const FieldSpec& field : spec.fields) {
+            fieldNames.insert(field.name);
+            if (field.isTypedObjectHandle && fieldPersists(field)) typedHandleFields.insert(field.name);
+        }
+        std::unordered_set<std::string> legacyObjectRefFields;
+        for (const std::string& name : objectRefFields) {
+            if (typedHandleFields.count(name) == 0) legacyObjectRefFields.insert(name);
+        }
+
         for (const MethodSpec& method : spec.methods) {
-            const std::string preLoweredBody = lowerEachInSyntax(method.body);
+            std::string v7Body = lowerV7BodySyntax(method.body, fieldNames, error);
+            if (!error.empty()) {
+                error = "In method '" + method.name + "': " + error;
+                return {};
+            }
+            const std::string preLoweredBody = lowerEachInSyntax(v7Body);
             std::string rewrittenBody = cachedRewriteSurfaceSyntax(preLoweredBody);
             // Narrow rewrite for known [ObjectRef] field truthiness + UI access.
             // Runs before transformEachSyntax so the each-loop pass sees the same body.
-            rewrittenBody = transformObjectRefAccess(rewrittenBody, objectRefFields);
+            rewrittenBody = transformObjectRefAccess(rewrittenBody, objectRefFields, typedHandleFields);
             rewrittenBody = transformSpriteAssignment(rewrittenBody, objectRefFields);
+            for (const std::string& name : fieldNames) {
+                if (name.empty() || !std::isupper(static_cast<unsigned char>(name[0]))) continue;
+                if (rewrittenBody.find(name + "::") == std::string::npos) continue;
+                // `Player.Rigidbody` is member access on a field, not a namespace.
+                replaceRegexAll(rewrittenBody, std::regex("(^|[^:.A-Za-z0-9_])" + name + "::"), "$1" + name + ".");
+            }
+            rewrittenBody = transformEachV7Syntax(rewrittenBody, error);
+            if (!error.empty()) {
+                error = "In method '" + method.name + "': " + error;
+                return {};
+            }
             std::string transformedBody = transformEachSyntax(rewrittenBody, listFields, supportNs,
                                                             method.hasContext, error);
             if (!error.empty()) {
                 return {};
             }
+            (void)legacyObjectRefFields;
+
+            // Editor-only scripts keep every entry point but compile the bodies out of
+            // runtime-only (player) builds.
+            const bool editorGuard = spec.editorOnly || method.editorOnly;
+            auto closeEditorGuard = [&]() {
+                if (!editorGuard) return;
+                out << "#else\n";
+                if (!isVoidReturnType(method.returnType)) out << "    return {};\n";
+                out << "#endif\n";
+            };
 
             if (method.isStatic) out << "static ";
             out << method.returnType << " " << method.name << "(" << method.transpiledParams << ") {\n";
+            if (editorGuard) out << "#if MODU_EDITOR\n";
             if (method.isCalc) {
                 emitSourceLineDirective(method.bodySourceLine);
                 out << transformedBody << "\n";
                 emitGeneratedLineDirective();
+                closeEditorGuard();
                 out << "}\n\n";
                 continue;
             }
             if (method.isStatic) {
                 out << transformedBody << "\n";
+                closeEditorGuard();
                 out << "}\n\n";
                 continue;
             }
@@ -5127,7 +6048,7 @@ namespace {
                         out << "    " << supportNs << "::BindConfig(ctx, config);\n";
                         for (const FieldSpec& field : spec.fields) {
                             if (!fieldPersists(field)) continue;
-                            out << "    auto& " << field.name << " = config." << field.name << ";\n";
+                            emitPersistedFieldAlias(field);
                         }
                         if (hasTransientFields) {
                             out << "    auto& state = ::ModuCPP::State<" << supportNs << "::" << stateType << ">();\n";
@@ -5155,7 +6076,7 @@ namespace {
                     out << "    " << supportNs << "::BindConfig(ctx, config);\n";
                     for (const FieldSpec& field : spec.fields) {
                         if (!fieldPersists(field)) continue;
-                        out << "    auto& " << field.name << " = config." << field.name << ";\n";
+                        emitPersistedFieldAlias(field);
                     }
                     if (hasTransientFields) {
                         out << "    auto& state = ::ModuCPP::State<" << supportNs << "::" << stateType << ">();\n";
@@ -5169,7 +6090,17 @@ namespace {
             // Wrap the user body in a nested scope when parameters were auto-injected
             // (e.g. 'float dt') so that re-declarations in the body (e.g. 'float dt = time.deltaTime')
             // don't shadow the injected parameters and cause a compile error.
-            const bool needsBodyScope = method.autoInjectedContext || method.autoInjectedDeltaTime;
+            // `dt` works in every method: helpers without a dt parameter read the current
+            // frame delta (set by the lifecycle call that is running).
+            bool injectsFrameDelta = false;
+            if (!method.hasDeltaTimeParam) {
+                static const std::regex dtWord(R"(\bdt\b)");
+                if (std::regex_search(maskLiteralsAndComments(transformedBody), dtWord)) {
+                    out << "    const float dt = ::ModuCPP::detail::gFrameDeltaTime;\n";
+                    injectsFrameDelta = true;
+                }
+            }
+            const bool needsBodyScope = method.autoInjectedContext || method.autoInjectedDeltaTime || injectsFrameDelta;
             emitSourceLineDirective(method.bodySourceLine);
             if (needsBodyScope) {
                 out << "    {\n" << transformedBody << "\n    }\n";
@@ -5177,6 +6108,7 @@ namespace {
                 out << transformedBody << "\n";
             }
             emitGeneratedLineDirective();
+            closeEditorGuard();
             out << "}\n\n";
         }
 
@@ -5209,6 +6141,217 @@ namespace {
         }
 
         return out.str();
+    }
+
+    // ---------------------------------------------------------------------------------
+    // V7 class-level lowering: runs after parseClass, before either backend.
+    //   * `(a, b, c)` field initializers -> glm::vecN(...)
+    //   * Timer fields are ticked by a generated TickUpdate before the user's TickUpdate
+    //   * When/While/Until/After/Every blocks become a dispatcher that runs once per tick
+    //     after TickUpdate, in declaration order, registered once after Begin
+    //   * SoundSets.ChooseForTag(tag) gets a generated chooser over the [SoundSet] fields
+    // ---------------------------------------------------------------------------------
+    bool addSyntheticField(ClassSpec& spec, const std::string& declaration, std::string& error) {
+        FieldSpec field;
+        if (!parseFieldDecl(declaration, field, error)) return false;
+        spec.fields.push_back(std::move(field));
+        return true;
+    }
+
+    bool addSyntheticMethod(ClassSpec& spec, const std::string& signature, const std::string& body, std::string& error) {
+        MethodSpec method;
+        if (!parseMethodDecl(signature, body, 0, method, error)) {
+            error = "internal V7 lowering error (" + signature + "): " + error;
+            return false;
+        }
+        spec.methods.push_back(std::move(method));
+        return true;
+    }
+
+    MethodSpec* findMethodSpec(ClassSpec& spec, const std::string& name) {
+        for (MethodSpec& method : spec.methods) {
+            if (method.name == name) return &method;
+        }
+        return nullptr;
+    }
+
+    std::string sourceLineDirective(const fs::path& sourcePath, int line) {
+        if (line <= 0) return {};
+        return "\n#line " + std::to_string(line) + " \"" +
+            escapeCStringLiteral(sourcePath.lexically_normal().generic_string()) + "\"\n";
+    }
+
+    bool applyV7Lowering(const fs::path& sourcePath, ClassSpec& spec, std::string& error) {
+        std::vector<std::string> timerFields;
+        for (FieldSpec& field : spec.fields) {
+            if (field.usesV7Attributes || field.isTimer) spec.usesV7Syntax = true;
+            if (field.isTimer) timerFields.push_back(field.name);
+            const std::string init = trimCopy(field.initializer);
+            if (!init.empty() && init.front() == '(') {
+                const size_t close = findMatchingParen(init, 0);
+                if (close == init.size() - 1) {
+                    const std::vector<std::string> items = splitTopLevel(init.substr(1, close - 1), ',');
+                    if (items.size() >= 2 && items.size() <= 4) {
+                        field.initializer = "glm::vec" + std::to_string(items.size()) + init;
+                        spec.usesV7Syntax = true;
+                    }
+                }
+            }
+        }
+        for (const MethodSpec& method : spec.methods) {
+            if (method.buttonLabel) spec.usesV7Syntax = true;
+        }
+        if (spec.editorOnly) spec.usesV7Syntax = true;
+
+        // [FallbackSoundSet(x)] must name another [SoundSet] field.
+        auto findSoundSet = [&](const std::string& name) -> const FieldSpec* {
+            for (const FieldSpec& field : spec.fields) {
+                if (field.name == name && field.soundSetLabel) return &field;
+            }
+            return nullptr;
+        };
+        for (const FieldSpec& field : spec.fields) {
+            if ((field.fallbackSoundSet || field.isDefaultSoundSet) && !field.soundSetLabel) {
+                error = "[FallbackSoundSet]/[DefaultSoundSet] on '" + field.name + "' require [SoundSet(...)].";
+                return false;
+            }
+            if (field.fallbackSoundSet && !findSoundSet(*field.fallbackSoundSet)) {
+                error = "[FallbackSoundSet(" + *field.fallbackSoundSet + ")] on '" + field.name +
+                        "' does not name a [SoundSet] field.";
+                return false;
+            }
+        }
+
+        bool usesChooseForTag = false;
+        for (const MethodSpec& method : spec.methods) {
+            if (method.body.find("ChooseForTag") != std::string::npos) usesChooseForTag = true;
+        }
+        for (const EventSpec& event : spec.events) {
+            if (event.body.find("ChooseForTag") != std::string::npos) usesChooseForTag = true;
+        }
+        if (usesChooseForTag) {
+            auto chooseWithFallback = [&](const FieldSpec& field) {
+                // Follows the fallback chain once per set (cycles stop at a repeat).
+                std::string code = "{ std::string _moduClip = ::ModuCPP::ChooseNonEmpty(" + field.name + ");";
+                std::unordered_set<std::string> seen{field.name};
+                const FieldSpec* current = &field;
+                while (current->fallbackSoundSet && seen.insert(*current->fallbackSoundSet).second) {
+                    current = findSoundSet(*current->fallbackSoundSet);
+                    if (!current) break;
+                    code += " if (_moduClip.empty()) _moduClip = ::ModuCPP::ChooseNonEmpty(" + current->name + ");";
+                }
+                return code + " return _moduClip; }";
+            };
+            std::string body;
+            const FieldSpec* defaultSet = nullptr;
+            bool anySet = false;
+            for (const FieldSpec& field : spec.fields) {
+                if (!field.soundSetLabel) continue;
+                anySet = true;
+                if (field.isDefaultSoundSet) {
+                    if (defaultSet) {
+                        error = "Only one [DefaultSoundSet] is allowed (" + defaultSet->name + ", " + field.name + ").";
+                        return false;
+                    }
+                    defaultSet = &field;
+                    continue;
+                }
+                const std::vector<std::string> tags = field.soundSetTags.empty()
+                    ? std::vector<std::string>{*field.soundSetLabel} : field.soundSetTags;
+                std::string condition;
+                for (size_t t = 0; t < tags.size(); ++t) {
+                    if (t > 0) condition += " || ";
+                    condition += "tag == " + tags[t];
+                }
+                body += "if (" + condition + ") " + chooseWithFallback(field) + "\n";
+            }
+            if (!anySet) {
+                error = "SoundSets.ChooseForTag needs at least one [SoundSet(...)] field.";
+                return false;
+            }
+            body += defaultSet ? chooseWithFallback(*defaultSet) + "\n" : "return std::string();\n";
+            if (!addSyntheticMethod(spec, "std::string _moduChooseSoundForTag(std::string tag)", body, error)) return false;
+        }
+
+        if (timerFields.empty() && spec.events.empty()) return true;
+        spec.usesV7Syntax = true;
+
+        if (!spec.events.empty()) {
+            if (!addSyntheticField(spec, "private bool _moduEvRegistered = false;", error)) return false;
+            std::string registerBody = "_moduEvRegistered = true;\n";
+            std::string dispatchBody = "if (!_moduEvRegistered) _moduRegisterEvents(ctx);\n";
+            for (size_t index = 0; index < spec.events.size(); ++index) {
+                const EventSpec& event = spec.events[index];
+                const std::string n = std::to_string(index);
+                const std::string action = "[&]() {" + sourceLineDirective(sourcePath, event.bodySourceLine) +
+                    event.body + "\n}();\n";
+                const std::string expr = "(" + event.expr + ")";
+                if (event.kind == "After") {
+                    if (!addSyntheticField(spec, "private float _moduEvLeft" + n + " = 0.0f;", error) ||
+                        !addSyntheticField(spec, "private bool _moduEvDone" + n + " = false;", error)) return false;
+                    registerBody += "_moduEvLeft" + n + " = static_cast<float>" + expr + ";\n"
+                        "if (_moduEvLeft" + n + " < 0.0f) _moduEvLeft" + n + " = 0.0f;\n"
+                        "_moduEvDone" + n + " = false;\n";
+                    dispatchBody += "if (!_moduEvDone" + n + ") {\n"
+                        "    _moduEvLeft" + n + " -= dt;\n"
+                        "    if (_moduEvLeft" + n + " <= 0.0f) {\n"
+                        "        _moduEvDone" + n + " = true;\n        " + action +
+                        "    }\n}\n";
+                } else if (event.kind == "Every") {
+                    if (!addSyntheticField(spec, "private float _moduEvInterval" + n + " = 0.0f;", error) ||
+                        !addSyntheticField(spec, "private float _moduEvAcc" + n + " = 0.0f;", error)) return false;
+                    registerBody += "_moduEvInterval" + n + " = static_cast<float>" + expr + ";\n"
+                        "_moduEvAcc" + n + " = 0.0f;\n"
+                        "if (_moduEvInterval" + n + " <= 0.0f) ::ModuCPP::AddLog(\"" + escapeCStringLiteral(spec.name) +
+                        ": Every(" + escapeCStringLiteral(event.expr) + ") needs a positive interval; it will not run.\", "
+                        "::ModuCPP::Type::Error);\n";
+                    // Missed intervals coalesce into one run per tick.
+                    dispatchBody += "if (_moduEvInterval" + n + " > 0.0f) {\n"
+                        "    _moduEvAcc" + n + " += dt;\n"
+                        "    if (_moduEvAcc" + n + " >= _moduEvInterval" + n + ") {\n"
+                        "        _moduEvAcc" + n + " = std::fmod(_moduEvAcc" + n + ", _moduEvInterval" + n + ");\n        " +
+                        action + "    }\n}\n";
+                } else if (event.kind == "When") {
+                    if (!addSyntheticField(spec, "private bool _moduEvPrev" + n + " = false;", error)) return false;
+                    registerBody += "_moduEvPrev" + n + " = false;\n";
+                    dispatchBody += "{\n    const bool _moduNow = static_cast<bool>" + expr + ";\n"
+                        "    const bool _moduRose = _moduNow && !_moduEvPrev" + n + ";\n"
+                        "    _moduEvPrev" + n + " = _moduNow;\n"
+                        "    if (_moduRose) " + action + "}\n";
+                } else if (event.kind == "While") {
+                    dispatchBody += "if (static_cast<bool>" + expr + ") " + action;
+                } else if (event.kind == "Until") {
+                    if (!addSyntheticField(spec, "private bool _moduEvDone" + n + " = false;", error)) return false;
+                    registerBody += "_moduEvDone" + n + " = false;\n";
+                    dispatchBody += "if (!_moduEvDone" + n + ") {\n"
+                        "    if (static_cast<bool>" + expr + ") _moduEvDone" + n + " = true;\n"
+                        "    else " + action + "}\n";
+                }
+            }
+            if (!addSyntheticMethod(spec, "void _moduRegisterEvents(ScriptContext& ctx)", registerBody, error) ||
+                !addSyntheticMethod(spec, "void _moduDispatchEvents(ScriptContext& ctx, float dt)", dispatchBody, error)) {
+                return false;
+            }
+
+            // Begin -> user Begin, then register.
+            std::string beginBody;
+            if (MethodSpec* userBegin = findMethodSpec(spec, "Begin")) {
+                userBegin->name = "_moduUserBegin";
+                beginBody += "_moduUserBegin(ctx, dt);\n";
+            }
+            beginBody += "_moduRegisterEvents(ctx);\n";
+            if (!addSyntheticMethod(spec, "void Begin()", beginBody, error)) return false;
+        }
+
+        // TickUpdate -> timers, user TickUpdate, event dispatch.
+        std::string tickBody;
+        for (const std::string& timer : timerFields) tickBody += timer + ".Tick(dt);\n";
+        if (MethodSpec* userTick = findMethodSpec(spec, "TickUpdate")) {
+            userTick->name = "_moduUserTickUpdate";
+            tickBody += "_moduUserTickUpdate(ctx, dt);\n";
+        }
+        if (!spec.events.empty()) tickBody += "_moduDispatchEvents(ctx, dt);\n";
+        return addSyntheticMethod(spec, "void TickUpdate()", tickBody, error);
     }
 
     bool cBackendDisabledByEnv() {
@@ -5965,6 +7108,13 @@ namespace {
     }
 
     bool generateTranspiledCSource(const fs::path& sourcePath, const ClassSpec& spec, std::string& outSource, std::string& reason) {
+        if (spec.usesV7Syntax) { reason = "V7 syntax (events, Timer, inspector attributes or editor-only)"; return false; }
+        for (const FieldSpec& field : spec.fields) {
+            if (field.isTypedObjectHandle && toLowerCopy(removeWhitespaceCopy(field.baseType)) == "audiosource") {
+                reason = "AudioSource field '" + field.name + "'";
+                return false;
+            }
+        }
         if (!spec.subScripts.empty()) { reason = "sub-script structs"; return false; }
         if (!trimCopy(spec.inspectorBlock).empty()) { reason = "custom inspector block"; return false; }
         if (!spec.usingDirectives.empty()) { reason = "using directives"; return false; }
@@ -6390,6 +7540,9 @@ bool ModuCPPTranspiler::transpile(const fs::path& sourcePath, const std::string&
 
     ClassSpec parsed;
     if (!parseClass(normalizedSource, parsed, error)) {
+        return false;
+    }
+    if (!applyV7Lowering(sourcePath, parsed, error)) {
         return false;
     }
 

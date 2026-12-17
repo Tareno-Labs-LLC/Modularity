@@ -123,6 +123,7 @@ struct SessionConfig {
     int sendRateHz = 20;
     int serializationRateHz = 10;
     int maxOutboundBytesPerSecond = 0;
+    bool despawnObjectsOnOwnerLeave = true; // Almost forgot this one, no wonder it kept breaking LMFAO.
 };
 
 enum class SyncMode {

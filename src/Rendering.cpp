@@ -1121,8 +1121,11 @@ const std::vector<float>* GetObjectTriangleVertexStream(const SceneObject& obj) 
     return stream;
 }
 
+float gModuWorldFarPlane = 0.0f;
+
 glm::mat4 BuildCameraProjection(const Camera& camera, int width, int height,
                                 float fovDeg, float nearPlane, float farPlane) {
+    if (!camera.orthographic) farPlane = std::max(farPlane, gModuWorldFarPlane);
     const float safeWidth = static_cast<float>(std::max(1, width));
     const float safeHeight = static_cast<float>(std::max(1, height));
     const float aspect = safeWidth / safeHeight;
@@ -1923,6 +1926,7 @@ struct Renderer::InstancerState {
     bool shadowSignatureValid = true;
     bool warnedUnsupported = false;
 
+    const std::vector<SceneObject>* streamed = nullptr;   // World::Streamer tiles that carry vegetation instancers
     bool anyInstancer(const std::vector<SceneObject>& objects) const;
     Cache* ensureCache(Renderer& renderer, const std::vector<SceneObject>& objects,
                        const SceneObject& object);
@@ -2088,7 +2092,7 @@ struct Renderer::InstanceState {
             }
             if (!item.obj || !item.mesh || item.multiDrawBatch>=0 || !item.sortOpaque ||
                 item.isUiCanvas3D || item.mesh->isDynamic() || item.mesh->usesBones() ||
-                item.obj->hasSkeletalAnimation || item.obj->faceCamera ||
+                item.obj->hasSkeletalAnimation || item.obj->faceCamera || item.obj->spawnFx.active ||
                 item.obj->renderType==RenderType::Sprite || item.obj->renderType==RenderType::Mirror ||
                 item.obj->runtimeHasAlbedoTextureOverride || !item.projectModel) continue;
             const auto& profile=GetMaterialShaderProfile(item.projectModel);
@@ -2350,10 +2354,28 @@ size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<Sc
     batches.clear();
     if (signature) *signature = 0;
     if (shadow) shadowSignatureValid = true;
-    for (size_t objectIndex = 0; objectIndex < objects.size(); ++objectIndex) {
-        const SceneObject& object = objects[objectIndex];
+    const size_t sceneCount = objects.size();
+    const size_t totalCount = sceneCount + (streamed ? streamed->size() : 0);
+    // Largest draw distance of any prototype of a streamed tile (tile-level early-out below).
+    for (size_t objectIndex = 0; objectIndex < totalCount; ++objectIndex) {
+        const bool isStreamed = objectIndex >= sceneCount;
+        const SceneObject& object = isStreamed ? (*streamed)[objectIndex - sceneCount] : objects[objectIndex];
         if (!object.hasInstancer || !object.instancer.enabled || object.instancer.instanceCount() == 0) continue;
         if (!IsObjectEnabledInHierarchy(object)) continue;
+        if (isStreamed) {
+            // Whole-tile rejection before any per-instance work: outside the view frustum, or farther than every
+            // prototype can be drawn.
+            float maxDraw = 0.0f;
+            for (const InstancerPrototype& proto : object.instancer.prototypes)
+                maxDraw = std::max(maxDraw, shadow ? std::max(proto.shadowDistance, 0.0f) : (proto.maxDrawDistance > 0.0f ? proto.maxDrawDistance : 1.0e9f));
+            const glm::vec3 tileCenter = object.position + glm::vec3(0.0f, 20.0f, 0.0f);
+            const float tileRadius = 256.0f * 0.7072f + 60.0f;
+            const glm::vec3 toCam = tileCenter - cameraPosition;
+            if (std::sqrt(glm::dot(toCam, toCam)) - tileRadius > maxDraw) continue;
+            if (!RenderOpt::SphereInsidePlanes(planes, tileCenter, tileRadius)) {
+                if (!(shadow && shadow->sphere)) continue;
+            }
+        }
         if (!shadow && cullingMask != 0xFFFFFFFFu &&
             (cullingMask & (1u << (static_cast<uint32_t>(object.layer) & 31u))) == 0u) continue;
         Cache* cache = ensureCache(renderer, objects, object);
@@ -2382,6 +2404,13 @@ size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<Sc
             const glm::vec3 toCamera = center - cameraPosition;
             const float distance = std::sqrt(glm::dot(toCamera, toCamera));
             if (proto.maxDrawDistance > 0.0f && distance - bound.w > proto.maxDrawDistance) continue;
+            if (isStreamed && list[i].tint != 255 && renderer.billboardParams.enabled) {
+                // Streamed mesh trees thin out by rank between the full and end distances; the impostor layer
+                // (billboard_vert.glsl) draws exactly the trees dropped here.
+                const float full = renderer.billboardParams.meshFullDistance, end = renderer.billboardParams.meshEndDistance;
+                const float keep = std::min(1.0f, std::max(0.0f, 1.0f - (distance - full) / std::max(end - full, 1.0f)));
+                if (static_cast<float>(list[i].tint) / 254.0f > keep) continue;
+            }
             if (shadow) {
                 if (proto.shadowDistance > 0.0f && distance - bound.w > proto.shadowDistance) continue;
                 if (shadow->sphere) {
@@ -7114,6 +7143,7 @@ void Renderer::renderSceneView(const Camera& camera, const std::vector<SceneObje
 }
 
 void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox) {
+    farPlane = std::max(farPlane, worldFarPlane);
     Camera camera = inputCamera;
     const bool stereoPass = stereoState && stereoState->rendering && !reflectionCapturePass;
     if (!defaultShader || width <= 0 || height <= 0) return;
@@ -7800,9 +7830,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 for (const SceneObject& candidate : sceneObjects) {
                     if (candidate.hasInstancer) { anyInstancerObject = true; break; }
                 }
+                if (!anyInstancerObject && streamedTerrain) {
+                    for (const SceneObject& candidate : *streamedTerrain) {
+                        if (candidate.hasInstancer && candidate.instancer.instanceCount() > 0) { anyInstancerObject = true; break; }
+                    }
+                }
                 if (!anyInstancerObject) return 0;
                 instancerState = std::make_unique<InstancerState>();
             }
+            instancerState->streamed = streamedTerrain;
             InstancerState::ShadowQuery query;
             query.sphere = sphere;
             query.sphereCenter = sphereCenter;
@@ -7904,13 +7940,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                                                     const glm::vec3& sphereCenter, float sphereRadius,
                                                     uint64_t* signature) -> size_t {
             if (!terrainState) {
-                bool anyTerrainObject = false;
+                bool anyTerrainObject = streamedTerrain && !streamedTerrain->empty();
                 for (const SceneObject& candidate : sceneObjects) {
+                    if (anyTerrainObject) break;
                     if (candidate.hasTerrain) { anyTerrainObject = true; break; }
                 }
                 if (!anyTerrainObject) return 0;
                 terrainState = std::make_unique<TerrainState>();
             }
+            terrainState->streamed = streamedTerrain;
             TerrainState::ShadowQuery query;
             query.sphere = sphere;
             query.sphereCenter = sphereCenter;
@@ -8814,10 +8852,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         for (const SceneObject& candidate : sceneObjects) {
             if (candidate.hasInstancer) { anyInstancerObject = true; break; }
         }
+        if (!anyInstancerObject && streamedTerrain) {
+            for (const SceneObject& candidate : *streamedTerrain) {
+                if (candidate.hasInstancer && candidate.instancer.instanceCount() > 0) { anyInstancerObject = true; break; }
+            }
+        }
         if (texelSplatPass == TexelSplatPass::Sprites) anyInstancerObject = false;
         if (anyInstancerObject) {
             MODU_PROFILE_SCOPE("Renderer::InstancerGather", ProfilerSampleCategory::RenderDetail);
             if (!instancerState) instancerState = std::make_unique<InstancerState>();
+            instancerState->streamed = streamedTerrain;
             instancerState->gather(*this, sceneObjects, camera.position, frustum.planes, camera.cullingMask,
                                    nullptr, instancerState->viewPool, instancerState->viewBatches, nullptr);
             const size_t appended = instancerState->appendItems(*this, sceneObjects, view, camera.position, drawItems);
@@ -8830,14 +8874,17 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
     // Terrain components: cull + LOD their chunks for this view and add one leader item each.
     {
-        bool anyTerrainObject = false;
+        bool anyTerrainObject = streamedTerrain && !streamedTerrain->empty();
         for (const SceneObject& candidate : sceneObjects) {
+            if (anyTerrainObject) break;
             if (candidate.hasTerrain) { anyTerrainObject = true; break; }
         }
+        if (oceanParams.enabled) anyTerrainObject = true;
         if (texelSplatPass == TexelSplatPass::Sprites) anyTerrainObject = false;
         if (anyTerrainObject) {
             MODU_PROFILE_SCOPE("Renderer::TerrainGather", ProfilerSampleCategory::RenderDetail);
             if (!terrainState) terrainState = std::make_unique<TerrainState>();
+            terrainState->streamed = streamedTerrain;
             terrainState->gather(*this, sceneObjects, camera.position, frustum.planes, camera.cullingMask,
                                  nullptr, terrainState->viewPool, terrainState->viewBatches, nullptr);
             terrainState->viewPlanes = frustum.planes;
@@ -8850,6 +8897,19 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             terrainState->prepareVegetation(sceneObjects, terrainState->viewBatches);
             glActiveTexture(GL_TEXTURE0);
             terrainState->appendVegetationItems(sceneObjects, view, camera.position, !reflectionCapturePass, drawItems);
+            terrainState->billboards = billboardParams;
+            if (billboardParams.enabled && !reflectionCapturePass) {
+                terrainState->prepareBillboards(sceneObjects, terrainState->viewBatches);
+                glActiveTexture(GL_TEXTURE0);
+                terrainState->appendBillboardItems(sceneObjects, view, camera.position, drawItems);
+            }
+            terrainState->ocean = oceanParams;
+            if (oceanParams.enabled && !reflectionCapturePass && (streamedTerrain || !sceneObjects.empty())) {
+                terrainState->prepareOcean();
+                glActiveTexture(GL_TEXTURE0);
+                const SceneObject& anyObject = (streamedTerrain && !streamedTerrain->empty()) ? (*streamedTerrain)[0] : sceneObjects.front();
+                terrainState->appendOceanItem(anyObject, view, camera.position, drawItems);
+            }
         } else if (terrainState) {
             terrainState->viewBatches.clear();
             terrainState->viewPool.clear();
@@ -9081,7 +9141,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         // Terrain, grass, water and instancer parts are not in the pre-pass;
                         // their pixels miss the upsample and trace for themselves.
                         if (item.instancerBatch >= 0 || item.terrainBatch >= 0 || item.grassBatch >= 0 ||
-                            item.waterBatch >= 0) continue;
+                            item.waterBatch >= 0 || item.oceanItem || item.billboardBatch >= 0) continue;
                         if (item.multiDrawBatch >= 0 && optState) {
                             const auto& md = optState->multiDraw;
                             const auto& batch = md.batches[static_cast<size_t>(item.multiDrawBatch)];
@@ -9207,6 +9267,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         float reflectionFadeStart = -1.0f;
         float reflectionFadeEnd = -1.0f;
         bool fogEnabled = false;
+        // Spawn / despawn effect uniform state (-1 = unknown).
+        int fxActive = -1;
         int fogMode = -1;
         glm::vec3 fogColor{0.0f};
         float fogStart = -1.0f;
@@ -10034,6 +10096,23 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             matCache.alphaCutoff = wantCutoff;
         }
 
+        // Network spawn / despawn effect. The flag is cached like the rest of the material
+        // state; the effect values change per object so they are set whenever it is on.
+        {
+            const SpawnEffectState* fx = (item.obj && item.obj->spawnFx.active) ? &item.obj->spawnFx : nullptr;
+            const int wantFx = fx ? 1 : 0;
+            if (!matCache.valid || matCache.fxActive != wantFx) {
+                shader->setBool("fxActive", fx != nullptr);
+                matCache.fxActive = wantFx;
+            }
+            if (fx) {
+                shader->setFloat("fxVisible", fx->visible);
+                shader->setVec3("fxColor", fx->color);
+                shader->setVec2("fxRange", glm::vec2(fx->y0, fx->y1));
+                shader->setFloat("fxEdge", fx->edge);
+            }
+        }
+
         bool emissiveUsed = false;
         if (wantEmission > 0.0f && !emissivePath.empty()) {
             if (auto* t = getTexture(emissivePath, item.material.textureFilter)) {
@@ -10108,7 +10187,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             static_cast<size_t>(item.terrainBatch) < terrainState->viewBatches.size()) {
             // Terrain: unit 0 carries the splat map (texture1), units 20/21 the layer arrays.
             const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(item.terrainBatch)];
-            const TerrainState::Surface surf = terrainState->surface(sceneObjects[static_cast<size_t>(terrainBatch.objectIndex)]);
+            const TerrainState::Surface surf = terrainState->surface(terrainState->objectAt(sceneObjects, terrainBatch.objectIndex));
             bindTexture2D(GL_TEXTURE0, surf.splat ? surf.splat : debugWhiteTexture);
             glActiveTexture(GL_TEXTURE0 + kProjectArrayAlbedoUnit);
             glBindTexture(GL_TEXTURE_2D_ARRAY, surf.albedoArray);
@@ -10127,11 +10206,21 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             shader->setFloat("terrainSize", surf.size);
             shader->setVec2("terrainGrassShade", surf.grassShade);
         }
+        if (item.oceanItem && terrainState) {
+            terrainState->bindOcean(*this, shader, camera.position);
+            currentActiveTexture = GL_TEXTURE0;
+        }
+        if (item.billboardBatch >= 0 && terrainState &&
+            static_cast<size_t>(item.billboardBatch) < terrainState->viewBatches.size()) {
+            const auto& bbBatch = terrainState->viewBatches[static_cast<size_t>(item.billboardBatch)];
+            terrainState->bindBillboards(*this, bbBatch, terrainState->objectAt(sceneObjects, bbBatch.objectIndex), shader, camera.position);
+            currentActiveTexture = GL_TEXTURE0;
+        }
         if ((item.grassBatch >= 0 || item.waterBatch >= 0) && terrainState) {
             const int vegetationBatch = item.grassBatch >= 0 ? item.grassBatch : item.waterBatch;
             if (static_cast<size_t>(vegetationBatch) < terrainState->viewBatches.size()) {
                 const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(vegetationBatch)];
-                const SceneObject& terrainObject = sceneObjects[static_cast<size_t>(terrainBatch.objectIndex)];
+                const SceneObject& terrainObject = terrainState->objectAt(sceneObjects, terrainBatch.objectIndex);
                 const TerrainState::Surface surf = terrainState->surface(terrainObject);
                 bindTexture2D(GL_TEXTURE0, surf.splat ? surf.splat : debugWhiteTexture);
                 terrainState->bindVegetation(*this, terrainBatch, terrainObject, item.grassBatch >= 0, shader,
@@ -10251,13 +10340,28 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             if (activeStats) activeStats->triangles += terrainBatch.triangles;
             continue;
         }
+        if (item.billboardBatch >= 0 && terrainState &&
+            static_cast<size_t>(item.billboardBatch) < terrainState->viewBatches.size()) {
+            long long submitted = 0;
+            recordDrawCall();
+            terrainState->drawBillboards(terrainState->viewBatches[static_cast<size_t>(item.billboardBatch)], submitted);
+            if (activeStats) activeStats->triangles += submitted;
+            continue;
+        }
+        if (item.oceanItem && terrainState) {
+            long long submitted = 0;
+            recordDrawCall();
+            terrainState->drawOcean(shader, submitted);
+            if (activeStats) activeStats->triangles += submitted;
+            continue;
+        }
         if ((item.grassBatch >= 0 || item.waterBatch >= 0) && terrainState) {
             const int vegetationBatch = item.grassBatch >= 0 ? item.grassBatch : item.waterBatch;
             if (static_cast<size_t>(vegetationBatch) < terrainState->viewBatches.size()) {
                 const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(vegetationBatch)];
                 long long submitted = 0;
                 recordDrawCall();
-                terrainState->drawVegetation(terrainBatch, sceneObjects[static_cast<size_t>(terrainBatch.objectIndex)],
+                terrainState->drawVegetation(terrainBatch, terrainState->objectAt(sceneObjects, terrainBatch.objectIndex),
                                              item.grassBatch >= 0, shader, camera.position, submitted);
                 if (activeStats) activeStats->triangles += submitted;
             }
@@ -10607,7 +10711,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 Shader* active = nullptr;
                 for (const RenderItem& item : drawItems) {
                     if (item.instanceFollower) continue;
-                    if (item.grassBatch >= 0 || item.waterBatch >= 0) continue;   // generated in the vertex shader; not in the G-buffer
+                    if (item.grassBatch >= 0 || item.waterBatch >= 0 || item.oceanItem || item.billboardBatch >= 0) continue;   // generated in the vertex shader; not in the G-buffer
                     const bool drawsBatch = item.multiDrawBatch >= 0 && gbufferMultiDraw != nullptr;
                     if ((item.mesh == nullptr && !drawsBatch) || !item.sortOpaque || item.unlit ||
                         item.isUiCanvas3D) {

@@ -175,6 +175,7 @@ bool Engine::renderXRFrame() {
         nearPlane = std::max(0.01f, runtimeCam->camera.nearClip);
         farPlane = std::max(nearPlane + 0.01f, runtimeCam->camera.farClip);
     }
+    farPlane = std::max(farPlane, renderer.getWorldFarPlane());
     xrSystem.setClipPlanes(nearPlane, farPlane);
 
     const bool render = xrSystem.beginFrame();

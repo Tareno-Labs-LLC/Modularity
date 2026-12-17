@@ -58,6 +58,7 @@
 #include <thread>
 #include <cstdint>
 #include "RigSetupTransfer.h"
+#include "World/WorldStreamer.h"
 
 void window_size_callback(GLFWwindow* window, int width, int height);
 fs::path resolveScriptsConfigPath(const Project& project);
@@ -807,6 +808,9 @@ private:
     // Play enter/exit restarts every Particle System (main loop, just before the scripts run).
     bool particlesLastPlaying = false;
     bool scriptServicesLastRunning = false;
+    // Left-over time (seconds) not yet consumed by a fixed script tick. Cleared whenever the
+    // scripts start or stop running. See ProjectPlayerSettings::scriptTickRate.
+    double scriptTickAccumulator = 0.0;
     bool showGameProfiler = true;
     bool revealDebugSectionsAndMenus = false;
     bool uiCanvasPreviewEnabled = true;
@@ -1554,6 +1558,14 @@ private:
         std::string error;
         std::string path;
     };
+    // ModuHub hand-off: when started by the Hub (MODUHUB_STATUS_FILE set) the engine reports
+    // its boot progress through that file, so the Hub can keep its loading screen up until
+    // the editor is actually showing something. See updateModuHubStatus().
+    void updateModuHubStatus();
+    std::string moduHubLastStatus_;
+    double moduHubLastStatusWrite_ = 0.0;
+    double moduHubNextHubCheck_ = 0.0;
+    bool moduHubFocusDone_ = false;
     bool projectLoadInProgress = false;
     double projectLoadStartTime = 0.0;
     std::chrono::steady_clock::time_point projectLoadTraceOrigin{};
@@ -1828,16 +1840,32 @@ private:
     // FileCategory - a script slot takes .moducpp sources or a prebuilt .dll, for instance.
     // Directories and missing files are rejected before it is consulted.
     using ReferenceSlotFilter = std::function<bool(const fs::path&)>;
+    // A second payload type a slot also takes (a ModuOBJ slot accepts both a SceneOBJ from the
+    // Hierarchy and a packaged .moduobj file). `accepts` drives the drop highlight; `apply` runs
+    // on drop.
+    struct ReferenceSlotExtraDrop {
+        const char* payloadType = nullptr;
+        std::function<bool(const ImGuiPayload&)> accepts;
+        std::function<void(const ImGuiPayload&)> apply;
+    };
     bool drawAssetReferenceSlot(const char* id, const char* label, const std::string& currentPath,
                                 FileCategory expectedCategory, const char* typeName,
                                 fs::path& outAssigned,
-                                const ReferenceSlotFilter& customFilter = {});
+                                const ReferenceSlotFilter& customFilter = {},
+                                const char* iconPathOverride = nullptr,
+                                const ReferenceSlotExtraDrop* extraDrop = nullptr);
     // Same slot, writing straight into `path` for the common case.
     bool drawAssetReferenceSlot(const char* id, const char* label, std::string& path,
                                 FileCategory expectedCategory, const char* typeName);
     // SceneOBJ reference. `disallowId` keeps an object out of its own slot.
+    // `accept` narrows which SceneOBJs the slot takes (e.g. only ones with an Audio Source);
+    // `emptyIconPath` is the dimmed type icon an empty slot shows.
+    using ObjectSlotFilter = std::function<bool(const SceneObject&)>;
     bool drawObjectReferenceSlot(const char* id, const char* label, int& targetId,
-                                 int disallowId, const char* typeName);
+                                 int disallowId, const char* typeName,
+                                 const ObjectSlotFilter& accept = {},
+                                 const char* emptyIconPath = nullptr,
+                                 const ReferenceSlotExtraDrop* extraDrop = nullptr);
 
     // Assets that can be dropped straight onto a SceneOBJ - in the Scene view (under the cursor),
     // on a Hierarchy row, or anywhere on the Inspector. A material becomes the primary material,
@@ -2357,8 +2385,28 @@ private:
     void addConsoleMessage(const std::string& message, ConsoleMessageType type);
 
     void updateNetworking(float delta);
+    // Streams the scene's World component (src/World) around the viewer and feeds the renderer.
+    void updateWorldStreaming(const SceneObject* runtimeCamera);
+    void resetWorldStreaming();
+    std::unique_ptr<World::Streamer> worldStreamer;
+    std::vector<World::VegetationProto> worldVegetationKinds;
+    double nextWorldLogTime = 0.0;
     Net::NetworkSession networkSession;
     bool networkSessionActive = false;
+    // Spawn / despawn effects playing on networked objects (see Network Manager). Keyed by
+    // the object's instance id; updateNetworkEffects animates SceneObject::spawnFx.
+    struct NetworkEffectRun {
+        std::string instanceId;
+        float elapsed = 0.0f;
+        float duration = 1.0f;
+        bool outgoing = false;
+        float startVisible = 1.0f;
+        float visible = 0.0f;
+    };
+    std::vector<NetworkEffectRun> networkEffects;
+    NetworkManagerComponent networkFxSettings;
+    void beginNetworkEffect(const std::string& instanceId, bool outgoing);
+    void updateNetworkEffects(float delta);
     std::unordered_map<std::string, fs::path> moduObjAssetIndex;
     std::string moduObjAssetIndexRoot;
     ModuObj::AssetCache moduObjAssetCache;
@@ -2528,6 +2576,11 @@ public:
     bool deleteFileFromScript(const std::string& path);
     std::string listFilesFromScript(const std::string& path, bool recursive, int maxEntries) const;
     std::string searchFilesFromScript(const std::string& root, const std::string& query, int maxResults) const;
+    // Script inspector entry points (ScriptContext::DrawObjectReferenceField/DrawAssetReferenceField).
+    bool drawScriptObjectReferenceField(ScriptContext& ctx, const char* label, std::string& objectRef,
+                                        const char* typeName, int requiredComponent);
+    bool drawScriptAssetReferenceField(const char* label, std::string& assetPath, int assetKind,
+                                       const char* typeName);
     ImTextureID getUIImageTextureFromScript(const std::string& path, int* outWidth = nullptr, int* outHeight = nullptr);
     bool saveProjectFromScript();
     // Runtime input queries for script helpers.

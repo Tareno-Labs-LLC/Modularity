@@ -1,0 +1,65 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Class-scope events are declarative scheduling, not blocking loops.
+//    When(condition): once per false-to-true transition; initially true fires.
+//    While(condition): one execution per active tick while true.
+//    Until(condition): ticks until first true, then permanently disarms.
+//    After(seconds): one execution after the duration.
+//    Every(seconds): repeats at an interval (first execution after interval).
+// 2. Events register once per node lifetime, after Begin(). Delay expressions
+//    are sampled during registration, not restarted by reading a field.
+//    Re-enable resumes paused game-time delays; destruction cancels everything.
+// 3. Dispatch once per tick after TickUpdate(), in declaration order.
+//    Evaluate each condition when its turn arrives, then run its body.
+//    Every coalesces missed intervals into one invocation per tick (no burst).
+//    Every requires a positive interval; After accepts zero (next dispatch).
+// 4. A When action is not repeated while its condition remains true.
+//    While/Until never block a frame or spin in a native C++ while loop.
+
+add ModuCPP;
+add ModuEngine;
+public class GameplayEventExamples : ModuNode {
+    public SceneObj door;
+    public SceneObj warningLight;
+    public SceneObj movingPlatform;
+    public AudioSource alarm;
+    public AudioSource ambience;
+    public bool alarmActive = false;
+    public bool charging = false;
+    public bool chargeComplete = false;
+    public float charge = 0;
+    [Min(0.01f)] public float chargeRate = 0.2f;
+    public vec3 platformVelocity = (0.0f, 0.0f, 1.0f);
+
+    After(3.0f) {
+        if (door) then door.state(true);
+    }
+
+    Every(8.0f) {
+        if (ambience) then ambience.Play();
+    }
+
+    When(alarmActive) to {
+        if (warningLight) then warningLight.state(true);
+        if (alarm) then alarm.Play();
+    }
+
+    When(!alarmActive) to {
+        if (warningLight) then warningLight.state(false);
+        if (alarm) then alarm.Stop();
+    }
+
+    While(charging && !chargeComplete) {
+        if (movingPlatform) then movingPlatform.position += platformVelocity * dt;
+    }
+
+    // One-shot charge sequence: once completed, Until will not re-arm.
+    Until(chargeComplete) {
+        charge += chargeRate * dt;
+        if (charge >= 1) {
+            charge = 1;
+            chargeComplete = true;
+        }
+    }
+}

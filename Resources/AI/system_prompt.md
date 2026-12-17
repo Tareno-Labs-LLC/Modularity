@@ -100,8 +100,8 @@ Hooks are compile-time recognized method names. Name them exactly.
 | Hook | When it runs | Use it for |
 |------|-------------|------------|
 | `void Begin()` | Once on script start | One-time setup, timer start, state reset |
-| `void TickUpdate()` | Every frame during gameplay | Input, movement, UI updates, timer checks |
-| `void Update()` | Every frame (older style) | Same as TickUpdate — prefer TickUpdate for new work |
+| `void TickUpdate()` | Fixed tick during gameplay (`dt` = 1 / Tick Rate; Tick Rate 0 = every frame) | Movement, timer checks, state machines |
+| `void Update()` | Every rendered frame (`dt` = frame time) | One-frame input edges, camera follow, display-rate UI |
 | `void Spec()` | Spec-mode frame | Behavior that must also run in spec mode |
 | `void Script_OnInspector()` | While inspector is open | Manual inspector UI with buttons/widgets |
 | `void RenderEditorWindow()` | While editor window is open | Tool windows, not gameplay |

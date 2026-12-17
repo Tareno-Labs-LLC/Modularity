@@ -59,6 +59,10 @@ namespace Loc = Modularity::Loc;
 #include <cctype>
 #include <cstring>
 #include <ctime>
+#if defined(__linux__) || defined(__APPLE__)
+#include <signal.h>
+#include <sys/types.h>
+#endif
 #include <regex>
 #include "../include/Textures/TextureTranscode.h"
 #include "../include/Textures/StbFlipScope.h"
@@ -6922,6 +6926,78 @@ SceneWindState computeSceneWindState(const WindSettings& wind, const WeatherDriv
 }
 } // namespace
 
+void Engine::updateModuHubStatus() {
+#if !MODULARITY_RUNTIME_ONLY
+    static const char* statusPath = std::getenv("MODUHUB_STATUS_FILE");
+    if (!statusPath || !*statusPath) return;
+
+    // The Hub keeps its window on top while we boot underneath it at the same spot; once it
+    // has gone, take focus so this window simply becomes the one the user was looking at.
+    if (!moduHubFocusDone_ && editorWindow) {
+        const double nowT = glfwGetTime();
+        if (nowT >= moduHubNextHubCheck_) {
+            moduHubNextHubCheck_ = nowT + 0.25;
+            const char* pidEnv = std::getenv("MODUHUB_PID");
+            const long hubPid = pidEnv ? std::atol(pidEnv) : 0;
+            bool hubAlive = false;
+#if defined(__linux__) || defined(__APPLE__)
+            hubAlive = hubPid > 1 && (::kill((pid_t)hubPid, 0) == 0);
+#endif
+            if (!hubAlive) {
+                glfwFocusWindow(editorWindow);
+                moduHubFocusDone_ = true;
+            }
+        }
+    }
+
+    // Stage the Hub shows: starting (no frame yet) -> loading (project/scene) -> ready.
+    // A start with a project path is not "ready" while the project picker is still up for the
+    // first frames before the load kicks in.
+    const char* stage = "starting";
+    float progress = 0.0f;
+    std::string message = "Starting Modularity";
+    const bool loading = projectLoadInProgress || sceneLoadInProgress;
+    if (loading) {
+        stage = "loading";
+        message = projectLoadInProgress ? std::string("Loading project") : sceneLoadStatus;
+        if (message.empty()) message = "Loading scene";
+        progress = sceneLoadInProgress ? sceneLoadProgress : 0.1f;
+    } else if (!showLauncher && projectManager.currentProject.isLoaded) {
+        stage = "ready";
+        message = "Ready";
+        progress = 1.0f;
+    } else if (showLauncher && startupProjectPath.empty() && launcherIntroFinished) {
+        stage = "ready";
+        message = "Ready";
+        progress = 1.0f;
+    } else if (!startupProjectPath.empty()) {
+        stage = "loading";
+        message = "Opening project";
+        progress = 0.05f;
+    }
+
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "%s\n%.2f\n%s\n", stage, progress, message.c_str());
+    const std::string text(buf);
+    const double now = glfwGetTime();
+    if (text == moduHubLastStatus_) return;
+    if (!loading && std::strcmp(stage, "ready") != 0 && now - moduHubLastStatusWrite_ < 0.1) return;
+    if (loading && now - moduHubLastStatusWrite_ < 0.1) return;   // throttle progress chatter
+    moduHubLastStatus_ = text;
+    moduHubLastStatusWrite_ = now;
+
+    // Written in one rename so the Hub never reads half a file.
+    const std::string tmp = std::string(statusPath) + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << text;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, statusPath, ec);
+#endif
+}
+
 void Engine::run() {
     constexpr float kRigidbody2DFixedStep = 1.0f / 120.0f;
     constexpr int kMaxRigidbody2DStepsPerFrame = 4;
@@ -7165,6 +7241,7 @@ void Engine::run() {
                 // and callbacks for requests still in flight must not reach the instances
                 // that are about to be destroyed.
                 scriptServicesLastRunning = runScripts;
+                scriptTickAccumulator = 0.0;
                 if (!runScripts) restoreRuntimeGraphicsSnapshot();
                 Net::Http::CancelCallbacks();
                 ScriptSharedValues::Clear();
@@ -7313,6 +7390,7 @@ void Engine::run() {
         }
 
         const SceneObject* runtimeCameraObject = findPlayerCameraObject();
+        updateWorldStreaming(runtimeCameraObject);
 
         if (usingVulkan() && vulkanRendererInitialized && vulkanRenderer) {
             if (!showLauncher && projectManager.currentProject.isLoaded) {
@@ -7942,6 +8020,7 @@ void Engine::run() {
                 } else {
                     glfwSwapBuffers(editorWindow);
                 }
+                updateModuHubStatus();
 #endif
             };
             if (runtime2DProfileThisFrame) {
@@ -8113,6 +8192,7 @@ Engine::~Engine() {
     // Also covers exception unwinding or callers that omit shutdown(). Member
     // futures otherwise join after the mutexes their workers use are destroyed.
     waitForBackgroundJobs();
+    resetWorldStreaming();
     // Window is the first member and dies last. Keep the main GL context current
     // through destruction of the renderer and the other GPU-owning members.
     if (editorWindow && !usingVulkan()) glfwMakeContextCurrent(editorWindow);
@@ -8159,6 +8239,7 @@ void Engine::shutdown() {
     }
     Modularity::FlushDurableWrites();
 
+    resetWorldStreaming();
     physics->onPlayStop();
     audio.onPlayStop();
     audio.shutdown();
@@ -9979,6 +10060,30 @@ void Engine::updateScripts(float delta) {
     if (runtimeScriptBindings.empty()) return;
     refreshSceneObjectIndexCache();
 
+    // TickUpdate() runs on a fixed step so scripts see a constant dt however fast frames come.
+    // Tick Rate 0 keeps the original "once per frame with the frame time" behaviour. A frame
+    // that took longer than a few steps runs at most kMaxTicksPerFrame of them and drops the
+    // rest, so a hitch can never snowball into ever longer frames.
+    int scriptTickCount = 1;
+    float scriptTickDelta = delta;
+    {
+        const int tickRate = std::clamp(projectManager.currentProject.playerSettings.scriptTickRate, 0, 1000);
+        if (tickRate > 0) {
+            constexpr int kMaxTicksPerFrame = 8;
+            const double step = 1.0 / static_cast<double>(tickRate);
+            scriptTickAccumulator += std::max(0.0f, delta);
+            scriptTickCount = static_cast<int>(scriptTickAccumulator / step);
+            if (scriptTickCount > kMaxTicksPerFrame) {
+                scriptTickCount = kMaxTicksPerFrame;
+                scriptTickAccumulator = step;
+            }
+            scriptTickAccumulator -= static_cast<double>(scriptTickCount) * step;
+            scriptTickDelta = static_cast<float>(step);
+        } else {
+            scriptTickAccumulator = 0.0;
+        }
+    }
+
 #if MODULARITY_RUNTIME_ONLY
     constexpr bool traceScripts = false;
 #else
@@ -10156,7 +10261,7 @@ void Engine::updateScripts(float delta) {
                     scriptSampleName = "script:" + binary.stem().string();
                 }
                 ProfilerScope scriptSample(scriptSampleName, ProfilerSampleCategory::Script);
-                scriptRuntime.tickModule(binary, ctx, delta, specMode, testMode);
+                scriptRuntime.tickModule(binary, ctx, delta, scriptTickCount, scriptTickDelta, specMode, testMode);
             }
             if (traceScripts) {
                 std::cerr << "[RuntimeTrace] script end obj=\"" << (ctx.object ? ctx.object->name : "<deleted>")
@@ -14375,6 +14480,7 @@ void Engine::finishProjectLoad(ProjectLoadResult& result) {
     consolePanelExpanded = consoleSettings.alwaysOpenOnLaunch;
     showConsole = consoleSettings.mode == ProjectConsoleMode::DockedMiniButton ||
                   consoleSettings.alwaysOpenOnLaunch;
+    resetWorldStreaming();
     if (physics) physics->shutdown();
     physics = CreatePhysicsBackend(projectManager.currentProject.physicsSettings.backend);
     if (physics) physics->setProjectSettings(projectManager.currentProject.physicsSettings);

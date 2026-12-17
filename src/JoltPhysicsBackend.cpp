@@ -711,14 +711,14 @@ void JoltPhysicsBackend::createInstancerBodies(const SceneObject& obj) {
     }
 }
 
-void JoltPhysicsBackend::createTerrainBody(const SceneObject& obj) {
-    if (!obj.hasTerrain || !mPhysicsSystem || !obj.terrain.collision || !TerrainRuntime::IsActive(obj)) return;
+JPH::BodyID JoltPhysicsBackend::createTerrainBodyImpl(const SceneObject& obj, bool quiet) {
+    if (!obj.hasTerrain || !mPhysicsSystem || !obj.terrain.collision || !TerrainRuntime::IsActive(obj)) return JPH::BodyID();
     const TerrainComponent& t = obj.terrain;
     const glm::mat4 world = InstancerRuntime::ObjectWorldMatrix(obj);
     // The body carries the terrain's position and rotation; scale is baked into the heightfield's
     // own offset/scale ("offset + scale * (x, height, z)" per sample).
     const glm::vec3 scale(glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])), glm::length(glm::vec3(world[2])));
-    if (scale.x < 1e-5f || scale.y < 1e-5f || scale.z < 1e-5f) return;
+    if (scale.x < 1e-5f || scale.y < 1e-5f || scale.z < 1e-5f) return JPH::BodyID();
     const glm::mat3 rotationMatrix(glm::vec3(world[0]) / scale.x, glm::vec3(world[1]) / scale.y, glm::vec3(world[2]) / scale.z);
     const glm::quat rotation = glm::normalize(glm::quat_cast(rotationMatrix));
     const float cell = TerrainRuntime::CellSize(t);
@@ -733,7 +733,7 @@ void JoltPhysicsBackend::createTerrainBody(const SceneObject& obj) {
     JPH::ShapeSettings::ShapeResult shapeResult = shapeSettings.Create();
     if (!shapeResult.IsValid()) {
         std::cerr << "[Terrain] '" << obj.name << "': heightfield collider failed: " << shapeResult.GetError().c_str() << "\n";
-        return;
+        return JPH::BodyID();
     }
     JPH::BodyInterface& bi = mPhysicsSystem->GetBodyInterfaceNoLock();
     JPH::BodyCreationSettings settings(shapeResult.Get(), ToJVec3(glm::vec3(world[3])),
@@ -743,15 +743,45 @@ void JoltPhysicsBackend::createTerrainBody(const SceneObject& obj) {
     settings.mFriction = 0.8f;
     settings.mRestitution = 0.0f;
     const JPH::BodyID bodyId = bi.CreateAndAddBody(settings, JPH::EActivation::DontActivate);
-    if (bodyId.IsInvalid()) return;
-    mInstancerBodies.push_back(bodyId);
+    if (bodyId.IsInvalid()) return JPH::BodyID();
     mIdsByBody[bodyId.GetIndexAndSequenceNumber()] = obj.id;
-    std::cout << "[Terrain] '" << obj.name << "': heightfield collider " << t.resolution << "x" << t.resolution << "\n";
+    if (!quiet) std::cout << "[Terrain] '" << obj.name << "': heightfield collider " << t.resolution << "x" << t.resolution << "\n";
+    return bodyId;
+}
+
+void JoltPhysicsBackend::createTerrainBody(const SceneObject& obj) {
+    const JPH::BodyID id = createTerrainBodyImpl(obj, false);
+    if (!id.IsInvalid()) mInstancerBodies.push_back(id);
+}
+
+bool JoltPhysicsBackend::addStreamedTerrain(const SceneObject& tile) {
+    if (!isReady() || mStreamedTerrain.count(tile.id)) return mStreamedTerrain.count(tile.id) != 0;
+    const JPH::BodyID id = createTerrainBodyImpl(tile, true);
+    if (id.IsInvalid()) return false;
+    mStreamedTerrain[tile.id] = id;
+    return true;
+}
+
+void JoltPhysicsBackend::removeStreamedTerrain(int tileId) {
+    auto it = mStreamedTerrain.find(tileId);
+    if (it == mStreamedTerrain.end()) return;
+    if (mPhysicsSystem && !it->second.IsInvalid()) {
+        JPH::BodyInterface& bi = mPhysicsSystem->GetBodyInterfaceNoLock();
+        bi.RemoveBody(it->second);
+        bi.DestroyBody(it->second);
+        mIdsByBody.erase(it->second.GetIndexAndSequenceNumber());
+    }
+    mStreamedTerrain.erase(it);
 }
 
 void JoltPhysicsBackend::clearBodies() {
     if (mPhysicsSystem) {
         JPH::BodyInterface& bi = mPhysicsSystem->GetBodyInterfaceNoLock();
+        for (auto& kv : mStreamedTerrain) {
+            if (kv.second.IsInvalid()) continue;
+            bi.RemoveBody(kv.second);
+            bi.DestroyBody(kv.second);
+        }
         for (const JPH::BodyID& bodyId : mInstancerBodies) {
             if (bodyId.IsInvalid()) continue;
             bi.RemoveBody(bodyId);
@@ -767,6 +797,8 @@ void JoltPhysicsBackend::clearBodies() {
         }
     }
     mInstancerBodies.clear();
+    mStreamedTerrain.clear();
+    ++mPlayEpoch;
     mBodies.clear();
     mIdsByBody.clear();
     std::lock_guard<std::mutex> lock(mCollisionEventMutex);

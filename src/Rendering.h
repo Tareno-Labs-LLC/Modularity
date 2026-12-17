@@ -7,6 +7,8 @@
 #include "../include/Textures/Texture.h"
 #include "../include/Skybox/Skybox.h"
 #include "GIBakeFile.h"
+#include "World/OceanTypes.h"
+#include "World/BillboardTypes.h"
 #include <array>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +22,9 @@ extern float mirrorPlaneVertices[48];
 constexpr int kRendererMaxRealtimeLights = 32;
 
 enum class SceneRenderMode { Normal = 0, ShadedWireframe = 1, Wireframe = 2 };
+
+// Minimum far plane applied to every projection the renderer builds while a streamed world is active.
+extern float gModuWorldFarPlane;
 
 enum class RendererColorPrecision { Auto = 0, SDR8 = 1, HDR16F = 2 };
 
@@ -105,6 +110,10 @@ public:
         bool isSkinned = false;
         std::vector<std::string> boneNames;
         std::vector<std::string> boneNodePaths;
+        // Root node of the armature that owns each bone. Models may contain several separate
+        // armatures whose bones share names ("Bone", "Bone.001", ...); the armature path keeps
+        // binding inside the right one instead of matching the first same-named node.
+        std::vector<std::string> boneArmaturePaths;
         std::vector<glm::mat4> inverseBindMatrices;
         std::vector<glm::ivec4> boneIds;
         std::vector<glm::vec4> boneWeights;
@@ -732,6 +741,8 @@ private:
         // (RenderGrass.cpp). Generated entirely in the vertex shader; no mesh is drawn.
         int grassBatch = -1;
         int waterBatch = -1;
+        int billboardBatch = -1;  // leader item for the impostor trees of terrainState->viewBatches[n] (RenderBillboards.cpp)
+        bool oceanItem = false;   // leader item for the infinite ocean (RenderOcean.cpp)
     };
     // Everything behind Project Settings > Optimization: per-object caches, pass
     // buffers, multi-draw and GPU culling resources. RenderOptimizationInternal.h.
@@ -739,6 +750,10 @@ private:
     std::unique_ptr<InstancerState> instancerState;   // Instancer component caches (lazy)
     struct TerrainState;                              // RenderTerrainInternal.h / RenderTerrain.cpp
     std::unique_ptr<TerrainState> terrainState;       // Terrain component GPU state (lazy)
+    float worldFarPlane = 0.0f;
+    World::OceanParams oceanParams;
+    World::BillboardParams billboardParams;
+    const std::vector<SceneObject>* streamedTerrain = nullptr;   // World::Streamer tiles (not part of the scene)
     struct InstanceState;
     std::unique_ptr<InstanceState> instanceState;
     struct StereoState;
@@ -1260,6 +1275,13 @@ public:
     void setOptimizationSettings(const RenderOptimizationSettings& settings);
     const RenderOptimizationSettings& getOptimizationSettings() const { return optimizationSettings; }
     RenderOptimizationSupport getOptimizationSupport() const;
+    // Terrain tiles owned by the world streamer; drawn exactly like scene Terrain objects. nullptr = none.
+    void setStreamedTerrain(const std::vector<SceneObject>* tiles) { streamedTerrain = tiles; }
+    // Minimum far plane while a streamed world is active (the world draws out to its view distance).
+    void setWorldFarPlane(float farPlane) { worldFarPlane = farPlane; gModuWorldFarPlane = farPlane; }
+    void setOcean(const World::OceanParams& params) { oceanParams = params; }
+    void setBillboards(const World::BillboardParams& params) { billboardParams = params; }
+    float getWorldFarPlane() const { return worldFarPlane; }
     void resize(int w, int h);
     int getWidth() const { return currentWidth; }
     int getHeight() const { return currentHeight; }

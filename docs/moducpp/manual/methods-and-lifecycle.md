@@ -35,8 +35,8 @@ That is why shipped scripts can stay small and direct. They are written as behav
 Use:
 
 - `Begin()` for one-time setup or reset
-- `TickUpdate()` for frame-driven runtime behavior
-- `Update()` mainly for compatibility with older naming
+- `TickUpdate()` for fixed-rate runtime behavior (a constant `dt` at the project's Tick Rate)
+- `Update()` for per-frame behavior (`dt` is the frame time)
 - `Spec()` and `TestEditor()` when the same behavior should also run in those extra modes
 - `Script_OnInspector()` for full manual inspector control
 - `RenderEditorWindow()` for standalone editor tools
@@ -88,7 +88,16 @@ Without `Begin()`, scripts often fall into a "first frame special case" pattern 
 ## `TickUpdate()`
 
 ### Overview
-`TickUpdate()` is the main runtime hook for gameplay behavior.
+`TickUpdate()` is the main runtime hook for gameplay behavior. It runs on a **fixed tick**: every tick has the same `dt` (1 / Tick Rate), however fast or slow the frames are.
+
+Set the rate in **Project Settings > Player Config > Script Timing > Tick Rate** (stored as `playerScriptTickRate` in `project.modu`).
+
+- At 60 Hz, `dt` is about 16.7 ms on every tick. A 30 fps frame runs two ticks, a 240 fps frame often runs none.
+- A frame never runs more than 8 ticks; any time beyond that is dropped so one hitch cannot snowball.
+- Tick Rate **0** (the default for existing projects) runs one tick per frame with the frame time, which is how `TickUpdate()` behaved before the setting existed.
+- Timers, `After`, `Every`, `When`, `While` and `Until` advance once per tick, so they follow the Tick Rate too.
+
+Because a frame can run zero ticks, do not read one-frame input edges (`KeyPressed`, `ButtonDown`) in `TickUpdate()` when a Tick Rate is set; read them in `Update()` and store the result in a field.
 
 ### What It Usually Contains
 This is where the shipped scripts put:
@@ -102,17 +111,17 @@ This is where the shipped scripts put:
 
 Examples:
 
-- `TopDownMovement2D.moducpp` reads `input.WASDNormalized()` and moves every frame
-- `FPSDisplay.moducpp` updates the label every frame
-- `DialogueSystem.moducpp` advances typing, delays, and submit handling every frame
-- `MainMenuController.moducpp` advances menu timing and selection every frame
+- `TopDownMovement2D.moducpp` reads `input.WASDNormalized()` and moves every tick
+- `FPSDisplay.moducpp` updates the label every tick
+- `DialogueSystem.moducpp` advances typing, delays, and submit handling every tick
+- `MainMenuController.moducpp` advances menu timing and selection every tick
 
 ### A Good Mental Model
 Think of `TickUpdate()` as the place where you answer:
 
-- what is true this frame?
-- what changed this frame?
-- what should advance this frame?
+- what is true this tick?
+- what changed this tick?
+- what should advance this tick?
 
 ### Typical Pattern
 ```cpp
@@ -131,15 +140,18 @@ Several shipped scripts explicitly return early when `dt <= 0.0f`. That is a goo
 ## `Update()`
 
 ### Overview
-`Update()` is an alternate runtime update hook.
+`Update()` is the **per-frame** hook. It runs once for every rendered frame with the frame time as `dt`, independent of the Tick Rate. When a script defines both, the frame's ticks run first, then `Update()`.
 
 ### When To Use It
-In current documentation and shipped high-level examples, `TickUpdate()` is the preferred default. Use `Update()` mainly when:
+Use `Update()` for work that should follow what is on screen rather than the fixed tick:
 
-- you are keeping parity with an older script style
-- you are maintaining existing code that already uses that hook
+- reading one-frame input edges such as `KeyPressed` and `ButtonDown`
+- camera follow, smoothing and visual interpolation
+- UI that should refresh at display rate
 
-The main advice is consistency. New docs and new gameplay samples should normally choose `TickUpdate()`.
+Keep gameplay rules, movement and timers in `TickUpdate()` so they behave the same at any frame rate. A script that defines only `Update()` behaves exactly as before.
+
+Before this change a script that defined both hooks only ran `TickUpdate()`; now both run.
 
 ## `Spec()` And `TestEditor()`
 
@@ -307,7 +319,7 @@ Do not use it when:
 
 ## Best Practices
 - Put setup and reset logic in `Begin()`.
-- Put frame-driven gameplay in `TickUpdate()`.
+- Put gameplay rules in `TickUpdate()` and per-frame visuals and input edges in `Update()`.
 - Reuse shared helpers across hooks instead of duplicating behavior.
 - Keep editor UI in inspector or editor-window hooks, not runtime hooks.
 - Prefer `TickUpdate()` for new gameplay examples.

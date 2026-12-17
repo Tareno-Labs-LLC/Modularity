@@ -379,6 +379,11 @@ struct ProjectPlayerSettings {
     bool nativeDisplayResolution = false;
     bool cursorLocked = false;
     bool cursorVisible = true;
+    // Rate of script TickUpdate() in ticks per second. TickUpdate runs on a fixed step of
+    // 1 / scriptTickRate seconds (several times in a slow frame, none in a fast one) while
+    // Update() runs once per rendered frame. 0 keeps the original behaviour: TickUpdate runs
+    // once per frame with the frame time.
+    int scriptTickRate = 0;
     std::string buildTarget = "Windows";
     std::string applicationIconPath;
     std::string saveDataPathBehavior = "CompanyAndProduct";

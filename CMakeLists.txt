@@ -2227,15 +2227,26 @@ if(NOT ANDROID)
             COMMAND ${CMAKE_COMMAND} -E copy_directory
                 ${CMAKE_SOURCE_DIR}/docs
                 $<TARGET_FILE_DIR:Modularity>/docs
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                ${MODULARITY_TEMPLATE_PROJECTS_DIR}
-                $<TARGET_FILE_DIR:Modularity>/Template-Projects
             COMMAND ${CMAKE_COMMAND}
                 "-DSRC_ROOT=${CMAKE_SOURCE_DIR}"
                 "-DBUILD_ROOT=${CMAKE_BINARY_DIR}"
                 "-DDST_ROOT=$<TARGET_FILE_DIR:Modularity>/Resources/ScriptSDK"
                 -P "${MODULARITY_SCRIPT_SDK_COPY_SCRIPT}"
         )
+        # Template projects are content, not code: a POST_BUILD step only runs
+        # when the editor relinks, so template edits never reached build/.
+        # Mirror them on every build instead (also drops renamed/deleted ones).
+        # Reads the source folder at build time, so a Template-Projects folder
+        # created after configure is still picked up without re-running CMake.
+        add_custom_target(ModularityTemplateProjects ALL
+            COMMAND ${CMAKE_COMMAND}
+                "-DSRC_DIR=${CMAKE_SOURCE_DIR}/Template-Projects"
+                "-DDST_DIR=$<TARGET_FILE_DIR:Modularity>/Template-Projects"
+                -P "${CMAKE_SOURCE_DIR}/cmake/SyncTemplateProjects.cmake"
+            COMMENT "Syncing Template-Projects"
+            VERBATIM
+        )
+        add_dependencies(ModularityTemplateProjects Modularity)
     else()
         add_custom_command(TARGET ModularityPlayer POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -2403,10 +2414,93 @@ configure_file(
     @ONLY
 )
 
+# ==================== ModuHub (version manager / launcher) ====================
+# Starting the editor with no arguments hands off to ModuHub (src/main.cpp), so it is
+# built beside the editor (build/ModuHub/ModuHub) and shipped in the package under
+# ModuHub/. ModuHub lives in its own repo: a sibling ../ModuHub checkout is used when
+# present, then ~/Projects/ModuHub or a ModuHub folder on any mounted drive, otherwise it
+# is cloned once at configure time. Any failure here (no libcurl,
+# no network) only skips ModuHub; the editor then boots straight as before.
+option(MODULARITY_BUNDLE_MODUHUB "Build ModuHub and ship it beside the editor" ON)
+set(MODULARITY_MODUHUB_SOURCE_DIR "${CMAKE_SOURCE_DIR}/../ModuHub" CACHE PATH "ModuHub source checkout")
+set(MODULARITY_MODUHUB_GIT_URL "https://pak.moduengine.xyz/Tareno-Labs-LLC/ModuHub.git" CACHE STRING "Where to clone ModuHub from when no checkout exists")
+set(MODULARITY_MODUHUB_STAGED_EXE "")
+if(MODULARITY_BUILD_EDITOR AND MODULARITY_BUNDLE_MODUHUB AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+    find_package(CURL QUIET)
+    set(_moduhub_src "${MODULARITY_MODUHUB_SOURCE_DIR}")
+    if(NOT EXISTS "${_moduhub_src}/CMakeLists.txt" AND UNIX)
+        # Not beside the engine: the two repos can live on different drives (engine on an
+        # HDD, ModuHub on the SSD under ~/Projects). Look in $HOME and on every mounted
+        # drive before falling back to a clone.
+        file(GLOB _moduhub_roots LIST_DIRECTORIES true
+            "/run/media/$ENV{USER}/*" "/media/$ENV{USER}/*" "/mnt/*")
+        foreach(_root "$ENV{HOME}" ${_moduhub_roots})
+            foreach(_sub "" "Projects" "Git-base")
+                if(NOT _moduhub_found AND EXISTS "${_root}/${_sub}/ModuHub/CMakeLists.txt")
+                    set(_moduhub_found "${_root}/${_sub}/ModuHub")
+                endif()
+            endforeach()
+        endforeach()
+        if(_moduhub_found)
+            get_filename_component(_moduhub_src "${_moduhub_found}" ABSOLUTE)
+            message(STATUS "ModuHub: found checkout at ${_moduhub_src}")
+        endif()
+    endif()
+    if(NOT EXISTS "${_moduhub_src}/CMakeLists.txt")
+        set(_moduhub_src "${CMAKE_BINARY_DIR}/ModuHub-src")
+        if(NOT EXISTS "${_moduhub_src}/CMakeLists.txt")
+            find_package(Git QUIET)
+            if(GIT_FOUND)
+                message(STATUS "ModuHub: cloning ${MODULARITY_MODUHUB_GIT_URL}")
+                execute_process(COMMAND "${GIT_EXECUTABLE}" clone --depth 1
+                    "${MODULARITY_MODUHUB_GIT_URL}" "${_moduhub_src}"
+                    RESULT_VARIABLE _moduhub_clone_rc OUTPUT_QUIET ERROR_QUIET)
+                if(NOT _moduhub_clone_rc EQUAL 0)
+                    file(REMOVE_RECURSE "${_moduhub_src}")
+                endif()
+            endif()
+        endif()
+    endif()
+    if(NOT CURL_FOUND)
+        message(WARNING "ModuHub: libcurl development files not found; ModuHub will not be built or bundled.")
+    elseif(NOT EXISTS "${_moduhub_src}/CMakeLists.txt")
+        message(WARNING "ModuHub: no source at ${MODULARITY_MODUHUB_SOURCE_DIR} and the clone failed; ModuHub will not be built or bundled.")
+    else()
+        include(ExternalProject)
+        set(_moduhub_exe "ModuHub${CMAKE_EXECUTABLE_SUFFIX}")
+        ExternalProject_Add(ModuHub
+            SOURCE_DIR "${_moduhub_src}"
+            BINARY_DIR "${CMAKE_BINARY_DIR}/ModuHubBuild"
+            CMAKE_ARGS
+                -DMODULARITY_ROOT=${CMAKE_SOURCE_DIR}
+                -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
+                -DMODUHUB_NO_COMPILE_DB_LINK=ON
+            BUILD_ALWAYS ON
+            INSTALL_COMMAND ""
+        )
+        ExternalProject_Add_Step(ModuHub stage
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/ModuHub"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_BINARY_DIR}/ModuHubBuild/${_moduhub_exe}"
+                "${CMAKE_BINARY_DIR}/ModuHub/${_moduhub_exe}"
+            DEPENDEES build
+            ALWAYS ON
+        )
+        add_dependencies(Modularity ModuHub)
+        set(MODULARITY_MODUHUB_STAGED_EXE "${CMAKE_BINARY_DIR}/ModuHub/${_moduhub_exe}")
+        message(STATUS "ModuHub: building from ${_moduhub_src}")
+    endif()
+endif()
+
 if(MODULARITY_BUILD_EDITOR)
     install(TARGETS Modularity
         RUNTIME DESTINATION ${MODULARITY_INSTALL_APPDIR}
     )
+    if(MODULARITY_MODUHUB_STAGED_EXE)
+        install(PROGRAMS "${MODULARITY_MODUHUB_STAGED_EXE}"
+            DESTINATION "${MODULARITY_INSTALL_APPDIR}/ModuHub"
+        )
+    endif()
 endif()
 
 # Desktop install: ModularityPlayer is an executable; on Android core_player
@@ -2544,6 +2638,11 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/Resources
     DESTINATION ${MODULARITY_INSTALL_APPDIR}
 )
 
+# Clear previously installed templates first so renamed/deleted ones don't
+# linger in an existing install tree (install(DIRECTORY) only adds files).
+install(CODE "
+    file(REMOVE_RECURSE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${MODULARITY_INSTALL_APPDIR}/Template-Projects\")
+")
 install(DIRECTORY ${MODULARITY_TEMPLATE_PROJECTS_DIR}
     DESTINATION ${MODULARITY_INSTALL_APPDIR}
 )

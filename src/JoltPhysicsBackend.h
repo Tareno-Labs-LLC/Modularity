@@ -38,6 +38,9 @@ public:
     bool refreshObject(const SceneObject& obj) override;
     bool raycastClosest(const glm::vec3& origin, const glm::vec3& dir, float distance, int ignoreId, glm::vec3* hitPos = nullptr, glm::vec3* hitNormal = nullptr, float* hitDistance = nullptr, int* hitActorId = nullptr, glm::vec3* hitActorVelocity = nullptr, float* hitStaticFriction = nullptr, float* hitDynamicFriction = nullptr) const override;
     void onPlayStart(const std::vector<SceneObject>& objects) override;
+    bool addStreamedTerrain(const SceneObject& tile) override;
+    void removeStreamedTerrain(int tileId) override;
+    uint32_t playEpoch() const override { return mPlayEpoch; }
     void onPlayStop() override;
     void simulate(float deltaTime, std::vector<SceneObject>& objects) override;
     void drainCollisionEvents(std::vector<PhysicsCollisionEvent>& outEvents) override;
@@ -92,6 +95,7 @@ private:
     void createInstancerBodies(const SceneObject& obj);
     // Static heightfield for a Terrain component (collision enabled, data loaded).
     void createTerrainBody(const SceneObject& obj);
+    JPH::BodyID createTerrainBodyImpl(const SceneObject& obj, bool quiet);
     void clearBodies();
     void applySceneGravity();
     void applySimulationSettings();
@@ -105,6 +109,8 @@ private:
     std::unique_ptr<JoltContactEvents> mContactEvents;
 
     std::unordered_map<int, BodyRecord> mBodies;
+    std::unordered_map<int, JPH::BodyID> mStreamedTerrain;   // streamed world tiles by tile object id
+    uint32_t mPlayEpoch = 0;
     std::vector<JPH::BodyID> mInstancerBodies;   // static instance colliders, no per-object record
     std::unordered_map<uint32_t, int> mIdsByBody;
     mutable std::mutex mCollisionEventMutex;

@@ -295,8 +295,8 @@ The runtime-side hooks:
 | Hook | When it fires | Typical use |
 | --- | --- | --- |
 | `void Begin()` | Once, before the first update. | Setup: start timers, cache references, initialize state, ensure required components. |
-| `void TickUpdate()` | Every frame. (Variants: `TickUpdate(float dt)`, `TickUpdate(ScriptContext& ctx, float dt)`.) | The main per-frame body: input, movement, UI updates, timers. |
-| `void Update()` | Every frame, older-style. | Supported for back-compat. Prefer `TickUpdate` for new scripts. |
+| `void TickUpdate()` | On a fixed tick: `dt` is 1 / Tick Rate (Project Settings > Player Config > Script Timing; 0 = once per frame with the frame time). (Variants: `TickUpdate(float dt)`, `TickUpdate(ScriptContext& ctx, float dt)`.) | The main gameplay body: movement, timers, state machines. |
+| `void Update()` | Once per rendered frame, `dt` = frame time, after that frame's ticks. | Per-frame work: one-frame input edges, camera follow, smoothing, display-rate UI. |
 | `void Spec()` | When the engine runs the script in "spec mode". | Runtime-spec behavior. Most scripts don't need this. |
 | `void TestEditor()` | When the engine runs the script in editor test mode. | Editor-side tests. Most scripts don't need this. |
 
@@ -314,7 +314,7 @@ Each of the inspector/editor hooks also accepts an explicit `(ScriptContext& ctx
 
 You don't have to declare `ScriptContext& ctx` to use `ctx`. The transpiler auto-injects it into hook bodies through a small prelude. Same for `obj` (the current object) and `dt` (the frame delta in tick-style hooks). You can still take them as parameters if you prefer to be explicit.
 
-**What is *not* a hook:** `OnEnable`, `OnDisable`, `OnDestroy`, `OnTriggerEnter`, `Awake`, `Start` (use `Begin`), and the Unity-style update variants like `FixedUpdate` or `LateUpdate`. The recognized hook list above is exhaustive. If you write a method with one of those names, it just becomes a regular function that nothing calls.
+**What is *not* a hook:** `OnEnable`, `OnDisable`, `OnDestroy`, `OnTriggerEnter`, `Awake`, `Start` (use `Begin`), and `LateUpdate`. (`FixedUpdate` exists as a physics-step hook, with `dt` set to the physics step.) The recognized hook list above is exhaustive. If you write a method with one of those names, it just becomes a regular function that nothing calls.
 
 A complete minimal lifecycle example:
 

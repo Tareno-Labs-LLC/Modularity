@@ -1108,6 +1108,16 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
             {}
         },
         {
+            "World",
+            "hasWorld",
+            "worldEnabled",
+            {},
+            {"world"},
+            {},
+            {},
+            {}
+        },
+        {
             "ShadowCaster2D",
             "hasShadowCaster2D",
             "shadowCaster2dEnabled",

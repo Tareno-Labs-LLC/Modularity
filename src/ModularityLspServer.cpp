@@ -981,10 +981,10 @@ void ModularityLspServer::handleSignatureHelp(const JsonDocument& request) {
          it->second.analysis.isModuMako ||
          it->second.analysis.language == ScriptLanguageServiceLanguage::C)) {
         if (callCtx.functionName == "Begin") signatureLabel = "void Begin()";
-        else if (callCtx.functionName == "TickUpdate") signatureLabel = "void TickUpdate(float deltaTime)";
+        else if (callCtx.functionName == "TickUpdate") signatureLabel = "void TickUpdate(float deltaTime)  // fixed tick: deltaTime = 1 / Tick Rate";
         else if (callCtx.functionName == "Spec") signatureLabel = "void Spec()";
         else if (callCtx.functionName == "TestEditor") signatureLabel = "void TestEditor()";
-        else if (callCtx.functionName == "Update") signatureLabel = "void Update(float deltaTime)";
+        else if (callCtx.functionName == "Update") signatureLabel = "void Update(float deltaTime)  // every rendered frame: deltaTime = frame time";
     }
     if (signatureLabel.empty()) {
         signatureLabel = callCtx.functionName + "(...)";

@@ -322,7 +322,19 @@ private:
 
     void customEventAction(int playerNr, nByte eventCode,
                            const ExitGames::Common::Object& eventContent) override {
-        if (eventContent.getType() != ExitGames::Common::TypeCode::BYTEARRAY) return;
+        // A raised byte array arrives as TypeCode::BYTE with one dimension.
+        // TypeCode::BYTEARRAY is documented "internal only" and never reaches a
+        // listener, so checking for it dropped every event - spawns, avatar poses,
+        // state sync, RPCs - from every other player.
+        if (eventContent.getType() != ExitGames::Common::TypeCode::BYTE ||
+            eventContent.getDimensions() != 1) {
+            setError(Net::ErrorCode::OperationFailed, 0,
+                     "Dropped event " + std::to_string(static_cast<int>(eventCode)) + " from player " +
+                         std::to_string(playerNr) + ": payload is not a byte array (type " +
+                         std::to_string(static_cast<int>(eventContent.getType())) + ", dimensions " +
+                         std::to_string(static_cast<int>(eventContent.getDimensions())) + ").");
+            return;
+        }
         const auto& array =
             static_cast<const ExitGames::Common::ValueObject<nByte*>&>(eventContent);
         const nByte* data = array.getDataCopy();
@@ -422,6 +434,9 @@ private:
     }
 
     void onPlayerPropertiesChange(int playerNr, const ExitGames::Common::Hashtable& changes) override {
+        // A player's nickname travels as a property too. Refresh the cached list so
+        // Net.NicknameOf follows a name that changed after they joined.
+        rebuildPlayerList();
         const PlayerId id = static_cast<PlayerId>(playerNr);
         forEachStringPair(changes, [this, id](const std::string& key, const std::string& value) {
             queue([this, id, key, value] {

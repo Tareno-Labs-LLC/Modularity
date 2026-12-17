@@ -1106,7 +1106,7 @@ ensure_linux_dependencies() {
             need_install=1
             missing+=("vulkan-dev")
         fi
-        for module in sndfile opusfile; do
+        for module in sndfile opusfile libcurl; do
             if ! pkg-config --exists "${module}"; then
                 need_install=1
                 missing+=("${module}")
@@ -1133,8 +1133,8 @@ ensure_linux_dependencies() {
     local -a optional_pkgs=()
     local -a glslc_candidates=()
     case "${pkg_manager}" in
-        apt)
-            core_pkgs=(build-essential cmake pkg-config git git-lfs zlib1g-dev)
+        apt) # eh, idk if Modularity exactly likes all of the packages, debian does have a habit of being outdated lmfao.
+            core_pkgs=(build-essential cmake pkg-config git git-lfs zlib1g-dev libcurl4-openssl-dev)
             x11_pkgs=(libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev)
             graphics_pkgs=(libgl1-mesa-dev libegl1-mesa-dev libwayland-dev)
             vulkan_pkgs=(libvulkan-dev vulkan-tools glslang-tools)
@@ -1143,7 +1143,7 @@ ensure_linux_dependencies() {
             glslc_candidates=(glslc shaderc)
             ;;
         dnf)
-            core_pkgs=(gcc gcc-c++ make cmake pkgconf-pkg-config git git-lfs zlib-devel)
+            core_pkgs=(gcc gcc-c++ make cmake pkgconf-pkg-config git git-lfs zlib-devel libcurl-devel)
             x11_pkgs=(libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel)
             graphics_pkgs=(mesa-libGL-devel mesa-libEGL-devel wayland-devel)
             vulkan_pkgs=(vulkan-loader-devel vulkan-tools glslang)
@@ -1152,7 +1152,7 @@ ensure_linux_dependencies() {
             glslc_candidates=(shaderc shaderc-devel)
             ;;
         pacman)
-            core_pkgs=(base-devel cmake pkgconf git git-lfs zlib)
+            core_pkgs=(base-devel cmake pkgconf git git-lfs zlib curl)
             x11_pkgs=(libx11 libxrandr libxinerama libxcursor libxi)
             graphics_pkgs=(mesa wayland)
             vulkan_pkgs=(vulkan-headers vulkan-tools glslang)
@@ -1160,8 +1160,8 @@ ensure_linux_dependencies() {
             optional_pkgs=(ccache)
             glslc_candidates=(shaderc)
             ;;
-        zypper)
-            core_pkgs=(gcc gcc-c++ make cmake pkg-config git git-lfs zlib-devel)
+        zypper) # Since WHEN did this exist?
+            core_pkgs=(gcc gcc-c++ make cmake pkg-config git git-lfs zlib-devel libcurl-devel)
             x11_pkgs=(libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel)
             graphics_pkgs=(Mesa-libGL-devel Mesa-libEGL-devel wayland-devel)
             vulkan_pkgs=(vulkan-devel vulkan-tools glslang)
@@ -1169,8 +1169,8 @@ ensure_linux_dependencies() {
             optional_pkgs=(ccache)
             glslc_candidates=(shaderc shaderc-devel)
             ;;
-        xbps)
-            core_pkgs=(base-devel cmake pkg-config git git-lfs zlib-devel)
+        xbps) # You Too?
+            core_pkgs=(base-devel cmake pkg-config git git-lfs zlib-devel libcurl-devel)
             x11_pkgs=(libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel)
             graphics_pkgs=(MesaLib-devel wayland-devel)
             vulkan_pkgs=(Vulkan-Headers vulkan-loader-devel Vulkan-Tools glslang)
@@ -1522,13 +1522,18 @@ install_desktop_integration() {
     local editor_bin="${build_dir}/install/bin/Modularity"
     if [[ -x "${editor_bin}" ]]; then
         local editor_desktop="${applications_dir}/Modularity.desktop"
+        # *Sigh* fine, i'll make it quote automatically, guess I forgot to implement it in the first place.
+        local exec_path="${editor_bin//\\/\\\\}"
+        exec_path="${exec_path//\"/\\\"}"
+        exec_path="${exec_path//\`/\\\`}"
+        exec_path="${exec_path//\$/\\\$}"
         cat > "${editor_desktop}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Modularity
 GenericName=Game Engine
 Comment=Modularity Game Engine Editor
-Exec=${editor_bin} %F
+Exec="${exec_path}" %F
 Icon=${icon_dst}
 Terminal=false
 Categories=Development;IDE;

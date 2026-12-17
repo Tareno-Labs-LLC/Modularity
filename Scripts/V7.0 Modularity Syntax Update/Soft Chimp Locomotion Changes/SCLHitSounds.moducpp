@@ -1,0 +1,133 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Use typed SceneObj references and automatic Inspector tabs as in SCLBody.
+//    Keep legacy SoundSet fields, labels, slots and tag fallbacks. Optional
+//    tag arguments, [DefaultSoundSet] and [FallbackSoundSet] build a lookup
+//    from per-component metadata. These are proposed additions to SoundSet.
+// 2. ContactSet stores up to 16 unique collider IDs and captured surface tags.
+//    Prune checks live contacts and swap-removes stale entries in reverse
+//    order (not Exit events, because mesh seams may still be touching).
+// 3. Timer replaces the magic float cooldown. Running is true only while
+//    positive time remains; timer advances before TickUpdate.
+// 4. InputXR.Controller(leftHand) selects the existing controller proxy.
+//    It must not allocate or access an inactive session unsafely.
+// 5. SoundSets.ChooseForTag uniformly picks a nonempty sound from the four
+//    existing slots, returning "" for an empty set after explicit fallback. Keep SCLSurfaceHaptics.h
+//    and the existing envelope/curve algorithms unchanged.
+// 6. MotionHistory.Sample uses the original frame delta and rejects tracking
+//    discontinuities (>0.1 s frame or >12 m/s); every sample updates history.
+//    Use PhysicsPose as a value snapshot with Transform fallback.
+// 7. Preserve cached incoming velocity, contact normal, per-hand seed,
+//    collision order, haptic profile calibration and audio impact behavior.
+//    See SCL-V7-Implementation-Notes.md for contracts and migration.
+
+add ModuCPP;
+add ModuEngine;
+add ModuInput.XR;
+#include "SCLSurfaceHaptics.h"
+
+public class SCLHitSounds : ModuNode {
+    [Tab("Settings")]
+    public bool leftHand = true;
+    public SceneObj handTargetRef;
+    [Range(0, 1)] public float hapticAmplitude = 0.15f;
+    [Range(0, 0.5f)] public float hapticDuration = 0.15f;
+    [Range(0.5f, 10)] public float hardHitSpeed = 4;
+    [Range(0, 1)] public float quietHitVolume = 0.08f;
+    [Range(0, 1)] public float loudHitVolume = 1;
+    [Range(0, 1)] public float soundHapticMix = 0.65f;
+    [Range(0, 2)] public float indexHapticGain = 0.85f;
+    [Range(0, 2)] public float questHapticGain = 1;
+    [Range(0.02f, 0.3f)] public float impactCooldown = 0.07f;
+
+    [Tab("Sounds")]
+    [SoundSet("Water", "Water")] private string[4] water;
+    [SoundSet("Stone / Concrete", "Stone", "Concrete")] private string[4] stone;
+    [SoundSet("Rough Stone", "RoughStone", "Rough Stone", "Rock")] [FallbackSoundSet(stone)] private string[4] roughStone;
+    [SoundSet("Tree", "Tree")] private string[4] tree;
+    [SoundSet("Grass", "Grass")] private string[4] grass;
+    [SoundSet("Snow", "Snow")] private string[4] snow;
+    [SoundSet("Dirt", "Dirt")] private string[4] dirt;
+    [SoundSet("Sand", "Sand")] private string[4] sand;
+    [SoundSet("Metal", "Metal")] private string[4] metal;
+    [SoundSet("Glass", "Glass")] private string[4] glass;
+    [SoundSet("Wood", "Wood")] private string[4] wood;
+    [SoundSet("Carpet", "Carpet")] private string[4] carpet;
+    [SoundSet("Untagged")] [DefaultSoundSet] private string[4] untagged;
+
+    private SCLHaptics::Pattern pattern;
+    private ContactSet contacts = ContactSet(16);
+    private Timer cooldown;
+    private MotionHistory targetMotion;
+    private MotionHistory handMotion;
+    private vec3 approachVelocity = (0, 0, 0);
+
+    void Begin() to {
+        contacts.Clear();
+        cooldown.Stop();
+        targetMotion.Reset();
+        handMotion.Reset();
+        approachVelocity = (0, 0, 0);
+        pattern = SCLHaptics::Pattern();
+        pattern.seed = leftHand ? 1234567 : 7654321;
+    }
+
+    void TickUpdate() {
+        if (dt <= 0) then return;
+        vec3 hand = ctx.PhysicsPose().position;
+        vec3 target = handTargetRef ? handTargetRef.Transform.position : hand;
+        approachVelocity = targetMotion.Sample(target, dt, 0.1f, 12);
+        vec3 slideVelocity = handMotion.Sample(hand, dt, 0.1f, 12);
+        contacts.Prune(CurrentObject().Id());
+
+        float slideSpeed = 0;
+        vec3 normal;
+        if (contacts.Count > 0 && ctx.GetContactNormal(normal)) {
+            string tag = contacts.LastTag;
+            SCLHaptics::Surface material = SCLHaptics::surface(tag);
+            if (!pattern.active && pattern.material != material) {
+                pattern.material = material;
+                pattern.clip = SCLSoundEnvelopes::find(SoundSets.ChooseForTag(tag));
+                pattern.textureAge = 0;
+            }
+            slideSpeed = Math.Length(Math.ProjectOnPlane(slideVelocity, normal));
+        }
+        EmitHaptic(slideSpeed);
+    }
+
+    void EmitHaptic(float slideSpeed) {
+        // Keep inactive/untracked reset behavior, including collision impacts.
+        if (!InputXR.Active()) {
+            pattern.active = false;
+            return;
+        }
+        auto controller = InputXR.Controller(leftHand);
+        if (!controller.Tracked) {
+            pattern.active = false;
+            return;
+        }
+        string profile = controller.InteractionProfile;
+        bool index = profile.find("/valve/index_controller") != string::npos;
+        bool quest = profile.find("touch_controller") != string::npos || profile.find("touch_plus_controller") != string::npos;
+        float gain = index ? indexHapticGain : quest ? questHapticGain : 1.0f;
+        SCLHaptics::Pulse pulse = pattern.tick(dt, contacts.Count > 0, slideSpeed, hapticAmplitude / 0.15f, hapticDuration, soundHapticMix, index, gain);
+        if (pulse.amplitude > 0 && pulse.duration > 0) controller.HapticPulse(pulse.amplitude, pulse.duration, pulse.frequency);
+    }
+
+    OnCollideEnter(Col other) {
+        if (!other || (*other).tag == "Player") then return;
+        string tag = (*other).tag;
+        if (contacts.Contains((*other).id)) then return;
+        contacts.TryAdd((*other).id, tag);
+        if (cooldown.Running) then return;
+        vec3 normal;
+        float speed = ctx.GetContactNormal(normal) ? Math.Max(0, -glm::dot(approachVelocity, normal)) : 0;
+        cooldown.Start(Math.Max(0.02f, impactCooldown));
+        string clip = SoundSets.ChooseForTag(tag);
+        float loudness = SCLHaptics::volume(speed, hardHitSpeed, quietHitVolume, loudHitVolume);
+        if (!clip.IsEmpty()) then audio.PlayOneShot(clip, loudness);
+        pattern.impact(SCLHaptics::surface(tag), speed, hardHitSpeed, clip);
+    }
+
+}

@@ -2052,6 +2052,15 @@ void Engine::renderLauncher() {
         }
     }
     if (!launcherIntroSoundPlayed) {
+        // ModuHub already played its own chime and set MODUHUB_LAUNCHED when it started
+        // us, so skip the engine's boot sound rather than playing two in a row.
+        static const bool startedByModuHub = []() {
+            const char* v = std::getenv("MODUHUB_LAUNCHED");
+            return v && *v && std::string(v) != "0";
+        }();
+        if (startedByModuHub) launcherIntroSoundPlayed = true;
+    }
+    if (!launcherIntroSoundPlayed) {
         // One-shot so that any other UI sound (like the card click) can layer on top
         // instead of cutting the intro chime off mid-play.
         playEditorFeedbackOneShot("Resources/Sounds/ModuIntro.mp3", 0.85f, EditorFeedbackSoundCategory::Boot);
@@ -2577,10 +2586,13 @@ void Engine::renderLauncher() {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, sectionInnerPadding);
         // Force transparent ChildBg for the section AND its subpanels so the rounded
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        // NoBackground too: ModuGUI draws its recessed child bevel even on a transparent child,
+        // which framed the whole page a second time around the group panels.
         ImGui::BeginChild("LauncherActiveSection",
                           ImVec2(contentW, contentH),
                           false,
-                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                          ImGuiWindowFlags_NoBackground);
         ImGui::PopStyleVar(); // WindowPadding (only applies to the BeginChild above)
 
         auto toLower = [](std::string value) {
@@ -2600,9 +2612,9 @@ void Engine::renderLauncher() {
             const ImVec2 innerSize(std::max(16.0f, size.x - groupPadX * 2.0f),
                                    std::max(16.0f, size.y - topInset - groupPadY));
             ImGui::SetCursorScreenPos(ImVec2(pos.x + groupPadX, pos.y + topInset));
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::BeginChild(id, innerSize, false);
-            ImGui::PopStyleColor();
+            // Layout-only child: NoBackground skips the child bevel that would draw a second
+            // frame inside the group box.
+            ImGui::BeginChild(id, innerSize, false, ImGuiWindowFlags_NoBackground);
         };
         auto endGroupPanel = [&]() { ImGui::EndChild(); };
 
@@ -4272,9 +4284,8 @@ void Engine::renderLauncher() {
             // Each category keeps its own scroll position instead of inheriting
             // the previous page's offset and opening halfway down its controls.
             ImGui::PushID(settingsCategory);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-            ImGui::BeginChild("##SettingsScroll", ImVec2(0.0f, -40.0f * uiScale), false);
-            ImGui::PopStyleColor();
+            ImGui::BeginChild("##SettingsScroll", ImVec2(0.0f, -40.0f * uiScale), false,
+                              ImGuiWindowFlags_NoBackground);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (1.0f - settingsReveal) * 10.0f * uiScale);
 
             const float controlW = std::min(340.0f * uiScale,
@@ -6704,6 +6715,7 @@ void Engine::renderProjectBrowserPanel() {
                             if (ImGui::Selectable(option.label.c_str(), selected)) {
                                 if (!selected) {
                                     physicsSettings.backend = option.id;
+                                    resetWorldStreaming();
                                     if (physics) physics->shutdown();
                                     physics = CreatePhysicsBackend(physicsSettings.backend);
                                     if (physics) {
@@ -7915,6 +7927,20 @@ void Engine::renderProjectBrowserPanel() {
             changed |= DrawSettingRow(Loc::T("SETTINGS_PLAYER_CURSOR_DEFAULTS", "Cursor Defaults"), Loc::T("SETTINGS_PLAYER_CURSOR_DEFAULTS_DESC", "Initial cursor lock and visibility."), [&]() {
                 bool rowChanged = ImGui::Checkbox("Locked##CursorLocked", &player.cursorLocked);
                 rowChanged |= ImGui::Checkbox("Visible##CursorVisible", &player.cursorVisible);
+                return rowChanged;
+            });
+        }
+        if (DrawSettingSection("[T]", "Script Timing",
+                               "How often script TickUpdate() runs. Update() always runs once per rendered frame.")) {
+            changed |= DrawSettingRow("Tick Rate",
+                                      "Ticks per second for TickUpdate(). Each tick runs with the same dt (1 / Tick Rate), so movement and timers behave the same on a 30 Hz and a 240 Hz display. A slow frame runs several ticks (at most 8) and a fast frame may run none. 0 runs one tick per frame with the frame time, which is how projects behaved before this setting existed. Update() is not affected.",
+                                      [&]() {
+                bool rowChanged = ImGui::DragInt("##PlayerScriptTickRate", &player.scriptTickRate, 1.0f, 0, 1000,
+                                                 player.scriptTickRate == 0 ? "Every frame" : "%d Hz");
+                if (rowChanged) player.scriptTickRate = std::clamp(player.scriptTickRate, 0, 1000);
+                if (player.scriptTickRate > 0) {
+                    ImGui::TextDisabled("TickUpdate dt = %.2f ms", 1000.0f / static_cast<float>(player.scriptTickRate));
+                }
                 return rowChanged;
             });
         }

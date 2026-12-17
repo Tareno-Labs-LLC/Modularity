@@ -44,6 +44,12 @@ public:
     virtual bool refreshObject(const SceneObject& obj) = 0;
     virtual bool raycastClosest(const glm::vec3& origin, const glm::vec3& dir, float distance, int ignoreId, glm::vec3* hitPos = nullptr,glm::vec3* hitNormal = nullptr, float* hitDistance = nullptr, int* hitActorId = nullptr, glm::vec3* hitActorVelocity = nullptr, float* hitStaticFriction = nullptr, float* hitDynamicFriction = nullptr) const = 0;
     virtual void onPlayStart(const std::vector<SceneObject>& objects) = 0;
+    // Streamed world tiles (World::Streamer): static terrain colliders registered / removed while playing.
+    // `tile` is a transient Terrain object that is not part of the scene. Defaults: unsupported.
+    virtual bool addStreamedTerrain(const SceneObject& tile) { (void)tile; return false; }
+    virtual void removeStreamedTerrain(int tileId) { (void)tileId; }
+    // Bumps whenever play starts / stops (all bodies are rebuilt), so the streamer can re-register tiles.
+    virtual uint32_t playEpoch() const { return 0; }
     virtual void onPlayStop() = 0;
     virtual void simulate(float deltaTime, std::vector<SceneObject>& objects) = 0;
     virtual void drainCollisionEvents(std::vector<PhysicsCollisionEvent>& outEvents) = 0;

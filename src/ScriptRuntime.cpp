@@ -2857,6 +2857,28 @@ ImTextureID ScriptContext::GetUIImageTexture(const std::string& path, int* outWi
     return engine->getUIImageTextureFromScript(path, outWidth, outHeight);
 }
 
+bool ScriptContext::DrawObjectReferenceField(const char* label, std::string& objectRef, const char* typeName,
+                                             int requiredComponent) {
+#if MODULARITY_RUNTIME_ONLY
+    (void)label; (void)objectRef; (void)typeName; (void)requiredComponent;
+    return false;
+#else
+    if (!engine) return false;
+    return engine->drawScriptObjectReferenceField(*this, label, objectRef, typeName, requiredComponent);
+#endif
+}
+
+bool ScriptContext::DrawAssetReferenceField(const char* label, std::string& assetPath, int assetKind,
+                                            const char* typeName) {
+#if MODULARITY_RUNTIME_ONLY
+    (void)label; (void)assetPath; (void)assetKind; (void)typeName;
+    return false;
+#else
+    if (!engine) return false;
+    return engine->drawScriptAssetReferenceField(label, assetPath, assetKind, typeName);
+#endif
+}
+
 std::string ScriptContext::GetSelectedFilePath() const {
     if (!engine) {
         return {};
@@ -3517,7 +3539,7 @@ ScriptRuntime::Module* ScriptRuntime::getModule(const fs::path& binaryPath) {
 }
 
 void ScriptRuntime::tickModule(const fs::path& binaryPath, ScriptContext& ctx, float deltaTime,
-                               bool runSpec, bool runTest) {
+                               int tickCount, float tickDeltaTime, bool runSpec, bool runTest) {
     ScriptContextBinding binding(ctx);
     Module* mod = getModule(binaryPath);
     if (!mod) return;
@@ -3529,9 +3551,15 @@ void ScriptRuntime::tickModule(const fs::path& binaryPath, ScriptContext& ctx, f
         if (!ctx.object || !ctx.script) return;
     }
 
+    // Fixed-step ticks first, then the per-frame Update (the same order as Unity's FixedUpdate
+    // and Update). A script may define either or both.
     if (mod->tickUpdate) {
-        mod->tickUpdate(ctx, deltaTime);
-    } else if (mod->update) {
+        for (int tick = 0; tick < tickCount; ++tick) {
+            mod->tickUpdate(ctx, tickDeltaTime);
+            if (!ctx.object || !ctx.script) return;
+        }
+    }
+    if (mod->update) {
         mod->update(ctx, deltaTime);
     }
 

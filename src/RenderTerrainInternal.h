@@ -2,6 +2,7 @@
 // Internal to the renderer: the Terrain component's GPU state (RenderTerrain.cpp), shared with
 // Rendering.cpp, which owns the main pass and the shadow passes that consume it.
 #include "Rendering.h"
+#include "World/OceanTypes.h"
 
 #include <array>
 #include <memory>
@@ -49,6 +50,16 @@ struct Renderer::TerrainState {
         uint64_t densityTextureRevision = 0;
         float heightMinY = 0.0f;   // terrain-local metres over all samples (grass tile culling)
         float heightMaxY = 0.0f;
+        // Coarse grass coverage (RenderGrass.cpp): max grass weight per 4 m cell of the splat map, so tiles with no grass
+        // (forest floor, sand, roads) are never submitted.
+        std::vector<uint8_t> grassMask;
+        int grassMaskN = 0;
+        uint64_t grassMaskRevision = 0;
+        const void* grassMaskBuffer = nullptr;
+        // Impostor trees (RenderBillboards.cpp): one VBO + VAO per tile, rebuilt when billboardRevision changes.
+        GLuint billboardVbo = 0, billboardVao = 0;
+        uint64_t billboardRevision = 0;
+        int billboardCount = 0;
     };
 
     // The chunk meshes one terrain contributes to one view / shadow pass.
@@ -81,6 +92,19 @@ struct Renderer::TerrainState {
     };
 
     std::unordered_map<int, Entry> entries;
+
+    // Streamed world tiles (World::Streamer) live outside the scene: their objects are indexed after the
+    // scene's own (objectIndex >= objects.size()). Slots are never erased while the streamer runs, so
+    // indices are stable for the frame.
+    const std::vector<SceneObject>* streamed = nullptr;
+    const SceneObject& objectAt(const std::vector<SceneObject>& objects, int index) const {
+        const size_t i = static_cast<size_t>(index);
+        return i < objects.size() ? objects[i] : (*streamed)[i - objects.size()];
+    }
+    // Layer texture arrays are shared by every terrain / tile that uses the same layer settings, so 300
+    // streamed tiles cost one set of arrays instead of 300.
+    struct SharedLayers { GLuint albedo = 0; GLuint normal = 0; uint64_t lastUse = 0; };
+    std::unordered_map<uint64_t, SharedLayers> sharedLayers;
     std::vector<Mesh*> viewPool;
     std::vector<Batch> viewBatches;
     std::vector<Mesh*> shadowPool;
@@ -101,6 +125,33 @@ struct Renderer::TerrainState {
                        const glm::vec3& cameraPosition, std::vector<SceneRenderItem>& items);
     Surface surface(const SceneObject& object) const;
     void release();
+
+    // ---- Impostor trees (RenderBillboards.cpp) ---------------------------------------------------------
+    World::BillboardParams billboards;           // copied from Renderer::setBillboards each frame
+    GLuint billboardAtlas = 0;                   // 2D array, one 1024^2 RGBA layer per tree type
+    std::string billboardAtlasKey;
+    uint64_t billboardUniformEpoch = ~0ull;
+    std::vector<glm::vec4> billboardRects;       // 8 views per type: u0, v0, u1, v1 of the tree inside the atlas image
+    std::vector<glm::vec2> billboardSizes;       // world width / height per type
+    void prepareBillboards(const std::vector<SceneObject>& objects, const std::vector<Batch>& batches);
+    size_t appendBillboardItems(const std::vector<SceneObject>& objects, const glm::mat4& view, const glm::vec3& cameraPosition,
+                                std::vector<SceneRenderItem>& items);
+    void bindBillboards(Renderer& renderer, const Batch& batch, const SceneObject& tile, Shader* shader, const glm::vec3& cameraPosition);
+    void drawBillboards(const Batch& batch, long long& triangles);
+    void releaseBillboards();
+
+    // ---- Infinite ocean (RenderOcean.cpp) ---------------------------------------------------------------
+    World::OceanParams ocean;                 // copied from Renderer::setOcean each frame
+    GLuint oceanNearTex = 0, oceanFarTex = 0;
+    uint64_t oceanNearVersion = 0, oceanFarVersion = 0;
+    std::unique_ptr<Mesh> oceanDummyMesh;     // leader items need a mesh pointer; the ocean draws no vertex data
+    // Uploads changed height grids (main pass; before the pass starts tracking texture bindings).
+    void prepareOcean();
+    // One blended leader item; `anyObject` only has to outlive the frame.
+    size_t appendOceanItem(const SceneObject& anyObject, const glm::mat4& view, const glm::vec3& cameraPosition,
+                           std::vector<SceneRenderItem>& items);
+    void bindOcean(Renderer& renderer, Shader* shader, const glm::vec3& cameraPosition);
+    void drawOcean(Shader* shader, long long& triangles);
 
     // ---- Grass and pond water (RenderGrass.cpp) --------------------------------------------------
     std::array<glm::vec4, 6> viewPlanes{};   // the main pass frustum (set by the caller of gather) for grass tile culling

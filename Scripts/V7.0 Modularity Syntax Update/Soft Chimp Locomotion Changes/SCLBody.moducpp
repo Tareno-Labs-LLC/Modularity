@@ -1,0 +1,105 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Typed SceneObj fields infer ObjectRef; preserve serialized field names
+//    and migrate legacy string IDs to typed handles (no repeated ResolveObject).
+// 2. [Tab("Name")] begins a persistent Inspector tab group for following
+//    public/[Expose]/[ReadOnly] fields. Header stays a section inside the tab.
+//    [Range] aliases Slider; keep the old inspector grammar for custom UI.
+// 3. RollingAverage<vec3> encapsulates a zero-filled fixed-size sample ring.
+//    Resize resets it, Push replaces oldest sample, RotateY rotates every
+//    sample and its mean. See API notes for exact migration behavior.
+// 4. Math.RotateY rotates a direction in degrees with the engine's +Y
+//    convention; ctx.TeleportRigidbodyAround pivots the rig using the
+//    existing teleport backend, retaining current physical velocities.
+// 5. Keep the original frame update cadence and snap-turn latch; skipping
+//    turning while the Power Wheel is open does not rearm the latch.
+// 6. [ReadOnly] live speed is a field rather than an ImGui callback.
+//    Native C++ and existing ctx methods remain available.
+//    Formula details and tests: SCL-V7-Implementation-Notes.md.
+
+add ModuCPP;
+add ModuInput;
+add ModuInput.XR;
+
+public enum SCLTurnMode { Snap, Smooth, Off }
+
+public class SCLBody : ModuNode {
+    [Tab("Bindings")]
+    public SceneObj headRef;
+
+    [Tab("Turning")]
+    public SCLTurnMode turnMode = SCLTurnMode.Smooth;
+    [Range(5, 90)] public float snapTurnDegrees = 45;
+    [Range(30, 360)] public float smoothTurnSpeed = 120;
+    [Range(0.1f, 1)] public float turnStickThreshold = 0.6f;
+    [Header("Flat Testing")] public bool keyboardTurn = true;
+
+    [Tab("Velocity")]
+    [Range(1, 32)] public int velocityHistorySize = 4;
+
+    [Tab("Runtime")]
+    [Expose] [ReadOnly] private float speed;
+
+    private RollingAverage<vec3> history;
+    private vec3 smoothedVelocity;
+    private vec3 lastPosition;
+    private bool havePosition = false;
+    private bool turnStickCentered = true;
+
+    void Begin() to {
+        history.Reset(Math.Max(1, velocityHistorySize));
+        smoothedVelocity = (0, 0, 0);
+        speed = 0;
+        havePosition = false;
+        turnStickCentered = true;
+    }
+
+    void TickUpdate() {
+        if (!ctx.object || dt <= 0) then return;
+        TrackVelocity();
+        UpdateTurning();
+        speed = Math.Length(smoothedVelocity);
+    }
+
+    void TrackVelocity() {
+        vec3 position = CurrentObject().Transform.position;
+        if (havePosition) {
+            history.ResizeIfChanged(Math.Max(1, velocityHistorySize));
+            history.Push((position - lastPosition) / dt);
+            smoothedVelocity = history.Mean;
+        }
+        lastPosition = position;
+        havePosition = true;
+    }
+
+    float TurnInput() {
+        if (InputXR.Active()) then return InputXR.Right.Axis2D("Thumbstick").x;
+        if (!keyboardTurn) then return 0;
+        return (Input.IsKeyDown(GLFW_KEY_E) ? 1.0f : 0.0f) - (Input.IsKeyDown(GLFW_KEY_Q) ? 1.0f : 0.0f);
+    }
+
+    void UpdateTurning() {
+        if (turnMode == SCLTurnMode.Off || ctx.GetSharedValue("pw.wheel.open", "0") == "1") then return;
+        float stick = TurnInput();
+        bool centered = Math.Abs(stick) < turnStickThreshold;
+        if (turnMode == SCLTurnMode.Smooth) {
+            if (!centered) then TurnAroundHead(stick * smoothTurnSpeed * dt);
+            return;
+        }
+        if (centered) then turnStickCentered = true;
+        else if (turnStickCentered) {
+            turnStickCentered = false;
+            TurnAroundHead(stick > 0 ? snapTurnDegrees : -snapTurnDegrees);
+        }
+    }
+
+    void TurnAroundHead(float degrees) {
+        if (Math.Abs(degrees) < 0.0001f) then return;
+        vec3 position = CurrentObject().Transform.position;
+        vec3 pivot = headRef ? headRef.Transform.position : position;
+        lastPosition = ctx.TeleportRigidbodyAround(pivot, degrees);
+        history.RotateY(degrees);
+        smoothedVelocity = Math.RotateY(smoothedVelocity, degrees);
+    }
+}

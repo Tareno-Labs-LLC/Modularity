@@ -1,0 +1,42 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Automatic [ObjectRef] inference is already implemented per developer.
+//    The Inspector uses a field's engine-reference type to choose the picker.
+//    Public references no longer require repetitive [ObjectRef] annotations.
+// 2. SceneObj uses a scene-object picker; AudioSource uses a compatible
+//    component picker. The declared type is also used for LSP completion.
+// 3. Array inference should use the element type and provide a reference list.
+// 4. Private reference fields are not displayed unless [Expose] is used.
+//    [Hide] suppresses Inspector visibility, not public script access.
+// 5. References may be unassigned. Guard optional single references; each
+//    should skip invalid list entries. A reference is not a new component.
+// 6. Sprite, Image, ModuAnimate and Scene are future examples once their
+//    assignment support is available. They are intentionally commented out.
+
+add ModuCPP;
+add ModuEngine;
+public class AutomaticObjectReferences : ModuNode {
+    [Header("Scene Objects")]
+    public SceneObj door;
+    public SceneObj[] indicators;
+
+    [Header("Audio")]
+    public AudioSource interactionSound;
+    public AudioSource[] ambience;
+    [Expose] private SceneObj optionalPrompt;
+    [Hide] public SceneObj runtimeTarget;
+    // Future typed pickers (not assumed implemented):
+    // public Sprite icon;
+    // public Image display;
+    // public ModuAnimate animation;
+    // public Scene destination;
+
+    public void OpenDoor() to {
+        if (door) then door.state(true);
+        if (interactionSound) then interactionSound.Play();
+        if (optionalPrompt) then optionalPrompt.state(false);
+        each indicators.state(true);
+    }
+    public void StopAmbience() to each ambience.Stop();
+}

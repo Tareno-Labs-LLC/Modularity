@@ -7,6 +7,7 @@
 #include "ReverbEnvironment.h"
 #include "TexelSplatSettings.h"
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -620,6 +621,20 @@ struct TerrainRect {
     }
 };
 
+// Impostor tree for the distant forest (World streamer; drawn by RenderBillboards.cpp). 16 bytes, tile-local.
+struct BillboardInstance {
+    float x = 0.0f, y = 0.0f, z = 0.0f;     // tile-local metres (y = absolute ground height)
+    // bits 0-9 scale*16 (0..63.9), 10-13 type, 14-21 yaw (0..255 -> 360 deg), 22-29 mesh rank (0..254), 30 hasMesh
+    uint32_t packed = 0;
+    static uint32_t Pack(float scale, int type, float yawDegrees, int rank, bool hasMesh) {
+        const uint32_t s = static_cast<uint32_t>(std::min(1023.0f, std::max(0.0f, scale * 16.0f)));
+        const uint32_t t = static_cast<uint32_t>(type & 15);
+        float yaw = std::fmod(yawDegrees, 360.0f); if (yaw < 0.0f) yaw += 360.0f;
+        const uint32_t y = static_cast<uint32_t>(yaw / 360.0f * 255.0f) & 255u;
+        return s | (t << 10) | (y << 14) | ((static_cast<uint32_t>(rank) & 255u) << 22) | (hasMesh ? (1u << 30) : 0u);
+    }
+};
+
 struct TerrainComponent {
     bool enabled = true;
     float size = 256.0f;                    // World X/Z extent in metres (before object scale).
@@ -673,6 +688,9 @@ struct TerrainComponent {
     // Optional painted grass density (splatResolution^2, 255 = full). Null = full everywhere.
     // Shares splatRevision: any change to it also bumps the splat revision.
     std::shared_ptr<std::vector<uint8_t>> grassDensity;
+    // Distant-forest impostors (not serialised, owned by the world streamer). Copy-on-write like the other buffers.
+    std::shared_ptr<const std::vector<BillboardInstance>> billboards;
+    uint64_t billboardRevision = 0;
     // Not saved: globally unique ids bumped on every change/load, so renderer, physics and the
     // sidecar writer can tell "same data" from "different data that reuses the allocation".
     uint64_t heightRevision = 0;
@@ -736,6 +754,63 @@ struct TerrainComponent {
         heightDirtyBase = heightRevision;
         splatDirtyBase = splatRevision;
     }
+};
+
+
+// World: an opt-in streamed open world (src/World/WorldStreamer). The object only stores settings; the
+// streamer builds temporary Terrain tiles around the viewer from a `.moduworld` definition. Nothing it
+// creates is ever written to the scene.
+struct WorldComponent {
+    bool enabled = true;
+    std::string definitionPath;             // Project-relative `.moduworld` (see World::Definition).
+    float viewDistance = 12000.0f;          // Metres of terrain drawn around the viewer (coarse tiles far out).
+    float collisionDistance = 700.0f;       // Metres within which fine tiles get a physics heightfield.
+    float splitFactor = 1.7f;               // A tile splits into 4 finer tiles within splitFactor * its size.
+    int maxCollisionTiles = 48;
+    int tileCacheSize = 96;                 // Built-but-hidden tiles kept to avoid reloading on direction changes.
+    int tilesPerFrame = 2;                  // Finished tiles integrated per frame (GPU / physics budget).
+    int workerThreads = 2;
+    int fineResolution = 129;               // Height samples per tile side (all levels).
+    bool streamInEditor = true;             // Also stream around the editor camera outside play mode.
+    bool showTileBounds = false;            // Debug: tint tiles by level.
+    // Mall reservation override: replaces the definition's "mall" reservation without editing the file.
+    bool overrideMall = false;
+    glm::vec2 mallCenter = glm::vec2(12.0f, -14.0f);
+    glm::vec2 mallHalfSize = glm::vec2(400.0f, 400.0f);
+    float mallRotationDegrees = 0.0f;
+    // Vegetation: name of a scene object with an Instancer component whose prototypes (and their template
+    // objects) form the library. Trees / bushes / rocks are placed on fine tiles from the geography.
+    std::string vegetationLibrary = "World Vegetation Library";
+    float vegetationDensity = 1.0f;         // multiplier on trees per hectare (quality tier)
+    float forestMaxTreesPerHectare = 1100.0f;   // dense-forest ceiling of the forest mask (sparse ~150, medium ~350, dense ~650-900)
+    int treeBillboardLevels = 3;            // tile levels 0..N get impostor trees (0 = only mesh-tree tiles)
+    // Grass on fine tiles (GPU grass of the Terrain renderer). Colours are tuned to melt into the ground layer at distance.
+    float grassDistance = 75.0f;
+    float grassDensityScale = 1.0f;
+    glm::vec3 grassBaseColor = glm::vec3(0.07f, 0.14f, 0.04f);
+    glm::vec3 grassTipColor = glm::vec3(0.30f, 0.44f, 0.12f);
+    glm::vec3 grassDryColor = glm::vec3(0.45f, 0.40f, 0.22f);
+    // Streetlights at night: pooled real lights (the nearest lamps) + emissive lamp heads. Strength 0 = always off.
+    float streetlightStrength = 1.0f;
+    float streetlightIntensity = 5.0f;
+    float streetlightRange = 28.0f;
+    float treeMeshDistance = 45.0f;         // all mesh trees inside this distance; beyond it they thin out (see treeMeshFadeDistance)
+    float treeMeshFadeDistance = 150.0f;    // no mesh trees beyond this distance (impostors only)
+    // Infinite ocean (RenderOcean.cpp): surface at the definition's sea level, Gerstner waves, depth shading.
+    bool oceanEnabled = true;
+    float oceanWaveAmplitude = 1.0f;        // multiplier on every wave height
+    float oceanWaveLength = 1.0f;           // multiplier on every wavelength
+    float oceanWaveSpeed = 1.0f;
+    float oceanWindDegrees = 25.0f;         // direction the swell travels toward, degrees from +X toward +Z
+    float oceanChoppiness = 0.8f;
+    float oceanClarity = 14.0f;             // metres of depth that hide 63% of the sea floor
+    float oceanFoam = 0.7f;
+    float oceanReflection = 1.0f;
+    int oceanQuality = 2;                   // 0 low (Quest), 1 medium, 2 high
+    glm::vec3 oceanShallowColor = glm::vec3(0.10f, 0.45f, 0.50f);
+    glm::vec3 oceanDeepColor = glm::vec3(0.035f, 0.20f, 0.36f);
+    // Terrain material layers shared by every tile (R grass, G forest floor, B sand, A rock).
+    TerrainLayer layers[4];
 };
 
 enum class SceneCameraType {
@@ -1782,6 +1857,18 @@ struct NetworkIdentityComponent {
     bool runtimeSpawned = false;
 };
 
+// Runtime-only (never serialized): the spawn / despawn effect currently playing on an
+// object. The engine drives it for networked objects; the renderer reads it per draw.
+// visible runs 0 (hidden) .. 1 (fully shown); y0/y1 are the world heights the front sweeps.
+struct SpawnEffectState {
+    bool active = false;
+    float visible = 1.0f;
+    glm::vec3 color = glm::vec3(0.2f, 0.9f, 1.0f);
+    float y0 = 0.0f;
+    float y1 = 2.2f;
+    float edge = 0.12f;
+};
+
 struct NetworkManagerComponent {
     bool enabled = true;
     std::string appId;
@@ -1796,6 +1883,16 @@ struct NetworkManagerComponent {
     int sendRateHz = 20;
     int serializationRateHz = 10;
     int maxOutboundBytesPerSecond = 0;
+    // Spawn / despawn effect for networked objects. 0 = none, 1 = Digital Materialize
+    // (a glowing scanline front sweeps up the object).
+    int spawnEffect = 1;
+    float spawnEffectDuration = 1.6f;
+    float despawnEffectDuration = 1.2f;
+    glm::vec3 spawnEffectColor = glm::vec3(0.2f, 0.9f, 1.0f);
+    float spawnEffectHeight = 2.2f;
+    float spawnEffectEdge = 0.12f;
+    // Remove (with the despawn effect) everything a player owns when they leave the room.
+    bool despawnOnOwnerLeave = true;
 };
 
 class SceneObject {
@@ -1841,6 +1938,7 @@ public:
     NetworkIdentityComponent networkIdentity;
     bool hasNetworkManager = false;
     NetworkManagerComponent networkManager;
+    SpawnEffectState spawnFx;
     bool isExpanded = true;
     std::string meshPath;  // Path to imported model file
     int meshId = -1;       // Index into loaded mesh caches (OBJLoader / ModelLoader)
@@ -1891,6 +1989,8 @@ public:
     InstancerComponent instancer;
     bool hasTerrain = false;
     TerrainComponent terrain;
+    bool hasWorld = false;
+    WorldComponent world;
     bool hasXROrigin = false;
     XROriginComponent xrOrigin;
     bool hasXRCamera = false;
@@ -2181,6 +2281,7 @@ inline void EnsureInspectorComponentMetadata(SceneObject& obj) {
     if (obj.hasReverbZone) presentKeys.push_back("reverb_zone");
     if (obj.hasInstancer) presentKeys.push_back("instancer");
     if (obj.hasTerrain) presentKeys.push_back("terrain");
+    if (obj.hasWorld) presentKeys.push_back("world");
     if (obj.hasXROrigin) presentKeys.push_back("xr_origin");
     if (obj.hasXRCamera) presentKeys.push_back("xr_camera");
     if (obj.hasXRController) presentKeys.push_back("xr_controller");

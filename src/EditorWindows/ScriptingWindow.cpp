@@ -192,10 +192,10 @@ namespace {
         if (language == ScriptEditorLanguage::Cpp || language == ScriptEditorLanguage::C ||
             language == ScriptEditorLanguage::Mako || language == ScriptEditorLanguage::ModuCPP) {
             addIdentifier("Begin", "Script callback");
-            addIdentifier("TickUpdate", "Script callback");
+            addIdentifier("TickUpdate", "Fixed-rate tick (Tick Rate in Project Settings)");
             addIdentifier("Spec", "Script callback");
             addIdentifier("TestEditor", "Script callback");
-            addIdentifier("Update", "Script callback");
+            addIdentifier("Update", "Per-frame callback");
             addIdentifier("ModuNode", "Preferred ModuCPP script base");
             addIdentifier("ModuBehaviour", "Legacy ModuCPP script base");
             addIdentifier("ModuCPP", "Core ModuCPP script API");
@@ -484,10 +484,10 @@ namespace {
         auto language = ScriptLanguageService::analyzeDocument(path, buffer);
         if (language.language == ScriptEditorLanguage::Cpp || language.language == ScriptEditorLanguage::C) {
             language.functionSignatures["Begin"] = "void Begin()";
-            language.functionSignatures["TickUpdate"] = "void TickUpdate(float deltaTime)";
+            language.functionSignatures["TickUpdate"] = "void TickUpdate(float deltaTime)  // fixed tick";
             language.functionSignatures["Spec"] = "void Spec()";
             language.functionSignatures["TestEditor"] = "void TestEditor()";
-            language.functionSignatures["Update"] = "void Update(float deltaTime)";
+            language.functionSignatures["Update"] = "void Update(float deltaTime)  // every frame";
         }
         editor.SetLanguageDefinition(buildLanguageDefinition(language.language, language.functions, language.defines));
         return language;

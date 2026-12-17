@@ -362,9 +362,9 @@ namespace {
     static std::unordered_map<std::string, std::string> moduCppBuiltinSignatures() {
         return {
             {"Begin", "void Begin()"},
-            {"TickUpdate", "void TickUpdate(float deltaTime)"},
+            {"TickUpdate", "void TickUpdate()  // fixed tick, implicit dt = 1 / Tick Rate"},
             {"FixedUpdate", "void FixedUpdate()  // implicit dt = physics fixed step"},
-            {"Update", "void Update(float deltaTime)"},
+            {"Update", "void Update()  // every rendered frame; implicit dt = frame time"},
             {"Spec", "void Spec()"},
             {"TestEditor", "void TestEditor()"},
             {"RenderEditorWindow", "void RenderEditorWindow()"},
@@ -402,8 +402,8 @@ namespace {
     static std::unordered_map<std::string, std::string> moduMakoBuiltinSignatures() {
         return {
             {"Begin", "Begin()"},
-            {"TickUpdate", "TickUpdate(dt)"},
-            {"Update", "Update(dt)"},
+            {"TickUpdate", "TickUpdate(dt)  // fixed tick, dt = 1 / Tick Rate"},
+            {"Update", "Update(dt)  // every frame, dt = frame time"},
             {"EnsureRigidbody", "EnsureRigidbody(dynamic, useGravity)"},
             {"EnsureCapsuleCollider", "EnsureCapsuleCollider(height, radius)"},
             {"TickStandaloneMovement", "TickStandaloneMovement(state, settings, dt, debug)"},

@@ -136,12 +136,29 @@ Example:
 private vec3 velocity = vec3(0.0f);
 ```
 
+### V7 Inspector Attributes
+Attribute                     | Notes
+`[Range(min, max)]`           | Alias of `[Slider]`. On `vec3` the limits apply to each axis. Inspector-only, never clamps runtime writes.
+`[Min(value)]`                | `float`/`int`. Clamps what the Inspector writes.
+`[Tooltip(text)]`             | Hover text for the field.
+`[Tab(name)]`                 | Starts an Inspector tab holding this field and every following field (until the next `[Tab]`). `[Header]` stays a section inside the tab.
+`[Expose]`                    | Shows (and serializes) a `private` field without making it public.
+`[Hide]`                      | Hides a `public` field from the Inspector; it is still serialized and public to code.
+`[ReadOnly]`                  | Shows a live runtime value, greyed out. ReadOnly fields are runtime state and are **not** serialized.
+`[SoundSet(label, tags...)]`  | Extra arguments are the collision tags this set answers to in `SoundSets.ChooseForTag(tag)` (default: the label).
+`[FallbackSoundSet(field)]`   | If this set is empty, `ChooseForTag` falls back to `field`.
+`[DefaultSoundSet]`           | The set `ChooseForTag` uses when no tag matches.
+
+Method attribute: `[Button("Label")]` on a parameterless `void` method draws an Inspector button that runs it.
+
+Field types the Inspector understands without `[ObjectRef]`: `SceneObj` (scene object slot), `AudioSource` (slot that only accepts objects with an Audio Source), `SceneObj[]` / `AudioSource[]` (reference lists), `Scene`, `AudioClip` (asset slots storing a project-relative path), `ModuOBJ` (takes either a SceneOBJ from the Hierarchy, stored as `Object.ID-N`, or a packaged `.moduobj` from the Project, stored as its path), `public enum` types (combo box). Inside methods a `SceneObj`/`AudioSource` field is a live handle: `door.state(true)`, `door.position.y += 1`, `sound.Play()`, while still converting to its stored ref string for older helpers.
+
 ## Lifecycle Methods
 These method names are recognized by the transpiler/runtime. `ScriptContext& ctx` is auto-injected when omitted. `float dt` is auto-injected for runtime tick-style hooks where supported.
 ```text
 Begin
-TickUpdate
-Update
+TickUpdate            // fixed tick: dt = 1 / Tick Rate (Project Settings > Player Config > Script Timing)
+Update                // once per rendered frame: dt = frame time
 Spec
 TestEditor
 RenderEditorWindow
@@ -169,6 +186,43 @@ bool IsReady() to timer.Ready;
 int ClampFrame(int frame) to Math.Clamp(frame, 0, 3);
 ```
 For non-`void` methods, the transpiler emits `return <expression>;`. For `void`, it emits `<expression>;`.
+`to` also takes a braced block (`void Reset() to { a = 0; b = 0; }`) or an explicit `return`.
+Inside method bodies `to` right after a closing parenthesis means `then`: `if (door) to door.state(true);`.
+`dt` is available in every method; helpers without a `dt` parameter read the current frame's delta.
+
+## V7 Class-Scope Events
+Declared at class scope like methods. They register once after `Begin()` and are dispatched once per tick, after `TickUpdate()`, in declaration order. None of them block a frame.
+```moducpp
+After(3.0f)        { door.state(true); }          // once, 3 s after Begin (0 = next tick)
+Every(8.0f)        { ambience.Play(); }           // repeats; missed intervals coalesce into one run
+When(alarmActive) to alarm.Play();                // once per false -> true transition (true at start fires)
+While(charging)    { charge += rate * dt; }       // every tick the condition holds
+Until(chargeDone)  { charge += rate * dt; }       // every tick until the condition is first true, then never again
+```
+Delay/interval expressions are sampled at registration. `Every` needs a positive interval (an error is logged otherwise).
+
+## Timer
+`private Timer cooldown;` - a typed countdown (any name). Generated code ticks every Timer field before `TickUpdate()`.
+`Start(seconds)`, `Restart()`, `Pause()`, `Resume()`, `Stop()`; fields `Ready` (stays true until restarted/stopped), `Running`, `Remaining`, `Progress` (0..1). Timers are runtime state (not serialized, reset on play).
+
+## V7 each Forms
+```moducpp
+each objects.state(true);                          // any method, per item
+each sounds.Stop();
+each objects { position = (0, 0, 0); state(true); } // implicit item members
+each (item in objects) { item.position += offset; }
+each (item in objects where item.position.y > 0) to item.state(false);
+each (lights where position.y < 2) to state(false);
+```
+Every form skips unassigned/destroyed references and iterates in list order.
+
+## Other V7 Statements
+- `x = (a, b, c);` and `public vec3 v = (0, 1, 0);` build a `vec2`/`vec3`/`vec4` (2-4 items).
+- `ApplyFields { speed = 2, jump = 4; drag = 0.1f; }` assigns several class fields in source order (only class fields are allowed).
+- `Editor Inspector() { Button("Move") to MoveObject(); }` appends custom Inspector statements after the automatic fields.
+- `public class X : ModuEditor`, or a file wrapped in `#if MODU_EDITOR ... #endif`, is editor-only: method bodies compile out of runtime-only builds.
+- `ctx.PhysicsPose()`, `ctx.PhysicsPose(obj)`, `ctx.RigidbodyVelocity()`, `ctx.RigidbodyAngularVelocity()`, `ctx.ClearRigidbodyVelocity()`, `ctx.IgnoreCollisionWith(obj)`, `ctx.TeleportRigidbodyAround(pivot, degrees)`.
+- `Math.RotateY`, `ExpApproach`, `ClampMagnitude`, `ProjectOnPlane`, `RemoveInwardComponent`, `DampAlongSurface`, `EnsureDirectionalSpeed`, `SpringVelocity`, `AngularSpringVelocity`; `RollingAverage<T>`, `ContactSet`, `MotionHistory`, `Project.LibraryPath(file)`, `InputXR.Controller(isLeft)`, `obj.Rigidbody.Speed = Locked / Unlocked`.
 
 ## Inspector DSL
 A class can define an `inspector { ... }` block instead of writing `Script_OnInspector`. Statements end with `;`. Containers use braces.

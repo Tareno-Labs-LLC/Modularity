@@ -321,6 +321,10 @@ struct XRInputFacade {
         return false;
     }
 
+    // `InputXR.Controller(leftHand)`: the Left proxy when true, Right otherwise. Returns the
+    // existing constant proxies, so it allocates nothing and is safe with no session.
+    const XRDeviceFacade& Controller(bool left) const { return left ? Left : Right; }
+
     // Head pose convenience, since the head has no buttons to hang them off.
     // Properties, matching the per-device ones above.
     detail::XRVec3Property HeadPosition{ XRDevice::Head, XRPoseKind::Grip,

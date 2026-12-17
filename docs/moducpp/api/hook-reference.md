@@ -43,7 +43,7 @@ Repository-style examples:
 - ensuring collider/rigidbody setup in `StandaloneMovementController.moducpp`
 
 ### `TickUpdate()`
-Primary frame-driven gameplay hook.
+Primary gameplay hook. Runs on a fixed tick: `dt` is always 1 / Tick Rate (Project Settings > Player Config > Script Timing). A slow frame runs several ticks (at most 8) and a fast frame may run none. Tick Rate 0 runs one tick per frame with the frame time.
 
 Use it for:
 
@@ -61,14 +61,15 @@ Repository-style examples:
 - `FPSDisplay.moducpp`
 
 ### `Update()`
-Alternate update-style runtime hook.
+Per-frame hook. Runs once per rendered frame with the frame time as `dt`, after that frame's `TickUpdate()` ticks. It is not affected by the Tick Rate.
 
-Use it mainly for:
+Use it for:
 
-- older compatibility-oriented scripts
-- codebases that intentionally prefer the older naming
+- one-frame input edges (`KeyPressed`, `ButtonDown`)
+- camera follow, smoothing and interpolation
+- UI refreshed at display rate
 
-Current docs and shipped high-level examples generally prefer `TickUpdate()`.
+Older scripts that only define `Update()` keep their behavior.
 
 ### `Spec()`
 Extra runtime hook for spec-mode behavior.

@@ -192,7 +192,7 @@ void Renderer::TerrainState::UploadHeights(Entry& e, const TerrainComponent& t) 
 
 void Renderer::TerrainState::prepareVegetation(const std::vector<SceneObject>& objects, const std::vector<Batch>& batches) {
     for (const Batch& batch : batches) {
-        const SceneObject& object = objects[static_cast<size_t>(batch.objectIndex)];
+        const SceneObject& object = objectAt(objects, batch.objectIndex);
         const TerrainComponent& t = object.terrain;
         if (!WantsGrass(t) && !WantsWater(t)) continue;
         auto found = entries.find(batch.entryId);
@@ -237,7 +237,7 @@ size_t Renderer::TerrainState::appendVegetationItems(const std::vector<SceneObje
     size_t grassItems = 0;
     for (size_t batchIndex = 0; batchIndex < viewBatches.size(); ++batchIndex) {
         const Batch& batch = viewBatches[batchIndex];
-        const SceneObject& obj = objects[static_cast<size_t>(batch.objectIndex)];
+        const SceneObject& obj = objectAt(objects, batch.objectIndex);
         auto found = entries.find(batch.entryId);
         if (found == entries.end() || found->second.heightTexture == 0) continue;
         if (allowGrass && WantsGrass(obj.terrain)) {
@@ -258,7 +258,7 @@ size_t Renderer::TerrainState::appendVegetationItems(const std::vector<SceneObje
     }
     for (size_t batchIndex = 0; batchIndex < viewBatches.size(); ++batchIndex) {
         const Batch& batch = viewBatches[batchIndex];
-        const SceneObject& obj = objects[static_cast<size_t>(batch.objectIndex)];
+        const SceneObject& obj = objectAt(objects, batch.objectIndex);
         auto found = entries.find(batch.entryId);
         if (found == entries.end() || found->second.heightTexture == 0) continue;
         if (WantsWater(obj.terrain)) {
@@ -401,6 +401,44 @@ void Renderer::TerrainState::drawVegetation(const Batch& batch, const SceneObjec
             const int vertsPerBlade = 3 * (2 * kRings[r].segments - 1);
             (void)vertsPerBlade;
 
+            // Coverage mask (rebuilt when the splat changes): skip 3 m tiles that cannot grow grass.
+            Entry* maskEntry = nullptr;
+            if (auto f2 = entries.find(batch.entryId); f2 != entries.end()) {
+                maskEntry = &f2->second;
+                if (maskEntry->grassMaskRevision != t.splatRevision || maskEntry->grassMaskBuffer != t.splat.get() || maskEntry->grassMask.empty()) {
+                    const int sres = t.splatResolution;
+                    const int n = std::max(8, static_cast<int>(std::ceil(t.size / 4.0f)));
+                    maskEntry->grassMask.assign(static_cast<size_t>(n) * static_cast<size_t>(n), 0);
+                    maskEntry->grassMaskN = n;
+                    if (t.splat && sres > 0) {
+                        const std::vector<uint8_t>& sp = *t.splat;
+                        for (int j = 0; j < sres; ++j) {
+                            const int mj = std::min(n - 1, j * n / sres);
+                            for (int i = 0; i < sres; ++i) {
+                                const size_t idx = (static_cast<size_t>(j) * sres + i) * 4u;
+                                const int w = std::min(255, static_cast<int>(sp[idx]) + static_cast<int>(sp[idx + 1]) / 10);   // same cover formula as grass_vert.glsl
+                                uint8_t& cell = maskEntry->grassMask[static_cast<size_t>(mj) * n + std::min(n - 1, i * n / sres)];
+                                if (w > cell) cell = static_cast<uint8_t>(w);
+                            }
+                        }
+                    }
+                    maskEntry->grassMaskRevision = t.splatRevision;
+                    maskEntry->grassMaskBuffer = t.splat.get();
+                }
+            }
+            const auto maskHasGrass = [&](float x0, float z0, float x1, float z1) {
+                if (!maskEntry || maskEntry->grassMask.empty()) return true;
+                const int n = maskEntry->grassMaskN;
+                const float inv = static_cast<float>(n) / t.size;
+                const int i0 = std::clamp(static_cast<int>(std::floor((x0 + 0.5f * t.size) * inv)), 0, n - 1);
+                const int i1 = std::clamp(static_cast<int>(std::floor((x1 + 0.5f * t.size) * inv)), 0, n - 1);
+                const int j0 = std::clamp(static_cast<int>(std::floor((z0 + 0.5f * t.size) * inv)), 0, n - 1);
+                const int j1 = std::clamp(static_cast<int>(std::floor((z1 + 0.5f * t.size) * inv)), 0, n - 1);
+                for (int j = j0; j <= j1; ++j)
+                    for (int i = i0; i <= i1; ++i)
+                        if (maskEntry->grassMask[static_cast<size_t>(j) * n + i] > 26) return true;
+                return false;
+            };
             const auto tileVisible = [&](int tx, int tz) {
                 const int cx0 = tx * tileCells, cz0 = tz * tileCells;
                 const int cx1 = std::min(cx0 + tileCells, cellsPerSide), cz1 = std::min(cz0 + tileCells, cellsPerSide);
@@ -410,6 +448,7 @@ void Renderer::TerrainState::drawVegetation(const Batch& batch, const SceneObjec
                 const float z0 = static_cast<float>(camCell.y + cz0 - n) * cell;
                 const float x1 = static_cast<float>(camCell.x + cx1 - n) * cell;
                 const float z1 = static_cast<float>(camCell.y + cz1 - n) * cell;
+                if (!maskHasGrass(x0 - margin, z0 - margin, x1 + margin, z1 + margin)) return false;
                 const float nearestX = std::max({x0 - camLocal.x, 0.0f, camLocal.x - x1});
                 const float nearestZ = std::max({z0 - camLocal.y, 0.0f, camLocal.y - z1});
                 if (nearestX * nearestX + nearestZ * nearestZ > outerReach * outerReach) return false;
@@ -442,6 +481,7 @@ void Renderer::TerrainState::drawVegetation(const Batch& batch, const SceneObjec
                         shader->setVec4("grassRect", glm::vec4(static_cast<float>(firstCell), static_cast<float>(tz * tileCells),
                                                                static_cast<float>(width), 0.0f));
                         glDrawArraysInstanced(GL_TRIANGLES, 0, plan.vertices, width * rows);
+                        { static unsigned long calls = 0; static unsigned long frameCalls = 0; ++calls; ++frameCalls; static const bool lg = std::getenv("MODU_GRASS_LOG") != nullptr; if (lg && (calls % 5000) == 0) std::fprintf(stderr, "[Grass] %lu grass draw calls so far\n", calls); }
                         triangles += static_cast<long long>(width) * rows * plan.blades * (2 * kRings[r].segments - 1);
                         runStart = -1;
                     }

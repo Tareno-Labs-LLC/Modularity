@@ -30,7 +30,7 @@ class Engine;
 // ABI 86: runtime graphics options (Get/SetGraphicsOption, ApplyGraphicsPreset) and player prefs.
 // ABI 90: script network events (NetworkSendEvent / NetworkPopEvent) for the Recharge power system.
 // ABI 91: screen border control (ScreenBorderSet / Clear / SetEnabled / SetTint).
-#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 91
+#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 92
 
 #define MODULARITY_SCRIPT_LAYOUT_SIGNATURE() \
     ((static_cast<unsigned long long>(sizeof(SceneObject)) << 40) ^ \
@@ -474,6 +474,16 @@ struct MODULARITY_SCRIPT_API ScriptContext {
     std::string GetPersistentDataPath(const std::string& subFolder = "") const;
     std::string GetEngineDocsRootPath() const;
     ImTextureID GetUIImageTexture(const std::string& path, int* outWidth = nullptr, int* outHeight = nullptr) const;
+    // Unity-style reference slots for script inspectors (icon, name, drop highlight, picker,
+    // right-click menu), the same ones the built-in components use. Editor only: they return
+    // false in runtime-only builds.
+    //   objectRef: "Object.ID-N" (names/legacy refs are read, written back as ids on change).
+    //   requiredComponent: 0 = any SceneOBJ, 1 = must have an Audio Source.
+    //   assetKind: 0 = any file, 1 = audio clip, 2 = scene, 3 = ModuOBJ (a SceneOBJ -> "Object.ID-N",
+    //   or a packaged .moduobj -> its path), 4 = texture, 5 = model.
+    bool DrawObjectReferenceField(const char* label, std::string& objectRef, const char* typeName,
+                                  int requiredComponent = 0);
+    bool DrawAssetReferenceField(const char* label, std::string& assetPath, int assetKind, const char* typeName);
     bool SaveProject();
     std::string GetSelectedFilePath() const;
     std::string GetSelectedObjectInfo() const;
@@ -559,8 +569,11 @@ public:
     using ResetStateFn = void(*)();
 
     InspectorFn getInspector(const fs::path& binaryPath);
+    // deltaTime is the frame time: Update(), Spec(), TestEditor() and IEnum tasks run once per
+    // call with it. TickUpdate() runs tickCount times with tickDeltaTime (a fixed step, or the
+    // frame time when the project's Script Tick Rate is 0).
     void tickModule(const fs::path& binaryPath, ScriptContext& ctx, float deltaTime,
-                    bool runSpec, bool runTest);
+                    int tickCount, float tickDeltaTime, bool runSpec, bool runTest);
     // Runs Script_FixedUpdate for an already-loaded module (no file stat). Skips objects whose
     // Begin has not run yet; tickModule loads modules and runs Begin first.
     void fixedUpdateModule(const fs::path& binaryPath, ScriptContext& ctx, float fixedDeltaTime);

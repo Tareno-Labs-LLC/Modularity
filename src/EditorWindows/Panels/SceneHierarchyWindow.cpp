@@ -1485,8 +1485,10 @@ void Engine::renderConsolePanel() {
     const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
     if (!mainViewport) return;
     const EditorChromeMetrics& chrome = getEditorChromeMetrics(uiChromeScale);
-    const bool floatingWindow = projectManager.currentProject.isLoaded &&
-        projectManager.currentProject.consoleSettings.mode == ProjectConsoleMode::FloatingWindow;
+    // The console is always a normal dockable window now; the old mini-button popout
+    // (ConsoleTab + ##MiniLogPanel) was unreliable. The dead popout branches below stay
+    // for now but are never taken.
+    const bool floatingWindow = true;
 
     ImVec2 anchorMin = mainViewport->WorkPos;
     ImVec2 anchorMax = ImVec2(mainViewport->WorkPos.x + mainViewport->WorkSize.x,
@@ -1940,24 +1942,10 @@ void Engine::renderLatestErrorBar() {
     ImVec2 barMax(hostPos.x + hostSize.x, barMin.y + barHeight);
     if (barMax.x - barMin.x <= 40.0f || barMax.y - barMin.y <= 8.0f) return;
 
-    const ImGuiWindowFlags stripFlags =
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoDocking |
-        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav |
-        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground;
-    ImGui::SetNextWindowPos(barMin);
-    ImGui::SetNextWindowSize(ImVec2(barMax.x - barMin.x, barMax.y - barMin.y));
-    ImGui::SetNextWindowViewport(viewport->ID);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    const bool stripVisible = ImGui::Begin("##ConsoleStatusStrip", nullptr, stripFlags);
-    ImDrawList* draw = stripVisible ? ImGui::GetWindowDrawList() : nullptr;
-    if (!draw) {
-        ImGui::End();
-        ImGui::PopStyleVar(3);
-        return;
-    }
+    // No window at all: a window's z-order and Begin() visibility were both unreliable
+    // here. Paint straight onto the main viewport's foreground list instead.
+    ImDrawList* draw = ImGui::GetForegroundDrawList(const_cast<ImGuiViewport*>(viewport));
+    if (!draw) return;
 
     const ImU32 bgU32 = ImGui::ColorConvertFloat4ToU32(bgColor);
     const ImU32 borderU32 = ImGui::ColorConvertFloat4ToU32(borderColor);
@@ -2000,9 +1988,6 @@ void Engine::renderLatestErrorBar() {
     draw->PushClipRect(ImVec2(cursorX, barMin.y + 1.0f), ImVec2(bodyRight, barMax.y - 1.0f), true);
     draw->AddText(ImVec2(cursorX, fontY), textU32, bodyText.c_str());
     draw->PopClipRect();
-
-    ImGui::End();
-    ImGui::PopStyleVar(3);
 }
 
 void Engine::renderEditorToast() {

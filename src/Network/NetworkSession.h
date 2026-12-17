@@ -18,6 +18,7 @@ struct SceneBridge {
     std::vector<SceneObject>* sceneObjects = nullptr;
     int* nextObjectId = nullptr;
     std::function<const ModuObj::Asset*(const std::string& assetId, std::string& outError)> resolveAsset;
+    std::function<void(int sceneObjectId)> syncLocalTransform;
 
     bool valid() const { return sceneObjects && nextObjectId && resolveAsset; }
 };
@@ -149,6 +150,12 @@ public:
     std::function<void(PlayerId)> onPlayerLeft;
     std::function<void(NetworkId)> onObjectSpawned;
     std::function<void(NetworkId)> onObjectDespawned;
+    // Asked when a networked object is about to be removed. Returns how many seconds the
+    // object should stay on screen first (so a despawn effect can play), or 0 to remove
+    // it at once. The session keeps the scene objects until that time has passed.
+    std::function<float(NetworkId, const std::string& instanceId)> despawnEffectDuration;
+    // Instance id of a spawned object's scene objects (empty if unknown).
+    std::string instanceIdOf(NetworkId id) const;
     std::function<void(NetworkId, PlayerId)> onOwnershipChanged;
 
     std::function<void(LogLevel, const std::string&)> onLog;
@@ -159,12 +166,24 @@ private:
     void wireCallbacks();
     void handleEvent(PlayerId sender, uint8_t code, const std::vector<uint8_t>& payload);
     void applySpawn(const SpawnRequest& request, bool local);
-    void applyDespawn(NetworkId networkId);
+    void applyDespawn(NetworkId networkId, bool allowEffect = true);
+    // Removes objects whose despawn effect has finished playing.
+    void processDyingObjects();
+    struct DyingObject {
+        NetworkId id = kInvalidNetworkId;
+        std::string instanceId;
+        double endTime = 0.0;
+    };
+    std::vector<DyingObject> dyingObjects;
     NetworkId allocateNetworkId();
     void fail(ErrorCode code, const std::string& message);
     void log(LogLevel level, const std::string& message) const;
 
     void sendOwnedTransforms(float deltaSeconds);
+    // Reliable, one-recipient copy of every owned object's current transform. A player who
+    // joins late only ever sees the spawn packet (the position at spawn time) and then
+    // nothing from a stationary object, so it would sit at a stale spot until it moved.
+    void sendTransformsTo(PlayerId player);
     void sendAvatarPoses();
     void handleAvatarPose(PlayerId sender, Reader& reader);
     void applyRemoteTransforms(float deltaSeconds);
@@ -179,6 +198,18 @@ private:
         float lastSentRotation[3] = {0.0f, 0.0f, 0.0f};
         float lastSentScale[3] = {1.0f, 1.0f, 1.0f};
         std::vector<TransformSnapshot> snapshots;
+        // Where playback is up to on the SENDER's clock. It advances with the receiver's
+        // own frame time, so motion is continuous between packets instead of stepping
+        // once per packet.
+        double playbackTime = 0.0;
+        bool playbackValid = false;
+        // Newest packet playback had been given when it last ran. Playback sitting on it
+        // means the buffer ran dry (the sender was idle), which matters when the next
+        // packet arrives.
+        double lastNewestTimestamp = -1.0;
+        // Last time a packet really went out, so a still object keeps sending the
+        // occasional keepalive instead of going silent for good.
+        double lastPacketTime = -1.0;
     };
     std::unordered_map<NetworkId, SyncState> syncStates;
 

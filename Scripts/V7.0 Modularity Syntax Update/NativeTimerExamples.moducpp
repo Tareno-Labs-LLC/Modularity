@@ -1,0 +1,38 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Timer is a native type, independent of a variable's name. This removes
+//    the hardcoded 'timer' identifier and the need to disguise timers as float.
+// 2. Start(seconds) starts/replaces a countdown; Restart() uses the last
+//    supplied duration. Pause() freezes it; Resume() continues it.
+//    Stop() clears the countdown and Ready. Zero duration is immediately ready.
+//    Negative durations should report an error or clamp to zero (proposed: error).
+// 3. Properties: Ready, Running, Remaining (seconds), Progress (0..1).
+//    Ready remains true after expiry, so consume/reset it for one-shot actions.
+//    Progress is zero before Start or after Stop, and one at completion.
+// 4. Timers use game time, advance once per active node tick, pause when
+//    the owning node is disabled and are destroyed with it. They should
+//    update before TickUpdate(), not once per property access.
+
+add ModuCPP;
+add ModuEngine;
+public class NativeTimerExamples : ModuNode {
+    public SceneObj indicator;
+    public AudioSource reminder;
+    [Min(0)] public float delay = 3.0f;
+    [ReadOnly] public float progress;
+    private Timer countdown;
+
+    void Begin() to countdown.Start(delay);
+    void TickUpdate() {
+        progress = countdown.Progress;
+        if (!countdown.Ready) return;
+        if (indicator) then indicator.state(true);
+        if (reminder) then reminder.Play();
+        countdown.Stop();
+    }
+    public void StartAgain() to countdown.Start(delay);
+    public void PauseCountdown() to countdown.Pause();
+    public void ResumeCountdown() to countdown.Resume();
+    public void CancelCountdown() to countdown.Stop();
+}

@@ -1,0 +1,8 @@
+# Modularity compiled-script history. Generated - safe to delete.
+# Records which engine build produced each compiled script so an ABI or
+# layout change can force a rebuild instead of failing at load time.
+version=1
+abi=91
+layout=10766418035343408
+engine=7.0.0
+apiStamp=34644:-4640910733737707269

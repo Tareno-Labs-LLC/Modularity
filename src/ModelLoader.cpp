@@ -1895,10 +1895,12 @@ static bool buildSceneMeshes(const std::string& filepath, const aiScene* scene,
 
         std::vector<std::string> boneNames;
         std::vector<std::string> boneNodePaths;
+        std::vector<std::string> boneArmaturePaths;
         std::vector<glm::mat4> inverseBindMatrices;
         if (mesh->mNumBones > 0) {
             boneNames.reserve(mesh->mNumBones);
             boneNodePaths.reserve(mesh->mNumBones);
+            boneArmaturePaths.reserve(mesh->mNumBones);
             inverseBindMatrices.reserve(mesh->mNumBones);
             for (unsigned int b = 0; b < mesh->mNumBones; ++b) {
                 aiBone* bone = mesh->mBones[b];
@@ -1906,8 +1908,10 @@ static bool buildSceneMeshes(const std::string& filepath, const aiScene* scene,
                 boneNames.push_back(bone->mName.C_Str());
 #ifndef ASSIMP_BUILD_NO_ARMATUREPOPULATE_PROCESS
                 boneNodePaths.push_back(buildNodePathFromRoot(bone->mNode, scene->mRootNode));
+                boneArmaturePaths.push_back(buildNodePathFromRoot(bone->mArmature, scene->mRootNode));
 #else
                 boneNodePaths.emplace_back();
+                boneArmaturePaths.emplace_back();
 #endif
                 inverseBindMatrices.push_back(aiToGlm(bone->mOffsetMatrix));
 
@@ -2011,6 +2015,25 @@ static bool buildSceneMeshes(const std::string& filepath, const aiScene* scene,
                 float weightSum = weights.x + weights.y + weights.z + weights.w;
                 if (weightSum > 0.0f) {
                     weights /= weightSum;
+                } else if (!inverseBindMatrices.empty()) {
+                    // The exporter left this vertex without influences (e.g. a few verts around
+                    // a cut eye socket). With no weight the shader sums to zero and the vertex
+                    // collapses to the mesh origin, stretching triangles across the model. Bind
+                    // it rigidly to the nearest bone in bind space so it stays where it was
+                    // modelled and still follows the rig.
+                    int nearestBone = 0;
+                    float nearestDist = FLT_MAX;
+                    for (size_t bi = 0; bi < inverseBindMatrices.size(); ++bi) {
+                        const glm::vec4 boneOrigin =
+                            glm::inverse(inverseBindMatrices[bi]) * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+                        const float dist = glm::distance(pos, glm::vec3(boneOrigin));
+                        if (dist < nearestDist) {
+                            nearestDist = dist;
+                            nearestBone = static_cast<int>(bi);
+                        }
+                    }
+                    ids = glm::ivec4(nearestBone, 0, 0, 0);
+                    weights = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
                 }
                 bv.ids[0] = ids.x;
                 bv.ids[1] = ids.y;
@@ -2062,6 +2085,7 @@ static bool buildSceneMeshes(const std::string& filepath, const aiScene* scene,
         loaded.isSkinned = isSkinned;
         loaded.boneNames = std::move(boneNames);
         loaded.boneNodePaths = std::move(boneNodePaths);
+        loaded.boneArmaturePaths = std::move(boneArmaturePaths);
         loaded.inverseBindMatrices = std::move(inverseBindMatrices);
         loaded.baseVertices = vertices;
         if (isSkinned) {

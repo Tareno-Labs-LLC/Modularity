@@ -75,6 +75,34 @@ uniform bool hasOcclusionMap = false;
 // Fragments below this alpha are discarded outright. 0 disables the test, which
 // leaves every material authored before this on the ordinary blended path.
 uniform float alphaCutoff = 0.0;
+
+// Network spawn / despawn effect (Network Manager). Off for every ordinary draw; the
+// renderer turns it on per object. fxVisible runs 0 -> 1 as the object materializes
+// and 1 -> 0 as it dissolves: a noisy front sweeps up the object between the two world
+// heights in fxRange, with a glowing scanline band riding the front.
+uniform bool fxActive = false;
+uniform float fxVisible = 1.0;
+uniform vec3 fxColor = vec3(0.2, 0.9, 1.0);
+uniform vec2 fxRange = vec2(0.0, 2.2);
+uniform float fxEdge = 0.12;
+
+float fxHash(vec3 p)
+{
+    p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3));
+    p *= 17.0;
+    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float fxNoise(vec3 x)
+{
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(fxHash(i), fxHash(i + vec3(1, 0, 0)), f.x),
+                   mix(fxHash(i + vec3(0, 1, 0)), fxHash(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(fxHash(i + vec3(0, 0, 1)), fxHash(i + vec3(1, 0, 1)), f.x),
+                   mix(fxHash(i + vec3(0, 1, 1)), fxHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
 // Set for the depth-only draw that gives a texture-transparent surface its solid
 // pixels in the depth buffer (colour writes are masked off). Only the alpha test
 // above matters there, so the lighting is skipped.
@@ -1442,7 +1470,7 @@ TerrainSurface terrainEvaluate(vec3 worldPos, vec3 geomN, vec2 terrainUv)
 }
 #endif // MODU_TERRAIN
 
-#if (defined(MODU_GRASS) || defined(MODU_WATER)) && !defined(MODU_ES2)
+#if (defined(MODU_GRASS) || defined(MODU_WATER) || defined(MODU_OCEAN) || defined(MODU_BILLBOARD)) && !defined(MODU_ES2)
 // ---- Vegetation and water surfaces (compiled with MODU_GRASS / MODU_WATER) ---------------------------
 // Both skip the material path entirely: one lean lighting function each (sun + shadow map, nearby point
 // and spot lights, sky image based light, fog), written for surfaces that cover a lot of the screen.
@@ -1696,6 +1724,214 @@ void waterMain()
 }
 #endif // MODU_WATER
 
+#if defined(MODU_OCEAN) && !defined(MODU_ES2)
+// ---- Infinite ocean (OceanRenderer, World streamer) ----------------------------------------------------
+// The surface is displaced in the vertex stage by a sum of Gerstner waves; here the normal comes from the
+// same wave table analytically (TexCoord carries the undisplaced xz), so both eyes and every LOD ring agree.
+uniform sampler2D oceanNearTex;     // ground heights (R32F) around the viewer
+uniform sampler2D oceanFarTex;      // ground heights (R32F) over the whole footprint
+uniform vec4 oceanNearInfo;         // x0, z0, size, res (res 0 = none)
+uniform vec4 oceanFarInfo;
+uniform vec4 oceanWaveA[6];         // dir.x, dir.z, k, amplitude
+uniform vec4 oceanWaveB[6];         // phase offset, steepness, 0, 0
+uniform vec3 oceanShallow;
+uniform vec3 oceanDeep;
+uniform vec4 oceanParams;           // x clarity (m), y reflection, z foam, w sea level
+uniform vec4 oceanParams2;          // x time (s, wrapped), y detail normal strength, z quality
+
+float oceanSampleGrid(sampler2D tex, vec4 info, vec2 p, out bool inside)
+{
+    inside = false;
+    if (info.w < 2.0) return 0.0;
+    vec2 g = (p - info.xy) / info.z * (info.w - 1.0);
+    if (g.x < 0.0 || g.y < 0.0 || g.x > info.w - 1.001 || g.y > info.w - 1.001) return 0.0;
+    inside = true;
+    ivec2 i0 = ivec2(g);
+    vec2 t = g - vec2(i0);
+    float h00 = texelFetch(tex, i0, 0).r;
+    float h10 = texelFetch(tex, i0 + ivec2(1, 0), 0).r;
+    float h01 = texelFetch(tex, i0 + ivec2(0, 1), 0).r;
+    float h11 = texelFetch(tex, i0 + ivec2(1, 1), 0).r;
+    return mix(mix(h00, h10, t.x), mix(h01, h11, t.x), t.y);
+}
+
+float oceanGroundHeight(vec2 p)
+{
+    bool inside;
+    float h = oceanSampleGrid(oceanNearTex, oceanNearInfo, p, inside);
+    if (inside) return h;
+    h = oceanSampleGrid(oceanFarTex, oceanFarInfo, p, inside);
+    if (inside) return h;
+    return oceanParams.w - 2000.0;   // outside every grid: open deep ocean
+}
+
+void waterWaveNormal(vec2 p, float footprint, out vec3 n, out float crest)
+{
+    float gx = 0.0, gz = 0.0, ny = 1.0, jac = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        vec4 a = oceanWaveA[i];
+        vec4 b = oceanWaveB[i];
+        // Waves shorter than a few pixels alias into sparkle: fade them out with the pixel footprint (the vertex
+        // stage still displaces with them; their normal contribution is what flickers).
+        float wavelength = 6.2831853 / a.z;
+        float vis = smoothstep(footprint * 2.5, footprint * 9.0, wavelength);
+        float th = a.z * (a.x * p.x + a.y * p.y) - b.x;
+        float c = cos(th), sn = sin(th);
+        gx += a.x * a.z * a.w * c * vis;
+        gz += a.y * a.z * a.w * c * vis;
+        ny -= b.y * a.z * a.w * sn * vis;
+        jac += b.y * a.z * a.w * sn * vis;
+    }
+    n = normalize(vec3(-gx, max(ny, 0.05), -gz));
+    crest = jac;
+}
+
+void oceanMain()
+{
+    vec3 toEye = viewPos - FragPos;
+    float viewDistance = length(toEye);
+    vec3 V = toEye / max(viewDistance, 1e-4);
+    bool below = viewPos.y < FragPos.y;
+
+    vec3 N;
+    float crest;
+    float footprint = viewDistance * 0.0016;
+    waterWaveNormal(TexCoord, footprint, N, crest);
+    // Fine ripples fade out with distance (kept mathematical: there is no water normal map in the approved sets).
+    float time = oceanParams2.x;
+    float detailFade = 1.0 - smoothstep(60.0, 400.0, viewDistance);
+    if (oceanParams2.z > 0.5 && detailFade > 0.0) {
+        vec2 q = FragPos.xz;
+        vec2 g = vec2(0.0);
+        float e = 0.05;
+        vec2 o1 = vec2(time * 0.31, -time * 0.19);
+        float n0 = wetValueNoise(q * 0.9 + o1);
+        g += vec2(wetValueNoise((q + vec2(e, 0.0)) * 0.9 + o1) - n0, wetValueNoise((q + vec2(0.0, e)) * 0.9 + o1) - n0) / e * 0.05;
+        vec2 o2 = vec2(-time * 0.23, time * 0.27);
+        float m0 = wetValueNoise(q * 2.7 + o2);
+        g += vec2(wetValueNoise((q + vec2(e, 0.0)) * 2.7 + o2) - m0, wetValueNoise((q + vec2(0.0, e)) * 2.7 + o2) - m0) / e * 0.03;
+        N = normalize(N + vec3(-g.x, 0.0, -g.y) * oceanParams2.y * detailFade);
+    }
+    if (below) N = -N;
+
+    float NoV = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = clamp(0.02 + 0.98 * pow(1.0 - NoV, 5.0), 0.0, 1.0);
+
+    float ground = oceanGroundHeight(FragPos.xz);
+    float depth = max(FragPos.y - ground, 0.0);
+    float absorb = 1.0 - exp(-depth / max(oceanParams.x, 0.05));
+    vec3 shallow = pow(max(oceanShallow, vec3(0.0)), vec3(2.2));
+    vec3 deep = pow(max(oceanDeep, vec3(0.0)), vec3(2.2));
+    vec3 body = mix(shallow, deep, smoothstep(0.0, 1.0, absorb));
+
+    vec3 skyLight;
+    if (hasEnvironmentCube && environmentIntensity > 0.0) {
+        skyLight = environmentIrradiance(vec3(0.0, 1.0, 0.0)) * environmentIntensity * vegetationAmbientScale().x;
+    } else {
+        skyLight = ambientStrength * ambientColor * ambientHemisphereTint(vec3(0.0, 1.0, 0.0)) * 3.0;
+    }
+    vec3 sunBody = vec3(0.0);
+    vec3 specular = vec3(0.0);
+    for (int i = 0; i < MAX_LIGHTS; ++i) {
+        if (i >= lightCount) break;
+        float intensity = lightIntensityArr[i];
+        if (intensity <= 0.0 || lightTypeArr[i] != 0) continue;     // sun only: point lights do not reach the open sea
+        vec3 L = -normalize(lightDirArr[i]);
+        if (L.y <= 0.0) continue;
+        float shadow = 0.0;
+        if (lightShadowKindArr[i] != 0) shadow = computeShadowOcclusion(i, FragPos - lightPosArr[i], max(L.y, 0.05), FragPos);
+        vec3 lightColor = lightColorArr[i] * intensity * (1.0 - shadow);
+        sunBody += lightColor * (0.18 * L.y);
+        vec3 Hv = normalize(L + V);
+        float nh = max(dot(N, Hv), 0.0);
+        float sharp = mix(1200.0, 70.0, smoothstep(120.0, 1600.0, viewDistance));
+        specular += lightColor * (pow(nh, sharp) * (22.0 * (sharp / 1200.0) + 1.5) + pow(nh, 110.0) * 0.5 * (1.0 - smoothstep(300.0, 3000.0, viewDistance))) * fresnel;
+    }
+    vec3 bodyLit = body * (skyLight * 0.9 + sunBody);
+
+    vec3 R = reflect(-V, N);
+    R.y = abs(R.y);
+    vec3 reflection;
+    if (hasEnvironmentCube && environmentIntensity > 0.0) {
+        reflection = sampleEnvironmentSpecular(R, 0.03);
+    } else {
+        reflection = ambientColor * (ambientStrength * 5.0 + 0.1) * mix(vec3(0.7, 0.8, 1.0), vec3(0.5, 0.7, 1.0), R.y) * 2.0;
+    }
+    reflection *= oceanParams.y * (skyLightingReflections ? 1.0 : 0.0);
+
+    vec3 color = bodyLit * (1.0 - fresnel) + reflection * fresnel + specular;
+    // Horizon blending: far water melts into the sky colour at the horizon instead of ending in a dark band.
+    float horizonMix = smoothstep(3500.0, 22000.0, viewDistance) * (1.0 - float(below));
+    if (horizonMix > 0.0) {
+        vec3 awayDir = normalize(vec3(-V.x, 0.04, -V.z));
+        vec3 horizon = (hasEnvironmentCube && environmentIntensity > 0.0) ? sampleEnvironmentSpecular(awayDir, 0.55) * 0.95
+                                                                           : reflection;
+        color = mix(color, horizon, horizonMix * 0.85);
+    }
+    float alpha = mix(0.22, 1.0, smoothstep(0.0, 1.0, absorb)) + fresnel * 0.9;
+
+    // Foam: along the shore (thin water) and on the steepest crests.
+    float shoreNoise = wetValueNoise(FragPos.xz * 0.35 + vec2(time * 0.10, time * 0.07)) * 0.6 +
+                       wetValueNoise(FragPos.xz * 1.3 - vec2(time * 0.17, 0.0)) * 0.4;
+    float shore = (1.0 - smoothstep(0.05, 0.9 + 2.2 * shoreNoise, depth));
+    float whitecap = smoothstep(0.62, 0.95, crest + 0.25 * shoreNoise) * (1.0 - shore) * (1.0 - smoothstep(500.0, 4000.0, viewDistance));
+    float foam = clamp((shore * (0.55 + 0.9 * shoreNoise) + whitecap * 0.8) * oceanParams.z, 0.0, 1.0);
+    vec3 foamColor = vec3(0.80, 0.84, 0.83) * (skyLight * 0.55 + vec3(0.22));
+    color = mix(color, foamColor, foam);
+    alpha = max(alpha, foam);
+    alpha *= smoothstep(0.0, 0.08, depth);
+
+    if (below) {
+        // Seen from under the surface: a murky, mostly opaque sheet in the deep colour.
+        color = deep * (skyLight * 0.7 + vec3(0.02)) + reflection * fresnel * 0.15;
+        alpha = 0.9;
+    }
+    vec3 finalColor = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
+    FragColor = vec4(applyFog(finalColor), clamp(alpha, 0.0, 1.0));
+}
+#endif // MODU_OCEAN
+
+#if defined(MODU_BILLBOARD) && !defined(MODU_ES2)
+// ---- Impostor trees (RenderBillboards.cpp): atlas view of the real Oak model, lit by sky + sun, fogged ----------
+uniform sampler2DArray bbAtlas;
+
+void billboardMain()
+{
+    int layer = int(Normal.x + 0.5);
+    float fade = Normal.y;
+    vec4 c = texture(bbAtlas, vec3(TexCoord, float(layer)));
+    // Interleaved gradient noise: crossfade with the mesh tree layer without blending.
+    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (c.a < 0.35 || fade < dither) discard;
+
+    vec3 albedo = pow(max(c.rgb, vec3(0.0)), vec3(2.2));
+    vec3 V = normalize(viewPos - FragPos);
+    // Canopy normal: mostly up with a bulge toward the viewer; trees read as volumes, not flat cards.
+    vec3 N = normalize(vec3(0.0, 0.75, 0.0) + V * 0.65);
+    vec3 skyLight;
+    if (hasEnvironmentCube && environmentIntensity > 0.0) {
+        skyLight = environmentIrradiance(vec3(0.0, 1.0, 0.0)) * environmentIntensity * vegetationAmbientScale().x;
+    } else {
+        skyLight = ambientStrength * ambientColor * ambientHemisphereTint(vec3(0.0, 1.0, 0.0)) * 3.0;
+    }
+    vec3 sun = vec3(0.0);
+    for (int i = 0; i < MAX_LIGHTS; ++i) {
+        if (i >= lightCount) break;
+        float intensity = lightIntensityArr[i];
+        if (intensity <= 0.0 || lightTypeArr[i] != 0) continue;
+        vec3 L = -normalize(lightDirArr[i]);
+        float wrap = clamp(dot(N, L) * 0.55 + 0.45, 0.0, 1.0);
+        // Light through the leaves when the sun is behind the tree.
+        float trans = pow(clamp(dot(-V, L), 0.0, 1.0), 3.0) * 0.35;
+        sun += lightColorArr[i] * intensity * (wrap * 0.85 + trans);
+    }
+    // Forest interior: the lower trunk is shaded by its neighbours' canopy.
+    float shade = mix(0.38, 1.0, smoothstep(0.04, 0.55, Normal.z));
+    vec3 color = albedo * (skyLight * 0.95 + sun) * shade;
+    FragColor = vec4(applyFog(pow(max(color, vec3(0.0)), vec3(1.0 / 2.2))), 1.0);
+}
+#endif // MODU_BILLBOARD
+
 // Mirror reflection lookup at a screen uv, for the eye being drawn.
 vec3 mirrorFetch(vec2 screenUv)
 {
@@ -1725,6 +1961,12 @@ void main()
 }
 #elif defined(MODU_WATER) && !defined(MODU_ES2)
     waterMain();
+}
+#elif defined(MODU_OCEAN) && !defined(MODU_ES2)
+    oceanMain();
+}
+#elif defined(MODU_BILLBOARD) && !defined(MODU_ES2)
+    billboardMain();
 }
 #else
     vec2 uv = TexCoord * uvTransform.xy + uvTransform.zw;
@@ -1841,6 +2083,24 @@ void main()
     if (alpha <= 0.001) {
         discard;
     }
+    // Spawn / despawn front. Runs before the depth prepass return so a dissolved pixel
+    // writes no depth either.
+    vec3 fxEmissionAdd = vec3(0.0);
+    if (fxActive) {
+        float fxH = clamp((FragPos.y - fxRange.x) / max(fxRange.y - fxRange.x, 0.001), 0.0, 1.0);
+        float fxN = fxNoise(FragPos * 9.0);
+        float fxC = fxH + (fxN - 0.5) * 0.35;
+        // The noise pushes fxC outside 0..1, so the front travels a little past both ends:
+        // fully hidden at fxVisible 0, fully shown at 1.
+        float fxPad = fxEdge + 0.2;
+        float fxReveal = fxVisible * (1.0 + 2.0 * fxPad) - fxPad;
+        if (fxC > fxReveal) {
+            discard;
+        }
+        float fxBand = 1.0 - clamp((fxReveal - fxC) / max(fxEdge, 0.001), 0.0, 1.0);
+        float fxScan = 0.5 + 0.5 * step(0.5, fract(FragPos.y * 28.0 - fxVisible * 6.0));
+        fxEmissionAdd = fxColor * fxBand * (2.0 + 2.5 * fxScan);
+    }
     if (depthPrepass) {
         FragColor = vec4(0.0);
         return;
@@ -1859,6 +2119,7 @@ void main()
             }
             baseColor += emission * emissionStrength;
         }
+        baseColor += fxEmissionAdd;
         FragColor = vec4(applyFog(baseColor), alpha);
         return;
     }
@@ -2283,6 +2544,7 @@ void main()
         }
         lighting += emission * emissionStrength;
     }
+    lighting += fxEmissionAdd;
 
 #if !defined(MODU_ES2) && !defined(MODU_NO_GI)
     // GI view modes 3 and 4 replace the shaded result for inspection.

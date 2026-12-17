@@ -43,6 +43,13 @@ bool ForEachSceneObjectAssetReference(Object& obj, Visitor&& visit) {
             if (!visit(clip.assetPath, SceneAssetRefKind::File, "Animations", "animation clip")) return false;
         }
     }
+    if (obj.hasWorld) {
+        if (!visit(obj.world.definitionPath, SceneAssetRefKind::File, "World", "world definition")) return false;
+        for (auto& layer : obj.world.layers) {
+            if (!visit(layer.albedoPath, SceneAssetRefKind::File, "Textures", "world albedo")) return false;
+            if (!visit(layer.normalPath, SceneAssetRefKind::File, "Textures", "world normal")) return false;
+        }
+    }
     if (obj.hasTerrain) {
         if (!visit(obj.terrain.dataPath, SceneAssetRefKind::File, "Terrain", "terrain data")) return false;
         for (auto& layer : obj.terrain.layers) {
