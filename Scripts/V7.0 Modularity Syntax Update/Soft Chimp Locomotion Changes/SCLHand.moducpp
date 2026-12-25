@@ -1,0 +1,420 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. SceneObj fields are typed drag-and-drop handles; preserve legacy field
+//    names and migrate string IDs. [Tab] groups subsequent fields, [Range]
+//    aliases Slider. No manual AutoFields lists.
+// 2. PhysicsPose returns position/rotation from a rigidbody when available,
+//    otherwise its Transform pose. ctx velocity getters return values instead
+//    of filling out parameters; ClearRigidbodyVelocity clears BOTH velocities.
+//    IgnoreCollisionWith is null-safe and uses the existing ctx pair function.
+// 3. Math.SpringVelocity and Math.AngularSpringVelocity wrap the exact stable
+//    PD equations (including quaternion order and shortest-arc handling).
+//    Math.ExpApproach, RotateY, ClampMagnitude, ProjectOnPlane,
+//    RemoveInwardComponent, DampAlongSurface and EnsureDirectionalSpeed are reusable math APIs.
+// 4. ApplyFields { field = value, field = value; } is an optional grouped
+//    assignment statement. Apply only named fields in source order; keep
+//    Custom unchanged and preserve all original preset magnitudes.
+// 5. Keep TickUpdate order and frame/fixed step inputs as-is. Do not move
+//    into asynchronous When/While handlers or native fixed ticks yet; the
+//    hand/body solver depends on contact ordering and paired hand shares.
+// 6. Empty vrTracePath means the project's Library/SCL-VR-trace.csv;
+//    retain CSV column order, cadence and sampling. Native C++ stays legal.
+// 7. See SCL-V7-Implementation-Notes.md for exact helper equations, contracts,
+//    migration steps and regression checks. Not compiler-tested.
+
+add ModuCPP;
+add ModuEngine;
+add ModuInput;
+add ModuInput.XR;
+public enum SCLHandSide { Left, Right }
+public enum SCLFeel { Snappy, InBetween, Bouncy, Custom }
+public class SCLHand : ModuNode {
+    [Tab("Bindings")]
+    public SceneObj handTargetRef;
+    public SceneObj playerBodyRef;
+    public SceneObj otherHandRef;
+    public SceneObj otherHandTargetRef;
+    [Header("Hand")]
+    public SCLHandSide side = SCLHandSide.Left;
+    [Tab("Feel")]
+    public SCLFeel feel = SCLFeel.InBetween;
+    [Header("Tuning (overwritten unless Feel is Custom)")]
+    [Range(1.0f, 400.0f)] public float frequency = 50.0f;
+    [Range(0.0f, 5.0f)] public float damping = 1.0f;
+    [Range(1.0f, 400.0f)] public float rotFrequency = 100.0f;
+    [Range(0.0f, 5.0f)] public float rotDamping = 0.9f;
+    [Range(0.0f, 3000.0f)] public float climbForce = 1000.0f;
+    [Range(0.0f, 2000.0f)] public float climbDrag = 500.0f;
+    [Range(1.0f, 6.0f)] public float climbDivider = 2.0f;
+    [Range(0.01f, 0.10f)] public float minHandDrag = 0.03f;
+    [Range(0.03f, 0.25f)] public float maxHandDrag = 0.08f;
+    [Range(0.0f, 3.0f)] public float pushVelocityMultiplier = 1.25f;
+    [Range(0.0f, 1.0f)] public float gripStrength = 0.55f;
+    [Range(0.0f, 1.0f)] public float carryStrength = 0.7f;
+    [Range(0.02f, 0.5f)] public float maxGripSlip = 0.15f;
+    [Range(1.0f, 15.0f)] public float maxHandSpeed = 5.0f;
+    [Range(1.0f, 60.0f)] public float handVelocitySmoothing = 20.0f;
+    [Range(0.0f, 1.0f)] public float plantCompliance = 0.7f;
+    [Range(0.5f, 20.0f)] public float complianceTurnRate = 4.0f;
+    [Range(0.02f, 0.5f)] public float complianceBlockDistance = 0.12f;
+    [Tab("Safety")]
+    [Range(0.1f, 10.0f)] public float unstickThreshold = 2.0f;
+    [Range(1.0f, 30.0f)] public float maxPushSpeed = 10.0f;
+    [Range(0.0f, 0.2f)] public float contactGraceTime = 0.03f;
+    public bool trackRotation = true;
+    [Range(0.005f, 0.10f)] public float releaseDistance = 0.02f;
+    [Tab("Climb")]
+    [Header("Grip Climbing")]
+    public bool gripToClimb = true;
+    public bool allowFloorClimbing = false;
+    public bool requireGripPressToClimb = true;
+    [Range(0.0f, 1.0f)] public float gripThreshold = 0.5f;
+    [Range(0.5f, 20.0f)] public float maxClimbSpeed = 4.5f;
+    [Range(0.1f, 1.5f)] public float climbGain = 0.8f;
+    [Tab("Diagnostics")]
+    public bool recordVRTrace = false;
+    public string vrTracePath = ""; // Empty uses Project.LibraryPath("SCL-VR-trace.csv").
+    private float traceAge = 0.0f;
+    private float traceClock = 0.0f;
+    private bool wasColliding = false;
+    private bool isClimbing = false;
+    private bool wasGripHeld = false;
+    private bool touchingNow = false;
+    private bool rawTouchingNow = false;
+    private float contactGraceRemaining = 0.0f;
+    private Vector3 climbAnchor;
+    private Vector3 climbNormal;
+    private Vector3 plantAnchor;
+    private Vector3 plantNormal;
+    private bool planted = false;
+    private bool releasedUntilSeparated = false;
+    private float plantWeight = 0.0f;
+    private float plantYield = 0.0f;
+    private Vector3 smoothedTargetVelocity;
+    private Vector3 previousTargetLocal;
+    private bool haveTargetHistory = false;
+    void Begin() {
+        traceAge = 0.0f;
+        traceClock = 0.0f;
+        ApplyFeelProfile();
+        haveTargetHistory = false;
+        wasColliding = false;
+        isClimbing = false;
+        wasGripHeld = GripHeld();
+        climbNormal = Vector3(0.0f, 1.0f, 0.0f);
+        touchingNow = false;
+        rawTouchingNow = false;
+        contactGraceRemaining = 0.0f;
+        planted = false;
+        releasedUntilSeparated = false;
+        plantWeight = 0.0f;
+        plantYield = 0.0f;
+        smoothedTargetVelocity = Vector3(0.0f, 0.0f, 0.0f);
+        plantNormal = Vector3(0.0f, 1.0f, 0.0f);
+        ctx.SetContinuousCollisionDetection();
+        ctx.IgnoreCollisionWith(playerBodyRef);
+        ctx.IgnoreCollisionWith(otherHandRef);
+    }
+    void TickUpdate() {
+        const float step = dt;
+        if (step <= 0.0f) return;
+        const float physicsStep = Math.Max(ctx.FixedDeltaTime(), 0.0001f);
+        const bool gripHeldNow = gripToClimb && GripHeld();
+        const bool gripPressed = gripHeldNow && !wasGripHeld;
+        wasGripHeld = gripHeldNow;
+        if (!handTargetRef || !playerBodyRef) then return;
+        SceneObj body = playerBodyRef;
+        vec3 displayedBodyPosition = body.Transform.position;
+        PhysicsPose bodyPose = ctx.PhysicsPose(body);
+        PhysicsPose handPose = ctx.PhysicsPose();
+        vec3 handPosition = handPose.position;
+        vec3 handRotation = handPose.rotation;
+        vec3 targetPosition = handTargetRef.Transform.position + (bodyPose.position - displayedBodyPosition);
+        vec3 targetRotation = handTargetRef.Transform.rotation;
+        vec3 targetLocal = (*handTargetRef).localPosition;
+        vec3 physicsBodyPosition = bodyPose.position;
+        vec3 physicsBodyRotation = bodyPose.rotation;
+        int selfId = CurrentObject().Id();
+        int bodyId = body.Id();
+        int otherId = otherHandRef ? otherHandRef.Id() : -1;
+        rawTouchingNow = TouchingWorld(selfId, bodyId, otherId);
+        if (!rawTouchingNow) releasedUntilSeparated = false;
+        // Contact manifolds can survive the start of a lift. Stop the body
+        // reaction immediately so it cannot drag the controller back into them.
+        // Grip climbing intentionally keeps its anchor until the grip is let go.
+        Vector3 contactNormal = plantNormal;
+        const bool haveContactNormal = ctx.GetContactNormal(contactNormal);
+        // Re-arm a continuing contact when the controller presses back into it.
+        // A box hand can keep another face against a wall or floor after a lift,
+        // so requiring every manifold to disappear can leave it limp forever.
+        const float releaseSeparation = glm::dot(targetPosition - handPosition, contactNormal);
+        const float replantDistance = Math.Max(0.01f, releaseDistance * 2.0f);
+        if (releasedUntilSeparated && rawTouchingNow && haveContactNormal && releaseSeparation < -replantDistance) {
+            releasedUntilSeparated = false;
+        }
+        const bool canStartGrab = !requireGripPressToClimb || gripPressed;
+        const bool gripping = gripHeldNow && (isClimbing || (canStartGrab && IsClimbSurface(contactNormal)));
+        if (!gripping && (rawTouchingNow || planted) && (haveContactNormal || planted)
+            && releaseSeparation > Math.Max(0.005f, releaseDistance)) then releasedUntilSeparated = true;
+        if (releasedUntilSeparated) then ResetSupport();
+        const bool supportedByGrace = wasColliding && contactGraceRemaining > 0.0f;
+        if (!rawTouchingNow && !supportedByGrace && Math.Distance(handPosition, targetPosition) > unstickThreshold) {
+            ctx.TeleportRigidbody(targetPosition, targetRotation);
+            ctx.ClearRigidbodyVelocity();
+            ResetSupport();
+            rawTouchingNow = false;
+            touchingNow = false;
+            releasedUntilSeparated = false;
+            smoothedTargetVelocity = Vector3(0.0f, 0.0f, 0.0f);
+            previousTargetLocal = targetLocal;
+            haveTargetHistory = true;
+            return;
+        }
+        {
+            vec3 spinNow = ctx.RigidbodyAngularVelocity();
+            const float turnRate = Math.Length(spinNow);
+            const float turning = Math.Clamp(turnRate / Math.Max(0.01f, complianceTurnRate), 0.0f, 1.0f);
+            const float softness = Math.Clamp(1.0f - Math.Max(1.0f, frequency) / 250.0f, 0.0f, 1.0f);
+            const float blocked = Math.Clamp(Math.Distance(handPosition, targetPosition) / Math.Max(0.01f, complianceBlockDistance), 0.0f, 1.0f);
+            const float compliance = Math.Max(turning, blocked * softness);
+            plantYield = Math.Clamp(plantCompliance, 0.0f, 1.0f) * compliance * plantWeight;
+        }
+        const Vector3 targetRelativeVelocity = RelativeTargetVelocity(targetLocal, physicsBodyRotation, step);
+        const Vector3 bodyVelocity = body.Rigidbody3D.velocity;
+        FollowTarget(targetPosition, handPosition, bodyVelocity, physicsStep, 1.0f - plantYield);
+        if (trackRotation)  FollowTargetRotation(targetRotation, handRotation, physicsStep);
+        if (rawTouchingNow && !releasedUntilSeparated) contactGraceRemaining = Math.Max(0.0f, contactGraceTime);
+        else                contactGraceRemaining = Math.Max(0.0f, contactGraceRemaining - step);
+        const bool otherTouching = OtherHandSupporting(otherId, bodyId, selfId, physicsBodyPosition - displayedBodyPosition);
+        touchingNow = !releasedUntilSeparated && (rawTouchingNow || (wasColliding && contactGraceRemaining > 0.0f));
+        if (touchingNow) UpdatePlant(handPosition, physicsStep);
+        else {
+            planted = false;
+            plantYield = 0.0f;
+        }
+        const float plantTarget = planted ? 1.0f : 0.0f;
+        const float plantRate = planted ? 25.0f : 12.0f;
+        plantWeight = Math.ExpApproach(plantWeight, plantTarget, plantRate, step);
+        if (!UpdateClimb(targetPosition, touchingNow, physicsStep, canStartGrab) && touchingNow) {
+            PushBody(targetPosition, handPosition, targetLocal, targetRelativeVelocity, otherTouching, step, physicsStep);
+        }
+        if (!touchingNow) wasColliding = false;
+        RecordVRTrace(targetLocal, targetPosition, handPosition, physicsBodyPosition, contactNormal, targetRelativeVelocity, step);
+        previousTargetLocal = targetLocal;
+        haveTargetHistory = true;
+    }
+    void ResetSupport() to {
+        planted = false;
+        plantWeight = 0;
+        plantYield = 0;
+        wasColliding = false;
+        contactGraceRemaining = 0;
+    }
+
+    void RecordVRTrace(Vector3 targetLocal, Vector3 targetPosition, Vector3 handPosition, Vector3 bodyPosition, Vector3 normal, Vector3 targetVelocity, float step) {
+        if (!recordVRTrace || !InputXR.Active()) return;
+        traceAge = traceAge + step;
+        traceClock = traceClock + step;
+        if (traceAge > 120.0f || traceClock < 0.1f) return;
+        traceClock = 0.0f;
+        const float grip = (side == SCLHandSide.Right) ? InputXR.Right.Axis("Grip") : InputXR.Left.Axis("Grip");
+        const bool tracked = (side == SCLHandSide.Right) ? InputXR.Right.Tracked : InputXR.Left.Tracked;
+        const Vector3 head = InputXR.Head.Position;
+        const Vector3 raw = (side == SCLHandSide.Right) ? Vector3(InputXR.Right.Position) : Vector3(InputXR.Left.Position);
+        string path = vrTracePath.IsEmpty() ? Project.LibraryPath("SCL-VR-trace.csv") : vrTracePath;
+        std::FILE* trace = std::fopen(path.c_str(), "a");
+        if (!trace) return;
+        std::fprintf(trace, "%lld,%.3f,%d,%.3f,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+            static_cast<long long>(std::time(nullptr)), traceAge, static_cast<int>(side), grip, tracked ? 1 : 0,
+            targetLocal.x, targetLocal.y, targetLocal.z, targetPosition.x, targetPosition.y, targetPosition.z,
+            handPosition.x, handPosition.y, handPosition.z, bodyPosition.x, bodyPosition.y, bodyPosition.z,
+            normal.x, normal.y, normal.z, rawTouchingNow ? 1 : 0, planted ? 1 : 0, isClimbing ? 1 : 0, releasedUntilSeparated ? 1 : 0,
+            targetVelocity.x, targetVelocity.y, targetVelocity.z, raw.x, raw.y, raw.z, head.y);
+        std::fclose(trace);
+    }
+    void FollowTarget(vec3 targetPosition, vec3 handPosition, vec3 bodyVelocity, float step, float authority) to
+        ctx.SetRigidbodyVelocity(Math.SpringVelocity(
+            targetPosition - handPosition, ctx.RigidbodyVelocity(), bodyVelocity,
+            frequency, damping, step, authority));
+
+    void FollowTargetRotation(vec3 targetRotation, vec3 handRotation, float step) to
+        ctx.SetRigidbodyAngularVelocity(Math.AngularSpringVelocity(
+            targetRotation, handRotation, ctx.RigidbodyAngularVelocity(),
+            rotFrequency, rotDamping, step));
+
+    // The locomotion itself. `displacement` is how far the world has held this hand back from where the player actually put it, and that becomes thrust.
+    void PushBody(Vector3 targetPosition, Vector3 handPosition, Vector3 targetLocal, Vector3 targetRelativeVelocity, bool otherTouching, float step, float physicsStep) {
+        SceneObj body = playerBodyRef;
+        if (!body) return;
+        if (!wasColliding && !otherTouching && climbDivider > 0.0f) {
+            const Vector3 landingVelocity = body.Rigidbody3D.velocity;
+            body.Rigidbody3D.velocity = landingVelocity / climbDivider;
+        }
+        wasColliding = true;
+        // Hooke's law stuff.
+        Vector3 displacement = handPosition - targetPosition;
+        // An ungripped surface can support or push the player, but cannot pull
+        // them into itself. Keep tangent motion for floor sweeps and wall pushes.
+        Vector3 surfaceNormal = Vector3(0.0f, 0.0f, 0.0f);
+        const bool haveSurfaceNormal = ctx.GetContactNormal(surfaceNormal);
+        if (!haveSurfaceNormal && planted) surfaceNormal = plantNormal;
+        const bool haveSupportNormal = haveSurfaceNormal || planted;
+        if (haveSupportNormal) displacement = Math.RemoveInwardComponent(displacement, surfaceNormal);
+        const float handShare = otherTouching ? 0.5f : 1.0f;
+        const float carryAuthority = Math.Clamp(carryStrength, 0.0f, 1.0f) * plantWeight * (1.0f - plantYield);
+        const float springShare = 1.0f - carryAuthority;
+        const Vector3 force = displacement * (climbForce * handShare * springShare);
+        const Vector3 bodyVelocity = body.Rigidbody3D.velocity;
+        const float dragRate = Math.Max(0.0f, HandDrag(targetLocal, step) * climbDrag * handShare);
+        const float retained = Math.Exp(-dragRate * step);
+        vec3 dampedVelocity = haveSupportNormal ? Math.DampAlongSurface(bodyVelocity, surfaceNormal, retained) : bodyVelocity * retained;
+        Vector3 nextVelocity = dampedVelocity + force * step;
+        Vector3 requestedVelocity = -targetRelativeVelocity * Math.Max(0.0f, pushVelocityMultiplier) * handShare;
+        if (haveSupportNormal) requestedVelocity = Math.RemoveInwardComponent(requestedVelocity, surfaceNormal);
+        nextVelocity = Math.EnsureDirectionalSpeed(nextVelocity, requestedVelocity);
+        // Carry stuff for stepping on ground.
+        if (plantWeight > 0.001f && carryStrength > 0.0f) {
+            Vector3 carryError = plantAnchor - targetPosition;
+            if (haveSupportNormal) carryError = Math.RemoveInwardComponent(carryError, surfaceNormal);
+            Vector3 carryVelocity = carryError / Math.Max(physicsStep, 0.0001f);
+            carryVelocity = Math.ClampMagnitude(carryVelocity, Math.Max(0.01f, maxHandSpeed));
+            if (Math.Length(carryVelocity) > 0.001f)
+                nextVelocity = Math.EnsureDirectionalSpeed(nextVelocity, carryVelocity, carryAuthority * handShare);
+        }
+        if (maxPushSpeed > 0.0f) then nextVelocity = Math.ClampMagnitude(nextVelocity, maxPushSpeed);
+        body.Rigidbody3D.velocity = nextVelocity;
+    }
+    bool OtherHandSupporting(int otherId, int bodyId, int selfId, Vector3 bodyPoseOffset) {
+        if (!TouchingWorld(otherId, bodyId, selfId)) return false;
+        SceneObj otherTarget = otherHandTargetRef;
+        if (!otherTarget) return true;
+        Vector3 position = Vector3(0.0f, 0.0f, 0.0f);
+        Vector3 rotation = Vector3(0.0f, 0.0f, 0.0f);
+        Vector3 normal = Vector3(0.0f, 0.0f, 0.0f);
+        if (!ctx.GetObjectRigidbodyPose(otherId, position, rotation) || !ctx.GetObjectContactNormal(otherId, normal)) return true;
+        const Vector3 targetPosition = otherTarget.Transform.position;
+        // A releasing hand can retain solver contacts for a frame or keep a
+        // second surface touching. It must not halve the supporting hand's push.
+        return glm::dot(targetPosition + bodyPoseOffset - position, normal) <= Math.Max(0.005f, releaseDistance);
+    }
+    bool TouchingWorld(int handId, int bodyId, int otherHandId) {
+        if (handId < 0) return false;
+        int contacts = ctx.GetObjectContactCount(handId);
+        if (contacts <= 0) return false;
+        if (bodyId >= 0 && ctx.AreObjectsTouching(handId, bodyId)) contacts = contacts - 1;
+        if (otherHandId >= 0 && ctx.AreObjectsTouching(handId, otherHandId)) contacts = contacts - 1;
+        return contacts > 0;
+    }
+    Vector3 RelativeTargetVelocity(Vector3 targetLocal, Vector3 bodyRotation, float step) {
+        if (!haveTargetHistory) {
+            smoothedTargetVelocity = Vector3(0.0f, 0.0f, 0.0f);
+            return smoothedTargetVelocity;
+        }
+        vec3 localVelocity = Math.ClampMagnitude((targetLocal - previousTargetLocal) / Math.Max(step, 0.0001f), Math.Max(0.01f, maxHandSpeed));
+        vec3 worldVelocity = Math.RotateY(localVelocity, bodyRotation.y);
+        smoothedTargetVelocity = Math.ExpApproach(smoothedTargetVelocity, worldVelocity, Math.Max(1.0f, handVelocitySmoothing), step);
+        return smoothedTargetVelocity;
+    }
+    // Anchor the hand to the world while it is touching something, and hold it there against the follow spring.
+    void UpdatePlant(Vector3 handPosition, float physicsStep) {
+        Vector3 measuredNormal = Vector3(0.0f, 0.0f, 0.0f);
+        if (ctx.GetContactNormal(measuredNormal)) plantNormal = measuredNormal;
+        else if (!planted) return;
+        if (!planted) {
+            plantAnchor = handPosition;
+            planted = true;
+        }
+        const float yield = Math.Clamp(plantYield, 0.0f, 1.0f);
+        // Let the anchor ride the surface along the normal so pressing in and easing off does not read as slip.
+        const Vector3 anchorToHand = handPosition - plantAnchor;
+        plantAnchor = plantAnchor + plantNormal * glm::dot(anchorToHand, plantNormal);
+        Vector3 slip = plantAnchor - handPosition;
+        slip = Math.ProjectOnPlane(slip, plantNormal);
+        // The slip allowance has to widen while the hand is rolling too, which I forgot earlier lol.
+        const float slipAllowance = Math.Max(0.01f, maxGripSlip) * (1.0f + yield * 4.0f);
+        if (Math.Length(slip) > slipAllowance) { // Re-anchor where the hand actually is and keep going rather than bailing out, so this frame still grips the new one.
+            plantAnchor = handPosition;
+            slip = Vector3(0.0f, 0.0f, 0.0f);
+        }
+        const float grip = Math.Clamp(gripStrength, 0.0f, 1.0f) * (1.0f - yield);
+        vec3 handVelocity = ctx.RigidbodyVelocity();
+        float outwardSpeed = glm::dot(handVelocity, plantNormal);
+        if (outwardSpeed < 0.0f) outwardSpeed = outwardSpeed * (1.0f - yield);
+        const vec3 tangentVelocity = Math.ProjectOnPlane(handVelocity, plantNormal);
+        const Vector3 restoreVelocity = slip / Math.Max(physicsStep, 0.0001f); // Blending toward it by grip gives 1.0 = welded, 0.0 = the original free-sliding hand.
+        const Vector3 heldTangent = tangentVelocity + (restoreVelocity - tangentVelocity) * grip;
+        ctx.SetRigidbodyVelocity(plantNormal * outwardSpeed + heldTangent);
+    }
+    float HandDrag(Vector3 targetLocal, float step) {
+        const float low = Math.Max(0.0f, Math.Min(minHandDrag, maxHandDrag));
+        const float high = Math.Max(low, maxHandDrag);
+        if (!haveTargetHistory) return low;
+        const float speed = Math.Distance(targetLocal, previousTargetLocal) / Math.Max(step, 0.0001f);
+        if (speed <= 0.0001f) return high;
+        return Math.Clamp(1.0f / speed + 0.01f, low, high);
+    }
+    // Grip climbing. Anchors the hand to the world point it grabbed and drives the body so the hand stays there.
+    // Ground pushes release even when grip is held; persistent grabs are for steep surfaces.
+    bool IsClimbSurface(vec3 normal) to return allowFloorClimbing || normal.y < 0.65f;
+    bool UpdateClimb(Vector3 targetPosition, bool touching, float step, bool canStartGrab) {
+        if (!gripToClimb || !GripHeld()) {
+            isClimbing = false;
+            return false;
+        }
+        if (!isClimbing) {
+            if (!touching || !canStartGrab) return false;
+            if (!ctx.GetContactNormal(climbNormal) || !IsClimbSurface(climbNormal)) return false;
+            climbAnchor = ctx.PhysicsPose().position;
+            isClimbing = true;
+        }
+        if (!IsClimbSurface(climbNormal)) {
+            isClimbing = false;
+            return false;
+        }
+        SceneObj body = playerBodyRef;
+        if (!body) return false;
+        const Vector3 toAnchor = climbAnchor - targetPosition;
+        Vector3 climbVelocity = (toAnchor / Math.Max(step, 0.0001f)) * climbGain;
+        climbVelocity = Math.ClampMagnitude(climbVelocity, maxClimbSpeed);
+        body.Rigidbody3D.velocity = climbVelocity;
+        return true;
+    }
+    bool GripHeld()
+    {
+        if (!InputXR.Active()) return false;
+        return InputXR.Controller(side == SCLHandSide.Left).Axis("Grip") >= gripThreshold;
+    }
+    void ApplyFeelProfile() {
+        switch (feel) {
+            case SCLFeel.Snappy:
+                ApplyFields {
+                    frequency = 250.0f, damping = 0.0f, rotFrequency = 200.0f;
+                    rotDamping = 0.0f, climbDivider = 3.0f, climbForce = 800.0f;
+                    pushVelocityMultiplier = 1.5f, gripStrength = 0.75f, maxHandSpeed = 6.5f;
+                    plantCompliance = 0.55f, carryStrength = 0.85f, climbDrag = 500.0f;
+                    minHandDrag = 0.03f, maxHandDrag = 0.055f;
+                }
+                break;
+            case SCLFeel.InBetween:
+                ApplyFields {
+                    frequency = 50.0f, damping = 1.0f, rotFrequency = 100.0f;
+                    rotDamping = 0.9f, climbDivider = 2.0f, climbForce = 1000.0f;
+                    pushVelocityMultiplier = 1.25f, gripStrength = 0.55f, maxHandSpeed = 5.0f;
+                    plantCompliance = 0.7f, carryStrength = 0.7f, climbDrag = 500.0f;
+                    minHandDrag = 0.03f, maxHandDrag = 0.08f;
+                }
+                break;
+            case SCLFeel.Bouncy:
+                ApplyFields {
+                    frequency = 15.0f, damping = 3.0f, rotFrequency = 50.0f;
+                    rotDamping = 1.5f, climbDivider = 2.0f, climbForce = 1300.0f;
+                    pushVelocityMultiplier = 1.65f, gripStrength = 0.35f, maxHandSpeed = 4.0f;
+                    plantCompliance = 0.85f, carryStrength = 0.5f, climbDrag = 500.0f;
+                    minHandDrag = 0.03f, maxHandDrag = 0.12f;
+                }
+                break;
+            case SCLFeel.Custom: break;
+        }
+    }
+}

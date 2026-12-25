@@ -98,12 +98,27 @@ bool NetworkSession::startWithBackend(const SessionConfig& cfg,
         std::string who = p.nickname.empty() ? ("player " + std::to_string(p.id)) : p.nickname;
         log(LogLevel::Success, "[Network] " + who + " joined (id " + std::to_string(p.id) + ")" +
                                (p.isLocal ? " [local]" : "") + (p.isHost ? " [host]" : ""));
+
+        // Yeah, uh, I forgot to add this LMFAO.
+        if (generation != backendGeneration) return;
+        if (!p.isLocal) sendTransformsTo(p.id);
         if (generation != backendGeneration) return;
         if (onPlayerJoined) onPlayerJoined(p);
     };
     callbacks.onPlayerLeft = [this, generation](PlayerId id) {
         if (generation != backendGeneration) return;
-        if (isHost()) {
+        if (config.despawnObjectsOnOwnerLeave) {
+            // Everything the leaver spawned goes with them (avatars, mostly). Every
+            // client runs this on its own, so nothing needs to be sent. Their cached spawn
+            // events are dropped by the room, so later joiners never see them either.
+            const auto ids = allObjects();
+            for (NetworkId objectId : ids) {
+                auto it = objects.find(objectId);
+                if (it == objects.end() || it->second.owner != id) continue;
+                applyDespawn(objectId);
+                if (generation != backendGeneration) return;
+            }
+        } else if (isHost()) {
             const auto ids = allObjects();
             for (NetworkId objectId : ids) {
                 auto it = objects.find(objectId);
@@ -139,7 +154,7 @@ bool NetworkSession::startWithBackend(const SessionConfig& cfg,
         ids.reserve(objects.size());
         for (const auto& entry : objects) ids.push_back(entry.first);
         for (NetworkId id : ids) {
-            applyDespawn(id);
+            applyDespawn(id, false);
             if (generation != backendGeneration) return;
         }
         objects.clear();
@@ -175,6 +190,7 @@ void NetworkSession::shutdown() {
     auto previousBackend = std::move(backend);
     if (previousBackend) previousBackend->shutdown();
     objects.clear();
+    dyingObjects.clear();
     syncStates.clear();
     rpcHandlers.clear();
     localAvatar = {};
@@ -209,7 +225,49 @@ void NetworkSession::tick(float deltaSeconds) {
         sendOwnedTransforms(deltaSeconds);
         sendAvatarPoses();
     }
+    processDyingObjects();
     applyRemoteTransforms(deltaSeconds);
+}
+
+void NetworkSession::sendTransformsTo(PlayerId player) { // About time I added this one!
+    const auto activeBackend = backend;
+    const uint64_t generation = backendGeneration;
+    if (!activeBackend || !scene.valid() || !inRoom() || player == kInvalidPlayerId) return;
+
+    for (auto& entry : objects) {
+        const NetworkObject& object = entry.second;
+        if (!object.hasAuthority || object.rootSceneObjectId < 0) continue;
+
+        const SceneObject* obj = findSceneObject(object.rootSceneObjectId);
+        if (!obj) continue;
+        const SyncSettings& settings = syncStates[entry.first].settings;
+        if (!settings.syncPosition && !settings.syncRotation && !settings.syncScale) continue;
+
+        Writer writer;
+        writer.writeNetworkId(entry.first);
+        writer.writeDouble(clock);
+        uint8_t mask = 0;
+        if (settings.syncPosition) mask |= 0x1;
+        if (settings.syncRotation) mask |= 0x2;
+        if (settings.syncScale) mask |= 0x4;
+        writer.writeUInt8(mask);
+        if (settings.syncPosition) {
+            const float position[3] = {obj->position.x, obj->position.y, obj->position.z};
+            writer.writeVec3(position);
+        }
+        if (settings.syncRotation) {
+            const float rotation[3] = {obj->rotation.x, obj->rotation.y, obj->rotation.z};
+            writer.writeVec3(rotation);
+        }
+        if (settings.syncScale) {
+            const float scaleValues[3] = {obj->scale.x, obj->scale.y, obj->scale.z};
+            writer.writeVec3(scaleValues);
+        }
+
+        activeBackend->sendEvent(EventCode::kStateSync, writer.data(),
+                                 RpcTarget::Target, SendMode::Reliable, player);
+        if (generation != backendGeneration) return;
+    }
 }
 
 void NetworkSession::setSyncSettings(NetworkId networkId, const SyncSettings& settings) {
@@ -278,7 +336,12 @@ void NetworkSession::sendOwnedTransforms(float) {
                 !settings.syncRotation || within(rotation, sync.lastSentRotation, settings.rotationThreshold);
             const bool scaleStill =
                 !settings.syncScale || within(scaleValues, sync.lastSentScale, settings.scaleThreshold);
-            if (positionStill && rotationStill && scaleStill) {
+            // Keepalive: unreliable packets get lost and late joiners miss the earlier ones,
+            // so an object that has stopped moving still re-sends about twice a second.
+            constexpr double kKeepAliveSeconds = 0.5;
+            const bool keepAliveDue = sync.lastPacketTime < 0.0 ||
+                                      (clock - sync.lastPacketTime) >= kKeepAliveSeconds;
+            if (positionStill && rotationStill && scaleStill && !keepAliveDue) {
                 ++stats.sendsSkippedByThreshold;
                 sync.lastSendTime = clock;
                 continue;
@@ -328,6 +391,7 @@ void NetworkSession::sendOwnedTransforms(float) {
 
         if (generation != backendGeneration) return;
         sync.lastSendTime = clock;
+        sync.lastPacketTime = clock;
         sync.hasLastSent = true;
         std::copy(position, position + 3, sync.lastSentPosition);
         std::copy(rotation, rotation + 3, sync.lastSentRotation);
@@ -500,7 +564,7 @@ void NetworkSession::handleStateSync(PlayerId, Reader& reader) {
     }
 }
 
-void NetworkSession::applyRemoteTransforms(float) {
+void NetworkSession::applyRemoteTransforms(float deltaSeconds) {
     if (!scene.valid()) return;
 
     for (auto& entry : objects) {
@@ -527,6 +591,7 @@ void NetworkSession::applyRemoteTransforms(float) {
             if (settings.syncScale && s.hasScale) {
                 obj->scale = glm::vec3(s.scale[0], s.scale[1], s.scale[2]);
             }
+            if (scene.syncLocalTransform) scene.syncLocalTransform(obj->id); // There we go, pretty much done here!
         };
 
         if (settings.mode == SyncMode::Snapshot) {
@@ -538,7 +603,39 @@ void NetworkSession::applyRemoteTransforms(float) {
             continue;
         }
 
-        const double renderTime = newest.timestamp - settings.interpolationDelay;
+        // Interpolate against a playback clock that runs on the receiver's frame time.
+        // Deriving the render time from the newest packet alone (newest - delay) only
+        // changes when a packet lands, so the object sat still between packets and
+        // jumped at the send rate - visible as stutter on a moving player. The delay
+        // is kept at least 1.5 send intervals so there is always a packet ahead to
+        // blend toward.
+        const double sendRate = static_cast<double>(
+            settings.sendRateHz > 0 ? settings.sendRateHz : std::max(1, config.serializationRateHz));
+        const double delay = std::max(static_cast<double>(settings.interpolationDelay), 1.5 / sendRate);
+        const double target = newest.timestamp - delay;
+
+        // A fresh packet after the buffer ran dry (the sender stood still, then moved):
+        // playback is parked on the old newest packet, so easing toward the new target
+        // would crawl through the gap and the body would trail the hands for a second.
+        // Jump the clock to the target instead; the blend between the last idle packet
+        // and the new one keeps it continuous.
+        const bool newPacket = newest.timestamp > sync.lastNewestTimestamp;
+        const bool wasStarved = sync.playbackValid && sync.lastNewestTimestamp >= 0.0 && sync.playbackTime >= sync.lastNewestTimestamp - 1e-4;
+        sync.lastNewestTimestamp = newest.timestamp;
+        if (!sync.playbackValid || (newPacket && wasStarved) ||
+            std::fabs(target - sync.playbackTime) > 0.5) {
+            // First packet, or playback fell far behind or ahead (a stall, or the sender
+            // restarted its clock): resynchronise instead of steering across the gap.
+            sync.playbackTime = target;
+            sync.playbackValid = true;
+        } else {
+            sync.playbackTime += static_cast<double>(deltaSeconds);
+            // Ease toward the target so a drifting clock converges without visible speed-ups.
+            sync.playbackTime += (target - sync.playbackTime) *
+                                 std::min(1.0, static_cast<double>(deltaSeconds) * 0.5);
+        }
+        sync.playbackTime = std::min(sync.playbackTime, newest.timestamp);
+        const double renderTime = sync.playbackTime;
 
         const TransformSnapshot* older = nullptr;
         const TransformSnapshot* newer = nullptr;
@@ -561,7 +658,16 @@ void NetworkSession::applyRemoteTransforms(float) {
                 for (int i = 0; i < 3; ++i) out[i] = a[i] + (b[i] - a[i]) * t;
             };
             if (older->hasPosition && newer->hasPosition) lerp3(older->position, newer->position, blended.position);
-            if (older->hasRotation && newer->hasRotation) lerp3(older->rotation, newer->rotation, blended.rotation);
+            if (older->hasRotation && newer->hasRotation) {
+                // Euler degrees wrap at +-180: blend along the shortest arc so a body
+                // turning through the seam does not spin the long way round.
+                for (int i = 0; i < 3; ++i) {
+                    float delta = newer->rotation[i] - older->rotation[i];
+                    while (delta > 180.0f) delta -= 360.0f;
+                    while (delta < -180.0f) delta += 360.0f;
+                    blended.rotation[i] = older->rotation[i] + delta * t;
+                }
+            }
             if (older->hasScale && newer->hasScale)       lerp3(older->scale, newer->scale, blended.scale);
             assign(blended);
         } else if (settings.mode == SyncMode::Extrapolate && newest.hasVelocity) {
@@ -756,6 +862,11 @@ void NetworkSession::applySpawn(const SpawnRequest& request, bool local) {
                 " has an unresolved mesh: " + meshError);
     }
 
+    // Nevermind, forgot this one, gotta do it real quick lol.
+    if (scene.syncLocalTransform) {
+        for (int rootId : result.rootObjectIds) scene.syncLocalTransform(rootId);
+    }
+
     NetworkObject object;
     object.networkId = request.networkId;
     object.owner = request.owner;
@@ -802,12 +913,22 @@ bool NetworkSession::despawn(NetworkId networkId) {
     return true;
 }
 
-void NetworkSession::applyDespawn(NetworkId networkId) {
+void NetworkSession::applyDespawn(NetworkId networkId, bool allowEffect) {
     auto it = objects.find(networkId);
     if (it == objects.end()) return;
 
     if (scene.valid() && !it->second.instanceId.empty()) {
-        ModuObj::DestroyInstance(it->second.instanceId, *scene.sceneObjects);
+        // Let the engine play a despawn effect first: the scene objects stay until it has
+        // finished, while the network side forgets the object straight away.
+        float effectSeconds = 0.0f;
+        if (allowEffect && despawnEffectDuration) {
+            effectSeconds = despawnEffectDuration(networkId, it->second.instanceId);
+        }
+        if (effectSeconds > 0.0f) {
+            dyingObjects.push_back({networkId, it->second.instanceId, clock + static_cast<double>(effectSeconds)});
+        } else {
+            ModuObj::DestroyInstance(it->second.instanceId, *scene.sceneObjects);
+        }
     }
     objects.erase(it);
     syncStates.erase(networkId);
@@ -855,6 +976,29 @@ NetworkId NetworkSession::findNetworkIdForSceneObject(int sceneObjectId) const {
         if (entry.second.rootSceneObjectId == sceneObjectId) return entry.first;
     }
     return kInvalidNetworkId;
+}
+
+std::string NetworkSession::instanceIdOf(NetworkId id) const {
+    auto it = objects.find(id);
+    return it == objects.end() ? std::string() : it->second.instanceId;
+}
+
+void NetworkSession::processDyingObjects() {
+    if (dyingObjects.empty() || !scene.valid()) return;
+    std::vector<DyingObject> finished;
+    for (auto it = dyingObjects.begin(); it != dyingObjects.end();) {
+        if (clock >= it->endTime) {
+            finished.push_back(std::move(*it));
+            it = dyingObjects.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const DyingObject& dead : finished) {
+        ModuObj::DestroyInstance(dead.instanceId, *scene.sceneObjects);
+        // The engine caches ids and script bindings for the scene; tell it they changed.
+        if (onObjectDespawned) onObjectDespawned(dead.id);
+    }
 }
 
 std::vector<NetworkId> NetworkSession::allObjects() const {
@@ -953,6 +1097,8 @@ void NetworkSession::handleEvent(PlayerId sender, uint8_t code, const std::vecto
                 fail(ErrorCode::OperationFailed, "Malformed spawn packet ignored.");
                 return;
             }
+            log(LogLevel::Info, "[Network] Received spawn " + std::to_string(request.networkId) +
+                                    " from player " + std::to_string(sender) + "."); // Need to know uh, if it ACTUALLY spawned instead of just assuming it.
             applySpawn(request, false);
             return;
         }

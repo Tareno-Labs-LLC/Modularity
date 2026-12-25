@@ -276,7 +276,7 @@
 				},
 				{
 					"name": "keyword.other.moducpp",
-					"match": "\\b(add|mark|Calc|to|ref|each|auto|decltype|sizeof|alignof|typeid|noexcept|requires|concept)\\b"
+					"match": "\\b(add|mark|Calc|to|ref|out|each|auto|decltype|sizeof|alignof|typeid|noexcept|requires|concept)\\b"
 				},
 				{
 					"name": "keyword.operator.cast.moducpp",
@@ -304,7 +304,7 @@
 				},
 				{
 					"name": "support.type.moducpp",
-					"match": "\\b(string|vec2|vec3|Vector2|Vector3|SceneObj|SceneObject|Col|ScriptContext|List|IEnum|ConsoleMessageType|UISliderStyle|UIButtonStyle|UIElementType)\\b"
+					"match": "\\b(string|vec2|vec3|vec4|Vec2|Vec3|Vec4|Vector2|Vector3|Vector4|Dictionary|SoundSet|AudioClip|AudioSource|Timer|ContactSet|MotionHistory|XRController|SceneObj|SceneObject|Col|ScriptContext|List|IEnum|ConsoleMessageType|UISliderStyle|UIButtonStyle|UIElementType)\\b"
 				},
 				{
 					"name": "support.class.moducpp",
@@ -316,7 +316,7 @@
 			"patterns": [
 				{
 					"name": "support.function.moducpp",
-					"match": "\\b(Config|State|BindSetting|BindArray|BindArray2D|SerializeSubScript|DeserializeSubScript|SerializeSubScriptArray|DeserializeSubScriptArray|EditSubScript|EditSubScriptArray|SetFrameDeltaTime|StartTimer|TimerReady|IntRD|IntR|IntRU|AddLog|MODU_SCRIPT)\\b(?=\\s*[(<])"
+					"match": "\\b(Config|State|BindSetting|BindArray|BindArray2D|SerializeSubScript|DeserializeSubScript|SerializeSubScriptArray|DeserializeSubScriptArray|EditSubScript|EditSubScriptArray|SetFrameDeltaTime|StartTimer|TimerReady|IntRD|IntR|IntRU|FloatR|TextR|AddLog|adjust|After|Every|When|Until|MODU_SCRIPT)\\b(?=\\s*[(<])"
 				},
 				{
 					"name": "support.function.engine.moducpp",

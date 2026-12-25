@@ -198,6 +198,18 @@ For the full story, see:
 - `docs/Scripting.md`
 - `docs/moducpp/README.md`
 
+#### How script builds stay fast
+Everything a build produces lives under the project's `outDir` (`Library/CompiledScripts` by default) and is reused until one of its inputs changes:
+- **Transpile cache** (`<script>.transpile.cache`): an unchanged `.moducpp` reuses its last transpile. The key covers the source text, the engine build, the loaded language packs and every file lookup the output depended on.
+- **Up-to-date check**: each object is rebuilt only when its compiler-written dependency list (`.d`), its compile command or the compiler version changes. A link-only change (say, a new link library) relinks without recompiling. Saving a script without changing it runs no compiler, and neither does an edit that leaves the generated C++ the same.
+- **Header tracking**: while auto-compile is on, editing a header inside the project (one your scripts `#include`) rebuilds exactly the scripts that include it. Engine/SDK headers are left alone while the editor runs; the ABI stamp handles them when the engine is rebuilt.
+- **Shared precompiled header** (Linux/GCC, `.pch/`): the engine headers every script starts with are parsed once per project and reused by every script compile, which more than halves the time for a typical script. It is built in the background when a project opens and rebuilt automatically when those headers or the build flags change. The object code is identical with or without it.
+- **Parallel builds** use one worker per free core, capped by the RAM free when the batch starts, and the largest scripts start first. Exports build their scripts in parallel too.
+
+Entering Play Mode never invokes the compiler or linker: scripts already built against the current engine, flags and sources are loaded as they are.
+
+To rule a build accelerator out while chasing a toolchain problem, set `MODULARITY_SCRIPT_PCH=0`, `MODULARITY_SCRIPT_TRANSPILE_CACHE=0` or `MODULARITY_SCRIPT_FAST_LINKER=0` (lld/mold instead of GNU ld) before launching the editor. "Reload Script Domain" with clearing wipes `outDir`, caches included.
+
 ### Managed C# scripting (experimental)
 Modularity can also host managed C# scripts through Mono, via the `ModuCPP` managed bridge. This path is experimental and still evolving, so treat it as a preview.
 - Managed project files live under `Scripts/Managed` (separate from the `Assets/Scripts` folder native scripts use).

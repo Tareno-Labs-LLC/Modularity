@@ -1092,7 +1092,21 @@ Renderer::OptimizationState::latestGpuResult(const RenderStats* owner) const {
 // Teardown
 // ---------------------------------------------------------------------------------------
 
+void Renderer::OptimizationState::releaseShadowCubeLayer(int sourceId) {
+    shadowWindTime.erase(sourceId);
+    const auto it = shadowCubeLayers.find(sourceId);
+    if (it == shadowCubeLayers.end()) return;
+    if (it->second.fbo) glDeleteFramebuffers(1, &it->second.fbo);
+    if (it->second.depthCube) glDeleteTextures(1, &it->second.depthCube);
+    shadowCubeLayers.erase(it);
+}
+
+void Renderer::OptimizationState::releaseShadowCubeLayers() {
+    while (!shadowCubeLayers.empty()) releaseShadowCubeLayer(shadowCubeLayers.begin()->first);
+}
+
 void Renderer::OptimizationState::releaseGpuResources() {
+    releaseShadowCubeLayers();
 #if !MODULARITY_OPENGL_ES
     MultiDrawState& md = multiDraw;
     ShadowBatchState& sb = shadowBatch;

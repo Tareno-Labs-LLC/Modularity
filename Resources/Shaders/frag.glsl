@@ -5,6 +5,9 @@
 #if defined(GL_ES) && !defined(MODU_ES2)
 #define MODU_NO_GI 1
 #endif
+#if defined(GL_ES) || defined(MODU_ES2)
+#define MODU_NO_BAKED_DETAIL 1   // three more samplers; desktop only
+#endif
 out vec4 FragColor;
 
 in vec3 FragPos;
@@ -18,7 +21,11 @@ uniform samplerCube reflectionCube;
 uniform float mixAmount = 0.2;
 uniform bool hasOverlay = false;
 uniform bool hasNormalMap = false;
+#ifdef MODU_NO_REFLECTIONS
+const bool hasReflectionCast = false;
+#else
 uniform bool hasReflectionCast = false;
+#endif
 uniform bool unlit = false;
 uniform float reflectionIntensity = 0.0;
 uniform float reflectionFadeStart = 4.0;
@@ -32,7 +39,11 @@ uniform vec4 uvTransform = vec4(1.0, 1.0, 0.0, 0.0);
 // to the current eye's, and the right eye's reflection is on the occlusion unit.
 uniform mat4 view;
 uniform mat4 projection;
+#ifdef MODU_PLAIN_PBR
+const bool mirrorSurface = false;
+#else
 uniform bool mirrorSurface = false;
+#endif
 uniform int mirrorMode = 0;               // 0 lit (BakedLit graph), 1 unlit (Unlit graph)
 uniform bool mirrorHasAlbedo = false;     // no albedo: Unity's black default, a pure mirror
 uniform vec3 mirrorReflectionTint = vec3(1.0);
@@ -60,7 +71,11 @@ uniform float normalMapIntensity = 1.0;
 // Off by default. When off every uniform below is ignored and the Blinn-Phong
 // reinterpretation further down runs exactly as it always has, so materials
 // authored before this existed are untouched.
+#ifdef MODU_PLAIN_PBR
+const bool usePbr = true;
+#else
 uniform bool usePbr = false;
+#endif
 uniform float pbrMetallic = 0.0;
 uniform float pbrRoughness = 0.5;
 uniform float occlusionStrength = 1.0;
@@ -75,6 +90,47 @@ uniform bool hasOcclusionMap = false;
 // Fragments below this alpha are discarded outright. 0 disables the test, which
 // leaves every material authored before this on the ordinary blended path.
 uniform float alphaCutoff = 0.0;
+
+// Network spawn / despawn effect (Network Manager). Off for every ordinary draw; the
+// renderer turns it on per object. fxVisible runs 0 -> 1 as the object materializes
+// and 1 -> 0 as it dissolves: a noisy front sweeps up the object between the two world
+// heights in fxRange, with a glowing scanline band riding the front.
+// Compiled variants (Renderer::specializedSurfaceProgram). GPU compilers size registers for
+// the worst branch in a program, including ones a uniform keeps switched off, and that
+// starves the shadow and lighting loops. A variant turns features nothing in the pass uses
+// into constants, so the branch disappears; what is left computes exactly the same.
+//   MODU_LEAN              no spawn effect, no height map, dry
+//   MODU_PLAIN_PBR         a physically based material: no clearcoat, not a mirror
+//   MODU_NO_FOG, MODU_NO_AREA_LIGHTS, MODU_NO_CONTACT_HARDENING, MODU_NO_GI, MODU_NO_BAKED_DETAIL
+//   MODU_NO_LIGHTS         no live light reaches this pass (everything is baked)
+//   MODU_NO_REFLECTIONS    no reflection probe and no sky cube to sample
+#ifdef MODU_LEAN
+const bool fxActive = false;
+#else
+uniform bool fxActive = false;
+#endif
+uniform float fxVisible = 1.0;
+uniform vec3 fxColor = vec3(0.2, 0.9, 1.0);
+uniform vec2 fxRange = vec2(0.0, 2.2);
+uniform float fxEdge = 0.12;
+
+float fxHash(vec3 p)
+{
+    p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3));
+    p *= 17.0;
+    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+
+float fxNoise(vec3 x)
+{
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(fxHash(i), fxHash(i + vec3(1, 0, 0)), f.x),
+                   mix(fxHash(i + vec3(0, 1, 0)), fxHash(i + vec3(1, 1, 0)), f.x), f.y),
+               mix(mix(fxHash(i + vec3(0, 0, 1)), fxHash(i + vec3(1, 0, 1)), f.x),
+                   mix(fxHash(i + vec3(0, 1, 1)), fxHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
 // Set for the depth-only draw that gives a texture-transparent surface its solid
 // pixels in the depth buffer (colour writes are masked off). Only the alpha test
 // above matters there, so the lighting is skipped.
@@ -103,7 +159,11 @@ uniform sampler2D opacityMap;
 // Unit 15, the last one GL 3.3 core guarantees. Any further map has to share a
 // slot or move to an array texture.
 #ifndef MODU_ES2
+#ifdef MODU_LEAN
+const bool hasHeightMap = false;
+#else
 uniform bool hasHeightMap = false;
+#endif
 uniform float heightScale = 0.0;
 uniform int parallaxSteps = 32;
 uniform bool parallaxInvertHeight = false;
@@ -154,7 +214,11 @@ uniform int giViewMode = 0;
 // reflections from the level the roughness asks for.
 #ifndef MODU_ES2
 uniform samplerCube environmentCube;
+#ifdef MODU_NO_REFLECTIONS
+const bool hasEnvironmentCube = false;
+#else
 uniform bool hasEnvironmentCube = false;
+#endif
 uniform bool skyLightingReflections = true;
 uniform float environmentIntensity = 1.0;
 uniform float environmentMaxLod = 0.0;
@@ -208,6 +272,12 @@ uniform bool bakedGiHasDirect = false;
 uniform float bakedGiNormalOffset = 0.35;
 uniform float bakedGiIntensity = 1.0;
 uniform float bakedGiAoStrength = 1.0;
+#ifdef MODU_NO_BAKED_DETAIL
+const bool bakedGiDirectional = false;
+#else
+uniform bool bakedGiDirectional = false;    // the bake has a surface layer: direct light comes from
+                                            // it or from sampleBakedDirectional, not from here
+#endif
 
 vec4 bakedGiFetch(vec3 g, float slab)
 {
@@ -229,10 +299,75 @@ void sampleBakedGi(vec3 P, vec3 N, out vec3 indirect, out float ao, out vec3 dir
     indirect = c.rgb;
     ao = clamp(1.0 - (1.0 - c.a) * bakedGiAoStrength, 0.0, 1.0);
     direct = vec3(0.0);
-    if (bakedGiHasDirect) {
+    if (bakedGiHasDirect && !bakedGiDirectional) {
         direct = n2.x * bakedGiFetch(g, fx + 6.0).rgb + n2.y * bakedGiFetch(g, fy + 6.0).rgb +
                  n2.z * bakedGiFetch(g, fz + 6.0).rgb;
     }
+}
+#endif
+
+#ifndef MODU_NO_BAKED_DETAIL
+// Fine surface layer of Baked lights (GIBakeDetail in GIBakeFile.h): light arriving, its main
+// direction and contact shading, traced against the real triangles.
+uniform bool bakedDetailEnabled = false;
+uniform sampler3D bakedDetailIndex;     // unit 23: brick of the atlas, level + 1
+uniform sampler3D bakedDetailColor;     // unit 30
+uniform sampler3D bakedDetailDirection; // unit 31: xyz * 0.5 + 0.5, contact shading in a
+uniform vec3 bakedDetailOrigin = vec3(0.0);
+uniform float bakedDetailTexel = 0.05;
+uniform vec3 bakedDetailAtlas = vec3(8.0);  // texels
+
+// False where the layer has nothing (the probe grid takes over).
+bool sampleBakedDetail(vec3 P, vec3 faceN, out vec3 light, out vec3 toLight, out float ao)
+{
+    vec3 g = (P + faceN * bakedDetailTexel - bakedDetailOrigin) / bakedDetailTexel;
+    ivec3 brick = ivec3(floor(g / 7.0));
+    light = vec3(0.0);
+    toLight = vec3(0.0);
+    ao = 1.0;
+    if (any(lessThan(brick, ivec3(0))) || any(greaterThanEqual(brick, textureSize(bakedDetailIndex, 0)))) return false;
+    ivec4 entry = ivec4(texelFetch(bakedDetailIndex, brick, 0) * 255.0 + 0.5);
+    if (entry.a == 0) return false;
+    int level = entry.a - 1;
+    vec3 local = (g - vec3((brick >> level) << level) * 7.0) / float(1 << level);
+    vec3 uvw = (vec3(entry.rgb) * 8.0 + clamp(local, 0.0, 7.0) + 0.5) / bakedDetailAtlas;
+    light = textureLod(bakedDetailColor, uvw, 0.0).rgb;
+    vec4 d = textureLod(bakedDetailDirection, uvw, 0.0);
+    toLight = d.xyz * 2.0 - 1.0;
+    ao = d.a;
+    return true;
+}
+
+// Things that move only have the probe grid. The six faces of a probe lit from one side add up to
+// that light's colour and direction, which gives them normal maps and highlights as well. What
+// the strongest direction does not explain is blended by the normal as usual (`rest`).
+void sampleBakedDirectional(vec3 P, vec3 N, out vec3 light, out vec3 toLight, out vec3 rest)
+{
+    vec3 g = (P + N * (bakedGiNormalOffset * bakedGiSpacing) - bakedGiOrigin) / bakedGiSpacing;
+    g = clamp(g, vec3(0.0), bakedGiDims - vec3(1.0));
+    vec3 px = bakedGiFetch(g, 6.0).rgb, nx = bakedGiFetch(g, 7.0).rgb;
+    vec3 py = bakedGiFetch(g, 8.0).rgb, ny = bakedGiFetch(g, 9.0).rgb;
+    vec3 pz = bakedGiFetch(g, 10.0).rgb, nz = bakedGiFetch(g, 11.0).rgb;
+    light = vec3(0.0);
+    toLight = vec3(0.0);
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    vec3 plus = vec3(dot(px, luma), dot(py, luma), dot(pz, luma));
+    vec3 minus = vec3(dot(nx, luma), dot(ny, luma), dot(nz, luma));
+    float energy = sqrt(dot(plus, plus) + dot(minus, minus));
+    vec3 d = plus - minus;
+    float len = length(d);
+    if (len > 1e-5) {
+        toLight = d / len;
+        vec3 a = abs(toLight);
+        light = (a.x * (toLight.x >= 0.0 ? px : nx) + a.y * (toLight.y >= 0.0 ? py : ny) +
+                 a.z * (toLight.z >= 0.0 ? pz : nz)) * smoothstep(0.4, 0.8, len / energy);
+    }
+    vec3 side = vec3(N.x >= 0.0 ? 1.0 : -1.0, N.y >= 0.0 ? 1.0 : -1.0, N.z >= 0.0 ? 1.0 : -1.0);
+    vec3 explained = max(side * toLight, 0.0);
+    vec3 n2 = N * N;
+    rest = n2.x * max((N.x >= 0.0 ? px : nx) - light * explained.x, 0.0) +
+           n2.y * max((N.y >= 0.0 ? py : ny) - light * explained.y, 0.0) +
+           n2.z * max((N.z >= 0.0 ? pz : nz) - light * explained.z, 0.0);
 }
 #endif
 
@@ -255,19 +390,31 @@ vec3 ambientHemisphereTint(vec3 N)
 
 // -- Clearcoat --
 // Second specular lobe over the base (car paint lacquer). 0 is off.
+#ifdef MODU_PLAIN_PBR
+const float clearcoat = 0.0;
+#else
 uniform float clearcoat = 0.0;
+#endif
 uniform float clearcoatRoughness = 0.04;
 
 // -- Surface wetness --
 // surfaceWetness 0 skips the whole wet path. wetnessReceive is per draw (UI and
 // sprites stay dry).
+#ifdef MODU_LEAN
+const float surfaceWetness = 0.0;
+#else
 uniform float surfaceWetness = 0.0;
+#endif
 uniform float rainAmount = 0.0;
 uniform float puddleAmount = 0.5;
 uniform float wetTime = 0.0;
 uniform bool wetnessReceive = true;
 
+#ifdef MODU_NO_FOG
+const bool fogEnabled = false;
+#else
 uniform bool fogEnabled = false;
+#endif
 uniform int fogMode = 0;
 uniform vec3 fogColor = vec3(0.65, 0.72, 0.78);
 uniform float fogStart = 20.0;
@@ -284,10 +431,19 @@ const int MAX_LIGHTS = 4;
 const int MAX_LIGHTS = 32;
 #endif
 const int MAX_SHADOW_MAPS = 4;
+#ifdef MODU_NO_LIGHTS
+const int lightCount = 0;
+#else
 uniform int lightCount = 0; // up to MAX_LIGHTS
+#endif
 
 // type: 0 dir, 1 point, 2 spot, 3 area (rect)
 uniform int lightTypeArr[MAX_LIGHTS];
+#ifdef MODU_NO_AREA_LIGHTS
+const bool kAreaLights = false;
+#else
+const bool kAreaLights = true;
+#endif
 uniform vec3 lightDirArr[MAX_LIGHTS];
 uniform vec3 lightPosArr[MAX_LIGHTS];
 uniform vec3 lightColorArr[MAX_LIGHTS];
@@ -314,6 +470,14 @@ uniform samplerCube shadowCube0;
 uniform samplerCube shadowCube1;
 uniform samplerCube shadowCube2;
 uniform samplerCube shadowCube3;
+#ifdef MODU_SHADOW_COMPARE
+// Low quality only: the same maps through a sampler that does the depth test itself and
+// blends the four nearest results, which takes most of the grain out of eight taps.
+uniform samplerCubeShadow shadowCubeCompare0;
+uniform samplerCubeShadow shadowCubeCompare1;
+uniform samplerCubeShadow shadowCubeCompare2;
+uniform samplerCubeShadow shadowCubeCompare3;
+#endif
 // -- Shadow filtering --
 //
 // 0 hard, 1 low (8 taps), 2 medium (16), 3 high (32, two rings). The old filter
@@ -328,7 +492,11 @@ uniform float shadowLodDistance = 30.0;
 // Percentage-closer soft shadows: search for occluders first, size the penumbra
 // from how far behind them the receiver sits. This is what makes a shadow tight
 // where it touches and wide where it does not, instead of uniformly blurry.
+#ifdef MODU_NO_CONTACT_HARDENING
+const bool shadowContactHardening = false;
+#else
 uniform bool shadowContactHardening = true;
+#endif
 uniform sampler2D dirShadow0;
 uniform sampler2D dirShadow1;
 uniform sampler2D dirShadow2;
@@ -472,6 +640,16 @@ float gShadowInvSqrtTaps = 1.0;
 float gShadowW0 = 1.0;
 float gShadowWStep = 1.0;
 
+bool gShadowRotValid = false;
+
+void prepareShadowRotation()
+{
+    if (gShadowRotValid) return;
+    gShadowRotValid = true;
+    float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.2831853;
+    gShadowRot = vec2(cos(phi), sin(phi));
+}
+
 void prepareShadowKernel(vec3 worldPos)
 {
     if (gShadowKernelValid && gShadowKernelPos == worldPos) return;
@@ -479,12 +657,59 @@ void prepareShadowKernel(vec3 worldPos)
     gShadowKernelPos = worldPos;
     float viewDistance = length(worldPos - viewPos);
     gShadowTaps = shadowTapCount(viewDistance);
-    float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.2831853;
-    gShadowRot = vec2(cos(phi), sin(phi));
+    prepareShadowRotation();
     float invTaps = 1.0 / float(gShadowTaps);
     gShadowInvSqrtTaps = inversesqrt(float(gShadowTaps));
     gShadowW0 = exp(-invTaps);
     gShadowWStep = exp(-2.0 * invTaps);
+}
+
+// The filter loops take their map as an argument so it is chosen once, outside the loop.
+// Choosing per tap (an if-chain over four samplers) serialises the fetches and cost ~25% of
+// the whole opaque pass on a GTX 1080. Call prepareShadowKernel first.
+void cubeShadowPcf(samplerCube map, vec3 lightToFrag, vec3 discX, vec3 discY, float refDepth, float farPlane,
+                   inout float shadow, inout float weightSum)
+{
+    float w = gShadowW0;
+    for (int i = 0; i < gShadowTaps; ++i) {
+        vec2 disk = vogelDiskSample(i, gShadowRot, gShadowInvSqrtTaps);
+        float closestDepth = texture(map, lightToFrag + discX * disk.x + discY * disk.y).r * farPlane;
+        shadow += w * ((refDepth > closestDepth) ? 1.0 : 0.0);
+        weightSum += w;
+        w *= gShadowWStep;
+    }
+}
+
+#ifdef MODU_SHADOW_COMPARE
+// cubeShadowPcf at Low quality with the loop written out: the first eight disk points, and
+// their Gaussian weights normalised. On a GTX 1080 the loop itself cost more than the taps.
+float cubeShadowPcfCompare(samplerCubeShadow map, vec3 lightToFrag, vec3 discX, vec3 discY, float ref)
+{
+    vec3 axisX = (discX * gShadowRot.x + discY * gShadowRot.y) * 0.353553391;
+    vec3 axisY = (discY * gShadowRot.x - discX * gShadowRot.y) * 0.353553391;
+    float lit = 0.0;
+    lit += 0.25582080 * texture(map, vec4(lightToFrag + axisX * 0.70710678, ref));
+    lit += 0.19923344 * texture(map, vec4(lightToFrag + axisX * -0.90308868 + axisY * 0.82730335, ref));
+    lit += 0.15516316 * texture(map, vec4(lightToFrag + axisX * 0.13823193 + axisY * -1.57508474, ref));
+    lit += 0.12084119 * texture(map, vec4(lightToFrag + axisX * 1.13828528 + axisY * 1.48469075, ref));
+    lit += 0.09411121 * texture(map, vec4(lightToFrag + axisX * -2.08889288 + axisY * -0.36949497, ref));
+    lit += 0.07329389 * texture(map, vec4(lightToFrag + axisX * 1.97878100 + axisY * -1.25873974, ref));
+    lit += 0.05708134 * texture(map, vec4(lightToFrag + axisX * -0.66186239 + axisY * 2.46210036, ref));
+    lit += 0.04445499 * texture(map, vec4(lightToFrag + axisX * -1.26224739 + axisY * -2.43037683, ref));
+    return 1.0 - lit;   // exactly 1 when nothing is lit, so the light loop can skip this light
+}
+#endif
+
+void directionalShadowPcf(sampler2D map, vec2 uv, vec2 offsetScale, float refDepth,
+                          inout float shadow, inout float weightSum)
+{
+    float w = gShadowW0;
+    for (int i = 0; i < gShadowTaps; ++i) {
+        vec2 offset = vogelDiskSample(i, gShadowRot, gShadowInvSqrtTaps) * offsetScale;
+        shadow += w * ((refDepth > texture(map, uv + offset).r) ? 1.0 : 0.0);
+        weightSum += w;
+        w *= gShadowWStep;
+    }
 }
 
 float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 worldPos)
@@ -540,18 +765,13 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
         // series exp(-1/taps) * exp(-2/taps)^i: two exp per pixel, not one per tap.
         float shadow = 0.0;
         float weightSum = 0.0;
-        float invSqrtTaps = gShadowInvSqrtTaps;
-        float w = gShadowW0;
-        float wStep = gShadowWStep;
         vec2 offsetScale = texelSize * radius;
         float refDepth = projCoords.z - bias;
-        for (int i = 0; i < taps; ++i) {
-            vec2 offset = vogelDiskSample(i, rot, invSqrtTaps) * offsetScale;
-            float sampleDepth = sampleDirectionalShadow(mapIndex, projCoords.xy + offset);
-            shadow += w * ((refDepth > sampleDepth) ? 1.0 : 0.0);
-            weightSum += w;
-            w *= wStep;
-        }
+        // Map picked once outside the loop; see cubeShadowPcf.
+        if (mapIndex == 0) directionalShadowPcf(dirShadow0, projCoords.xy, offsetScale, refDepth, shadow, weightSum);
+        else if (mapIndex == 1) directionalShadowPcf(dirShadow1, projCoords.xy, offsetScale, refDepth, shadow, weightSum);
+        else if (mapIndex == 2) directionalShadowPcf(dirShadow2, projCoords.xy, offsetScale, refDepth, shadow, weightSum);
+        else directionalShadowPcf(dirShadow3, projCoords.xy, offsetScale, refDepth, shadow, weightSum);
         // Every tap occluded: the sums match exactly, and returning a hard 1.0
         // (instead of a division that may round to 0.99999994) lets the light
         // loop skip the BRDF for the fully shadowed pixel.
@@ -578,8 +798,13 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
     vec3 tangent = normalize(cross(up, lightDirN));
     vec3 bitangent = cross(lightDirN, tangent);
 
+#ifdef MODU_SHADOW_COMPARE
+    prepareShadowRotation();
+    int taps = 8;
+#else
     prepareShadowKernel(worldPos);
     int taps = gShadowTaps;
+#endif
     vec2 rot = gShadowRot;
     float refDepth = currentDepth - bias;
     float maxRadius = softness * (1.0 + currentDepth / farPlane);
@@ -607,22 +832,25 @@ float computeShadowOcclusion(int lightIndex, vec3 lightToFrag, float nl, vec3 wo
         radius = clamp(gap / max(blocker, 0.0001) * maxRadius, maxRadius * 0.05, maxRadius);
     }
 
+#ifdef MODU_SHADOW_COMPARE
+    float ref = refDepth / farPlane;
+    if (mapIndex == 0) return cubeShadowPcfCompare(shadowCubeCompare0, lightToFrag, tangent * radius, bitangent * radius, ref);
+    if (mapIndex == 1) return cubeShadowPcfCompare(shadowCubeCompare1, lightToFrag, tangent * radius, bitangent * radius, ref);
+    if (mapIndex == 2) return cubeShadowPcfCompare(shadowCubeCompare2, lightToFrag, tangent * radius, bitangent * radius, ref);
+    return cubeShadowPcfCompare(shadowCubeCompare3, lightToFrag, tangent * radius, bitangent * radius, ref);
+#else
     // Same geometric-series Gaussian weights as the directional filter.
     float shadow = 0.0;
     float weightSum = 0.0;
-    float invSqrtTaps = gShadowInvSqrtTaps;
-    float w = gShadowW0;
-    float wStep = gShadowWStep;
-    for (int i = 0; i < taps; ++i) {
-        vec2 disk = vogelDiskSample(i, rot, invSqrtTaps);
-        vec3 offset = (tangent * disk.x + bitangent * disk.y) * radius;
-        float closestDepth = sampleShadowCube(mapIndex, lightToFrag + offset) * farPlane;
-        shadow += w * ((refDepth > closestDepth) ? 1.0 : 0.0);
-        weightSum += w;
-        w *= wStep;
-    }
+    vec3 discX = tangent * radius;
+    vec3 discY = bitangent * radius;
+    if (mapIndex == 0) cubeShadowPcf(shadowCube0, lightToFrag, discX, discY, refDepth, farPlane, shadow, weightSum);
+    else if (mapIndex == 1) cubeShadowPcf(shadowCube1, lightToFrag, discX, discY, refDepth, farPlane, shadow, weightSum);
+    else if (mapIndex == 2) cubeShadowPcf(shadowCube2, lightToFrag, discX, discY, refDepth, farPlane, shadow, weightSum);
+    else cubeShadowPcf(shadowCube3, lightToFrag, discX, discY, refDepth, farPlane, shadow, weightSum);
     if (shadow == weightSum) return 1.0; // fully occluded, see the directional path
     return shadow / max(weightSum, 0.0001);
+#endif
 }
 
 // How strongly this light's shadow darkens a receiver at lightDistance. The
@@ -1442,7 +1670,7 @@ TerrainSurface terrainEvaluate(vec3 worldPos, vec3 geomN, vec2 terrainUv)
 }
 #endif // MODU_TERRAIN
 
-#if (defined(MODU_GRASS) || defined(MODU_WATER)) && !defined(MODU_ES2)
+#if (defined(MODU_GRASS) || defined(MODU_WATER) || defined(MODU_OCEAN) || defined(MODU_BILLBOARD)) && !defined(MODU_ES2)
 // ---- Vegetation and water surfaces (compiled with MODU_GRASS / MODU_WATER) ---------------------------
 // Both skip the material path entirely: one lean lighting function each (sun + shadow map, nearby point
 // and spot lights, sky image based light, fog), written for surfaces that cover a lot of the screen.
@@ -1696,6 +1924,214 @@ void waterMain()
 }
 #endif // MODU_WATER
 
+#if defined(MODU_OCEAN) && !defined(MODU_ES2)
+// ---- Infinite ocean (OceanRenderer, World streamer) ----------------------------------------------------
+// The surface is displaced in the vertex stage by a sum of Gerstner waves; here the normal comes from the
+// same wave table analytically (TexCoord carries the undisplaced xz), so both eyes and every LOD ring agree.
+uniform sampler2D oceanNearTex;     // ground heights (R32F) around the viewer
+uniform sampler2D oceanFarTex;      // ground heights (R32F) over the whole footprint
+uniform vec4 oceanNearInfo;         // x0, z0, size, res (res 0 = none)
+uniform vec4 oceanFarInfo;
+uniform vec4 oceanWaveA[6];         // dir.x, dir.z, k, amplitude
+uniform vec4 oceanWaveB[6];         // phase offset, steepness, 0, 0
+uniform vec3 oceanShallow;
+uniform vec3 oceanDeep;
+uniform vec4 oceanParams;           // x clarity (m), y reflection, z foam, w sea level
+uniform vec4 oceanParams2;          // x time (s, wrapped), y detail normal strength, z quality
+
+float oceanSampleGrid(sampler2D tex, vec4 info, vec2 p, out bool inside)
+{
+    inside = false;
+    if (info.w < 2.0) return 0.0;
+    vec2 g = (p - info.xy) / info.z * (info.w - 1.0);
+    if (g.x < 0.0 || g.y < 0.0 || g.x > info.w - 1.001 || g.y > info.w - 1.001) return 0.0;
+    inside = true;
+    ivec2 i0 = ivec2(g);
+    vec2 t = g - vec2(i0);
+    float h00 = texelFetch(tex, i0, 0).r;
+    float h10 = texelFetch(tex, i0 + ivec2(1, 0), 0).r;
+    float h01 = texelFetch(tex, i0 + ivec2(0, 1), 0).r;
+    float h11 = texelFetch(tex, i0 + ivec2(1, 1), 0).r;
+    return mix(mix(h00, h10, t.x), mix(h01, h11, t.x), t.y);
+}
+
+float oceanGroundHeight(vec2 p)
+{
+    bool inside;
+    float h = oceanSampleGrid(oceanNearTex, oceanNearInfo, p, inside);
+    if (inside) return h;
+    h = oceanSampleGrid(oceanFarTex, oceanFarInfo, p, inside);
+    if (inside) return h;
+    return oceanParams.w - 2000.0;   // outside every grid: open deep ocean
+}
+
+void waterWaveNormal(vec2 p, float footprint, out vec3 n, out float crest)
+{
+    float gx = 0.0, gz = 0.0, ny = 1.0, jac = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        vec4 a = oceanWaveA[i];
+        vec4 b = oceanWaveB[i];
+        // Waves shorter than a few pixels alias into sparkle: fade them out with the pixel footprint (the vertex
+        // stage still displaces with them; their normal contribution is what flickers).
+        float wavelength = 6.2831853 / a.z;
+        float vis = smoothstep(footprint * 2.5, footprint * 9.0, wavelength);
+        float th = a.z * (a.x * p.x + a.y * p.y) - b.x;
+        float c = cos(th), sn = sin(th);
+        gx += a.x * a.z * a.w * c * vis;
+        gz += a.y * a.z * a.w * c * vis;
+        ny -= b.y * a.z * a.w * sn * vis;
+        jac += b.y * a.z * a.w * sn * vis;
+    }
+    n = normalize(vec3(-gx, max(ny, 0.05), -gz));
+    crest = jac;
+}
+
+void oceanMain()
+{
+    vec3 toEye = viewPos - FragPos;
+    float viewDistance = length(toEye);
+    vec3 V = toEye / max(viewDistance, 1e-4);
+    bool below = viewPos.y < FragPos.y;
+
+    vec3 N;
+    float crest;
+    float footprint = viewDistance * 0.0016;
+    waterWaveNormal(TexCoord, footprint, N, crest);
+    // Fine ripples fade out with distance (kept mathematical: there is no water normal map in the approved sets).
+    float time = oceanParams2.x;
+    float detailFade = 1.0 - smoothstep(60.0, 400.0, viewDistance);
+    if (oceanParams2.z > 0.5 && detailFade > 0.0) {
+        vec2 q = FragPos.xz;
+        vec2 g = vec2(0.0);
+        float e = 0.05;
+        vec2 o1 = vec2(time * 0.31, -time * 0.19);
+        float n0 = wetValueNoise(q * 0.9 + o1);
+        g += vec2(wetValueNoise((q + vec2(e, 0.0)) * 0.9 + o1) - n0, wetValueNoise((q + vec2(0.0, e)) * 0.9 + o1) - n0) / e * 0.05;
+        vec2 o2 = vec2(-time * 0.23, time * 0.27);
+        float m0 = wetValueNoise(q * 2.7 + o2);
+        g += vec2(wetValueNoise((q + vec2(e, 0.0)) * 2.7 + o2) - m0, wetValueNoise((q + vec2(0.0, e)) * 2.7 + o2) - m0) / e * 0.03;
+        N = normalize(N + vec3(-g.x, 0.0, -g.y) * oceanParams2.y * detailFade);
+    }
+    if (below) N = -N;
+
+    float NoV = clamp(dot(N, V), 0.0, 1.0);
+    float fresnel = clamp(0.02 + 0.98 * pow(1.0 - NoV, 5.0), 0.0, 1.0);
+
+    float ground = oceanGroundHeight(FragPos.xz);
+    float depth = max(FragPos.y - ground, 0.0);
+    float absorb = 1.0 - exp(-depth / max(oceanParams.x, 0.05));
+    vec3 shallow = pow(max(oceanShallow, vec3(0.0)), vec3(2.2));
+    vec3 deep = pow(max(oceanDeep, vec3(0.0)), vec3(2.2));
+    vec3 body = mix(shallow, deep, smoothstep(0.0, 1.0, absorb));
+
+    vec3 skyLight;
+    if (hasEnvironmentCube && environmentIntensity > 0.0) {
+        skyLight = environmentIrradiance(vec3(0.0, 1.0, 0.0)) * environmentIntensity * vegetationAmbientScale().x;
+    } else {
+        skyLight = ambientStrength * ambientColor * ambientHemisphereTint(vec3(0.0, 1.0, 0.0)) * 3.0;
+    }
+    vec3 sunBody = vec3(0.0);
+    vec3 specular = vec3(0.0);
+    for (int i = 0; i < MAX_LIGHTS; ++i) {
+        if (i >= lightCount) break;
+        float intensity = lightIntensityArr[i];
+        if (intensity <= 0.0 || lightTypeArr[i] != 0) continue;     // sun only: point lights do not reach the open sea
+        vec3 L = -normalize(lightDirArr[i]);
+        if (L.y <= 0.0) continue;
+        float shadow = 0.0;
+        if (lightShadowKindArr[i] != 0) shadow = computeShadowOcclusion(i, FragPos - lightPosArr[i], max(L.y, 0.05), FragPos);
+        vec3 lightColor = lightColorArr[i] * intensity * (1.0 - shadow);
+        sunBody += lightColor * (0.18 * L.y);
+        vec3 Hv = normalize(L + V);
+        float nh = max(dot(N, Hv), 0.0);
+        float sharp = mix(1200.0, 70.0, smoothstep(120.0, 1600.0, viewDistance));
+        specular += lightColor * (pow(nh, sharp) * (22.0 * (sharp / 1200.0) + 1.5) + pow(nh, 110.0) * 0.5 * (1.0 - smoothstep(300.0, 3000.0, viewDistance))) * fresnel;
+    }
+    vec3 bodyLit = body * (skyLight * 0.9 + sunBody);
+
+    vec3 R = reflect(-V, N);
+    R.y = abs(R.y);
+    vec3 reflection;
+    if (hasEnvironmentCube && environmentIntensity > 0.0) {
+        reflection = sampleEnvironmentSpecular(R, 0.03);
+    } else {
+        reflection = ambientColor * (ambientStrength * 5.0 + 0.1) * mix(vec3(0.7, 0.8, 1.0), vec3(0.5, 0.7, 1.0), R.y) * 2.0;
+    }
+    reflection *= oceanParams.y * (skyLightingReflections ? 1.0 : 0.0);
+
+    vec3 color = bodyLit * (1.0 - fresnel) + reflection * fresnel + specular;
+    // Horizon blending: far water melts into the sky colour at the horizon instead of ending in a dark band.
+    float horizonMix = smoothstep(3500.0, 22000.0, viewDistance) * (1.0 - float(below));
+    if (horizonMix > 0.0) {
+        vec3 awayDir = normalize(vec3(-V.x, 0.04, -V.z));
+        vec3 horizon = (hasEnvironmentCube && environmentIntensity > 0.0) ? sampleEnvironmentSpecular(awayDir, 0.55) * 0.95
+                                                                           : reflection;
+        color = mix(color, horizon, horizonMix * 0.85);
+    }
+    float alpha = mix(0.22, 1.0, smoothstep(0.0, 1.0, absorb)) + fresnel * 0.9;
+
+    // Foam: along the shore (thin water) and on the steepest crests.
+    float shoreNoise = wetValueNoise(FragPos.xz * 0.35 + vec2(time * 0.10, time * 0.07)) * 0.6 +
+                       wetValueNoise(FragPos.xz * 1.3 - vec2(time * 0.17, 0.0)) * 0.4;
+    float shore = (1.0 - smoothstep(0.05, 0.9 + 2.2 * shoreNoise, depth));
+    float whitecap = smoothstep(0.62, 0.95, crest + 0.25 * shoreNoise) * (1.0 - shore) * (1.0 - smoothstep(500.0, 4000.0, viewDistance));
+    float foam = clamp((shore * (0.55 + 0.9 * shoreNoise) + whitecap * 0.8) * oceanParams.z, 0.0, 1.0);
+    vec3 foamColor = vec3(0.80, 0.84, 0.83) * (skyLight * 0.55 + vec3(0.22));
+    color = mix(color, foamColor, foam);
+    alpha = max(alpha, foam);
+    alpha *= smoothstep(0.0, 0.08, depth);
+
+    if (below) {
+        // Seen from under the surface: a murky, mostly opaque sheet in the deep colour.
+        color = deep * (skyLight * 0.7 + vec3(0.02)) + reflection * fresnel * 0.15;
+        alpha = 0.9;
+    }
+    vec3 finalColor = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
+    FragColor = vec4(applyFog(finalColor), clamp(alpha, 0.0, 1.0));
+}
+#endif // MODU_OCEAN
+
+#if defined(MODU_BILLBOARD) && !defined(MODU_ES2)
+// ---- Impostor trees (RenderBillboards.cpp): atlas view of the real Oak model, lit by sky + sun, fogged ----------
+uniform sampler2DArray bbAtlas;
+
+void billboardMain()
+{
+    int layer = int(Normal.x + 0.5);
+    float fade = Normal.y;
+    vec4 c = texture(bbAtlas, vec3(TexCoord, float(layer)));
+    // Interleaved gradient noise: crossfade with the mesh tree layer without blending.
+    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    if (c.a < 0.35 || fade < dither) discard;
+
+    vec3 albedo = pow(max(c.rgb, vec3(0.0)), vec3(2.2));
+    vec3 V = normalize(viewPos - FragPos);
+    // Canopy normal: mostly up with a bulge toward the viewer; trees read as volumes, not flat cards.
+    vec3 N = normalize(vec3(0.0, 0.75, 0.0) + V * 0.65);
+    vec3 skyLight;
+    if (hasEnvironmentCube && environmentIntensity > 0.0) {
+        skyLight = environmentIrradiance(vec3(0.0, 1.0, 0.0)) * environmentIntensity * vegetationAmbientScale().x;
+    } else {
+        skyLight = ambientStrength * ambientColor * ambientHemisphereTint(vec3(0.0, 1.0, 0.0)) * 3.0;
+    }
+    vec3 sun = vec3(0.0);
+    for (int i = 0; i < MAX_LIGHTS; ++i) {
+        if (i >= lightCount) break;
+        float intensity = lightIntensityArr[i];
+        if (intensity <= 0.0 || lightTypeArr[i] != 0) continue;
+        vec3 L = -normalize(lightDirArr[i]);
+        float wrap = clamp(dot(N, L) * 0.55 + 0.45, 0.0, 1.0);
+        // Light through the leaves when the sun is behind the tree.
+        float trans = pow(clamp(dot(-V, L), 0.0, 1.0), 3.0) * 0.35;
+        sun += lightColorArr[i] * intensity * (wrap * 0.85 + trans);
+    }
+    // Forest interior: the lower trunk is shaded by its neighbours' canopy.
+    float shade = mix(0.38, 1.0, smoothstep(0.04, 0.55, Normal.z));
+    vec3 color = albedo * (skyLight * 0.95 + sun) * shade;
+    FragColor = vec4(applyFog(pow(max(color, vec3(0.0)), vec3(1.0 / 2.2))), 1.0);
+}
+#endif // MODU_BILLBOARD
+
 // Mirror reflection lookup at a screen uv, for the eye being drawn.
 vec3 mirrorFetch(vec2 screenUv)
 {
@@ -1725,6 +2161,12 @@ void main()
 }
 #elif defined(MODU_WATER) && !defined(MODU_ES2)
     waterMain();
+}
+#elif defined(MODU_OCEAN) && !defined(MODU_ES2)
+    oceanMain();
+}
+#elif defined(MODU_BILLBOARD) && !defined(MODU_ES2)
+    billboardMain();
 }
 #else
     vec2 uv = TexCoord * uvTransform.xy + uvTransform.zw;
@@ -1841,6 +2283,24 @@ void main()
     if (alpha <= 0.001) {
         discard;
     }
+    // Spawn / despawn front. Runs before the depth prepass return so a dissolved pixel
+    // writes no depth either.
+    vec3 fxEmissionAdd = vec3(0.0);
+    if (fxActive) {
+        float fxH = clamp((FragPos.y - fxRange.x) / max(fxRange.y - fxRange.x, 0.001), 0.0, 1.0);
+        float fxN = fxNoise(FragPos * 9.0);
+        float fxC = fxH + (fxN - 0.5) * 0.35;
+        // The noise pushes fxC outside 0..1, so the front travels a little past both ends:
+        // fully hidden at fxVisible 0, fully shown at 1.
+        float fxPad = fxEdge + 0.2;
+        float fxReveal = fxVisible * (1.0 + 2.0 * fxPad) - fxPad;
+        if (fxC > fxReveal) {
+            discard;
+        }
+        float fxBand = 1.0 - clamp((fxReveal - fxC) / max(fxEdge, 0.001), 0.0, 1.0);
+        float fxScan = 0.5 + 0.5 * step(0.5, fract(FragPos.y * 28.0 - fxVisible * 6.0));
+        fxEmissionAdd = fxColor * fxBand * (2.0 + 2.5 * fxScan);
+    }
     if (depthPrepass) {
         FragColor = vec4(0.0);
         return;
@@ -1859,6 +2319,7 @@ void main()
             }
             baseColor += emission * emissionStrength;
         }
+        baseColor += fxEmissionAdd;
         FragColor = vec4(applyFog(baseColor), alpha);
         return;
     }
@@ -1971,10 +2432,35 @@ void main()
     // Baked probe grid: stands in for the live gather wherever that is not running.
     bool bakedGiActive = false;
     vec3 bakedDirect = vec3(0.0);
+#ifndef MODU_NO_BAKED_DETAIL
+    vec3 bakedLight = vec3(0.0);
+    vec3 bakedToLight = vec3(0.0);
+#endif
 #ifndef MODU_ES2
     if (!giActive && bakedGiEnabled) {
         bakedGiActive = true;
         sampleBakedGi(FragPos, norm, giIndirect, giAo, bakedDirect);
+#ifndef MODU_NO_BAKED_DETAIL
+        bool bakedDetailActive = false;
+        if (bakedDetailEnabled) {
+            // The triangle's own normal, as in the bake: an interpolated one would look the light
+            // up slightly off the surface.
+            vec3 faceN = cross(dFdx(FragPos), dFdy(FragPos));
+            float faceLength = length(faceN);
+            faceN = faceLength > 1e-20 ? faceN / faceLength : geomN;
+            if (dot(faceN, geomN) < 0.0) faceN = -faceN;
+            float contact;
+            bakedDetailActive = sampleBakedDetail(FragPos, faceN, bakedLight, bakedToLight, contact);
+            if (bakedDetailActive) {
+                contact = clamp(1.0 - (1.0 - contact) * bakedGiAoStrength, 0.0, 1.0);
+                giAo = min(giAo, contact);
+                giIndirect *= contact;
+            }
+        }
+        if (!bakedDetailActive && bakedGiDirectional && bakedGiHasDirect) {
+            sampleBakedDirectional(FragPos, norm, bakedLight, bakedToLight, bakedDirect);
+        }
+#endif
         occlusion *= giAo;
     }
 #endif
@@ -2011,7 +2497,7 @@ void main()
 
         if (ltype == 0) {
             lDirN = -normalize(lightDirArr[i]);
-        } else if (ltype == 3) { // area light approximate
+        } else if (kAreaLights && ltype == 3) { // area light approximate
             isArea = true;
             areaNormal = normalize(lightDirArr[i]);
             vec3 up = abs(areaNormal.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
@@ -2204,12 +2690,42 @@ void main()
         lighting += giLight;
     }
 #endif
+#ifndef MODU_ES2
     // Baked GI, applied exactly like the live gather above; Baked lights' direct term
     // follows (it is direct light, so the occlusion map does not apply to it).
     if (bakedGiActive) {
         lighting += diffuseColor * giIndirect * (bakedGiIntensity * materialOcclusion) +
                     diffuseColor * bakedDirect;
+#ifndef MODU_NO_BAKED_DETAIL
+        {
+            // The light loop's shading, with everything that arrives treated as one light.
+            float focus = length(bakedToLight);
+            float nl = max(dot(norm, bakedToLight), 0.0);
+            if (focus > 1e-3 && nl > 0.0) {
+                vec3 L = bakedToLight / focus;
+                vec3 diffuse = nl * diffuseColor * bakedLight;
+                if (usePbr) {
+                    diffuse *= vec3(1.0) - fresnelSchlick(max(dot(viewDir, normalize(viewDir + L)), 0.0), F0);
+                }
+                vec3 specular = vec3(0.0);
+                if (specularEnabled) {
+                    // Lights from different sides have no single highlight; fade it out.
+                    vec3 shine = bakedLight * focus * focus;
+                    specular = evaluateDirectSpecular(norm, viewDir, L, F0, roughness, smoothness,
+                                                      specPower, specEnergy, shine, 1.0, usePbr);
+                    if (coatAmount > 0.0) {
+                        float coatF;
+                        float coatSpec = clearcoatLobe(coatN, viewDir, L, coatRough, coatAmount, coatF);
+                        diffuse *= 1.0 - coatF;
+                        specular = specular * (1.0 - coatF) + coatSpec * shine;
+                    }
+                }
+                lighting += diffuse + specular;
+            }
+        }
+#endif
     }
+#endif
 
     // Image-based lighting. Indirect, so the occlusion map applies, and the
     // diffuse part follows the material's ambient strength the way the flat
@@ -2283,6 +2799,7 @@ void main()
         }
         lighting += emission * emissionStrength;
     }
+    lighting += fxEmissionAdd;
 
 #if !defined(MODU_ES2) && !defined(MODU_NO_GI)
     // GI view modes 3 and 4 replace the shaded result for inspection.

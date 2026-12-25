@@ -50,8 +50,25 @@ struct ScriptBuildCommands {
     fs::path linkBinaryPath;
     fs::path wrapperPath;
     fs::path sourcePath;
+    fs::path authoringSourcePath; // the file the user edits (.moducpp, .mko, .cpp, .c)
     fs::path signaturePath;
+    // buildSignature covers what the object depends on (compile command and compiler);
+    // linkSignature only what the link does, so changing a link library relinks without
+    // recompiling. Neither includes the PCH below, which never changes the object.
     std::string buildSignature;
+    std::string linkSignature;
+    // GCC scripts: `compile` reads its shared header prefix from the precompiled header at
+    // pchPath (built by pchBuildCommand), and `compileWithoutPch` is the same command
+    // without it, used while that PCH is missing, stale or being built by another worker.
+    std::string compileWithoutPch;
+    std::string pchBuildCommand;
+    std::string pchSignature;
+    std::string pchHeaderText;
+    std::string pchVariant;
+    fs::path pchHeaderPath;
+    fs::path pchPath;
+    fs::path pchDependencyPath;
+    fs::path pchSignaturePath;
     bool usedWrapper = false;
     bool embeddedCompiler = false;
     EmbeddedScript::Request embeddedRequest;
@@ -78,6 +95,14 @@ class ScriptBackgroundBuildScope {
 class ScriptCompiler {
     public:
         static void prewarmToolchainEnvironment();
+        // Prerequisites listed in a compiler-written .d file, empty when it is missing or
+        // unreadable. The editor's change scan uses it to find scripts whose headers moved.
+        static std::vector<fs::path> readDependencyList(const fs::path& depFile);
+        // Background warm-up for a project's script builds, so the first compile after
+        // opening it does not pay one-time costs: the transpiler's pattern tables and the
+        // shared precompiled header (built only when missing or stale). Blocking; run it on
+        // a worker thread inside a ScriptBackgroundBuildScope.
+        void prewarmProjectBuild(const ScriptBuildConfig& config, std::string* log = nullptr) const;
         bool loadConfig(const fs::path& configPath, ScriptBuildConfig& outConfig, std::string& error) const;
         bool makeCommands(const ScriptBuildConfig& config, const fs::path& scriptPath, ScriptBuildCommands& outCommands, std::string& error) const;
         bool compile(const ScriptBuildCommands& commands, ScriptCompileOutput& output, std::string& error) const;

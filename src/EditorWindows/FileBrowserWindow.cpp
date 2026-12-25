@@ -719,7 +719,7 @@ namespace {
         }
 
         void releaseTexture() {
-            // This cache is a function-local static, so it is destroyed after the window and
+            // The static cache can also be destroyed after the window and
             // its context are gone. Deleting a name on a dead context is undefined, hence the
             // liveness check rather than an unconditional glDeleteTextures.
             if (ownsTexture && textureId != 0 && PreviewGlContextLive()) {
@@ -767,6 +767,10 @@ namespace {
         bool loaded = false;
         std::unique_ptr<VideoPlayer> player;
     };
+
+    std::unordered_map<std::string, CachedTexturePreview> texturePreviews;
+    std::unordered_map<std::string, CachedModelPreview> modelPreviews;
+    std::unordered_map<std::string, CachedVideoPreview> videoPreviews;
 
     struct FileBrowserTextLayoutKey {
         std::string selectionKey;
@@ -1046,7 +1050,7 @@ namespace {
     CachedTexturePreview& GetTexturePreviewData(Renderer& renderer,
                                                 const fs::path& path,
                                                 const fs::file_time_type& stamp) {
-        static std::unordered_map<std::string, CachedTexturePreview> cache;
+        auto& cache = texturePreviews;
         constexpr size_t kMaxTexturePreviewEntries = 512;
         const std::string key = PathToUtf8(path);
         CachedTexturePreview& preview = cache[key];
@@ -1113,7 +1117,7 @@ namespace {
     }
 
     CachedVideoPreview& GetVideoPreviewData(const fs::path& path, const fs::file_time_type& stamp) {
-        static std::unordered_map<std::string, CachedVideoPreview> cache;
+        auto& cache = videoPreviews;
         constexpr size_t kMaxVideoPreviewEntries = 48;
         const std::string key = PathToUtf8(path);
         CachedVideoPreview& preview = cache[key];
@@ -1143,7 +1147,7 @@ namespace {
     }
 
     CachedModelPreview& GetModelPreviewData(const fs::path& path, const fs::file_time_type& stamp) {
-        static std::unordered_map<std::string, CachedModelPreview> cache;
+        auto& cache = modelPreviews;
         constexpr size_t kMaxModelPreviewEntries = 128;
         const std::string key = PathToUtf8(path);
         CachedModelPreview& preview = cache[key];
@@ -1878,6 +1882,12 @@ namespace {
 namespace ViewportRenderHelpers {
 // Defined in Panels/ViewportRenderHelpers.cpp.
 bool CanSkipHiddenPanelBody(bool beginVisible, double *railState);
+}
+
+void Engine::clearFileBrowserPreviews() {
+    modelPreviews.clear();
+    texturePreviews.clear();
+    videoPreviews.clear();
 }
 
 // Uses FileBrowser state for navigation, selection, and drag-drop.

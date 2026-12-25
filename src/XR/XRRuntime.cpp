@@ -1,5 +1,6 @@
 #include "XRRuntime.h"
 
+#include "XRInput.h"
 #include "XRLoader.h"
 
 #include <algorithm>
@@ -329,6 +330,7 @@ bool XRRuntime::acquireSystem(std::string& outError) {
     hasSystem_ = true;
     MutableDiagnostics().systemAcquired = true;
     MutableDiagnostics().systemName = systemName_;
+    SetDeviceHeadset(systemName_);
     XRLogInfo("System acquired: " + (systemName_.empty() ? std::string("(unnamed)") : systemName_));
     return true;
 }
@@ -451,6 +453,7 @@ void XRRuntime::shutdown() {
     hasSystem_ = false;
     runtimeName_.clear();
     systemName_.clear();
+    SetDeviceHeadset({});
     availableExtensions_.clear();
     enabledExtensions_.clear();
     views_.clear();

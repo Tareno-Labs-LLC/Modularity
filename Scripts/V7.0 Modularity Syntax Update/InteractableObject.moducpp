@@ -1,0 +1,156 @@
+add ModuCPP;
+add ModuEngine;
+add ModuInput;
+add ModuCPP.Experimental;
+#include "DialoguePortShared.h"
+using namespace DialoguePort;
+
+public enum InteractableType {Dialogue, ToggleObjects}
+
+SubScript InteractionOption {
+    public string optionName = "New Option";
+    public int interactionType = 0;
+    public string dialogueSystemRef;
+    public DialoguePort.DialogueLine[] dialogueLines;
+    public string[] dialogueItemsToEnableOnEnd, dialogueItemsToDisableOnEnd, itemsToEnable, itemsToDisable;
+}
+
+public class InteractableObject : ModuNode {
+    [Header("Basics")]
+    public bool canInteract = true, oneTimeUse, interactOnKeyPress = true, requirePlayerInRange;
+    [Slider(0, 100)] public float interactDistance = 2.5f;
+    public bool debugRange;
+    public SceneObj playerRef;
+    public string selectionNameOverride;
+
+    [Header("Selection")]
+    public bool isSelected;
+    public SceneObj[] selectedStateEnable, selectedStateDisable;
+
+    [Header("Interaction")]
+    public int selectedOptionIndex;
+    public InteractionOption[] options;
+
+    private bool prevInteractDown, lastSelectionState, lastRangeInRange, lastRangeHasPlayer;
+    private float lastRangeDistance = -1;
+    private Vec3 lastPlayerWorldPos, lastSelfWorldPos;
+
+    inspector {
+        Tabs {
+            Tab("Basics") {
+                AutoFields(canInteract, oneTimeUse, interactOnKeyPress, requirePlayerInRange,
+                           interactDistance, debugRange, playerRef, selectionNameOverride);
+                Run(DrawInteractNowButton());
+            }
+            Tab("Selection") {
+                AutoFields(isSelected, selectedStateEnable, selectedStateDisable);
+                Run(DrawSelectionNameInfo());
+            }
+            Tab("Options") { AutoFields(selectedOptionIndex, options); }
+            Tab("Runtime") { Run(DrawRuntimeStatus()); }
+        }
+    }
+
+    void Begin() {
+        MigrateLegacyOptionsIfNeeded();
+        ApplySelectedState();
+    }
+
+    void TickUpdate() {
+        if (lastSelectionState != isSelected) ApplySelectedState();
+        IsPlayerInRange();
+
+        if (!interactOnKeyPress) return;
+        bool down = IsRuntimeKeyDown(GLFW_KEY_E, ImGuiKey_E), pressed = down && !prevInteractDown;
+        prevInteractDown = down;
+        if (pressed) Interact();
+    }
+
+    void MigrateLegacyOptionsIfNeeded() {
+        if (!options.empty()) return;
+        options = DeserializeSubScriptArray<InteractionOption>(ctx.GetSetting("optionsBlob", ""));
+        if (options.empty()) return;
+        ctx.SetSetting("options", SerializeSubScriptArray(options));
+        ctx.SetSetting("optionsBlob", "");
+    }
+
+    void ApplySelectedState() {
+        SetObjectsEnabledState(ctx, selectedStateEnable, isSelected);
+        SetObjectsEnabledState(ctx, selectedStateDisable, !isSelected);
+        lastSelectionState = isSelected;
+    }
+
+    bool Interact() {
+        if (!canInteract || options.empty()) return false;
+        if (!IsPlayerInRange()) {
+            if (!debugRange) return false;
+            if (lastRangeHasPlayer) AddLog("InteractableObject: out of range (distance " + FloatR(lastRangeDistance) + " > " + FloatR(Math.Max(0, interactDistance)) + ").", Type.Info);
+            else AddLog("InteractableObject: player reference is missing or unresolved for range check.", Type.Warning);
+            return false;
+        }
+        selectedOptionIndex = Math.Clamp(selectedOptionIndex, 0, (int)options.size() - 1);
+        if (!ExecuteOption(options[selectedOptionIndex])) return false;
+        if (oneTimeUse) {
+            canInteract = false;
+            ctx.SetSetting("canInteract", "0");
+        }
+        return true;
+    }
+
+    bool ExecuteOption(InteractionOption option) {
+        if (option.interactionType == 0) return ExecuteDialogueOption(option);
+        SetObjectsEnabledState(ctx, option.itemsToEnable, true);
+        SetObjectsEnabledState(ctx, option.itemsToDisable, false);
+        return true;
+    }
+
+    bool ExecuteDialogueOption(InteractionOption option) {
+        SceneObj dialogue = ResolveObject(option.dialogueSystemRef);
+        if (dialogue == null) {
+            AddLog("InteractableObject: dialogue option is missing a valid DialogueSystem object reference.", Type.Warning);
+            return false;
+        }
+        const DialogueScriptTarget target = FindDialogueScriptTarget(ctx, dialogue);
+        if (!target.script || !target.object) {
+            AddLog("InteractableObject: target DialogueSystem object has no DialogueSystem script in its hierarchy.", Type.Warning);
+            return false;
+        }
+        WriteScriptSetting(target.script, kInteractionRequestPending, "1");
+        WriteScriptSetting(target.script, kInteractionOverrideLines, SerializeDialogueLines(option.dialogueLines));
+        WriteScriptSetting(target.script, kInteractionEndEnable, SerializeObjectRefs(option.dialogueItemsToEnableOnEnd));
+        WriteScriptSetting(target.script, kInteractionEndDisable, SerializeObjectRefs(option.dialogueItemsToDisableOnEnd));
+        WriteScriptSetting(target.script, kInteractionPlayerRef, playerRef);
+        int serial = ParseInt(GetScriptSetting(target.script, kInteractionRequestSerial, "0"), 0);
+        WriteScriptSetting(target.script, kInteractionRequestSerial, TextR(serial + 1));
+        SetObjectEnabledState(ctx, target.object, true);
+        return true;
+    }
+
+    // Also records what the Runtime tab shows.
+    bool IsPlayerInRange() {
+        lastSelfWorldPos = GetObjectReferencePosition(ctx, *ctx.object);
+        lastRangeHasPlayer = playerRef != null;
+        lastPlayerWorldPos = lastRangeHasPlayer ? GetObjectReferencePosition(ctx, *playerRef) : Vec3.Zero;
+        lastRangeDistance = lastRangeHasPlayer ? Math.Distance(lastPlayerWorldPos, lastSelfWorldPos) : -1;
+        lastRangeInRange = lastRangeHasPlayer && lastRangeDistance <= Math.Max(0, interactDistance);
+        return !requirePlayerInRange || lastRangeInRange;
+    }
+
+    void DrawSelectionNameInfo() UI.TextDisabled("Selection Name: " + GetCurrentObjectName(ctx, "Interactable"));
+    bool DrawInteractNowButton() return ImGui::Button("Interact Now") && Interact();
+
+    void DrawRuntimeStatus() {
+        ImGui::Separator();
+        ImGui::TextUnformatted("Runtime");
+        ImGui::TextDisabled("Can Interact: %s", canInteract ? "Yes" : "No");
+        ImGui::TextDisabled("Options: %zu", options.size());
+        ImGui::TextDisabled("Selected Option: %d", selectedOptionIndex);
+        if (!requirePlayerInRange && !debugRange) return;
+        if (!lastRangeHasPlayer) return ImGui::TextDisabled("Range: player not found");
+        ImGui::TextDisabled("Range Distance: %.2f / %.2f", lastRangeDistance, Math.Max(0, interactDistance));
+        ImGui::TextDisabled("In Range: %s", lastRangeInRange ? "Yes" : "No");
+        if (!debugRange) return;
+        ImGui::TextDisabled("Self Pos: (%.2f, %.2f, %.2f)", lastSelfWorldPos.x, lastSelfWorldPos.y, lastSelfWorldPos.z);
+        ImGui::TextDisabled("Player Pos: (%.2f, %.2f, %.2f)", lastPlayerWorldPos.x, lastPlayerWorldPos.y, lastPlayerWorldPos.z);
+    }
+}

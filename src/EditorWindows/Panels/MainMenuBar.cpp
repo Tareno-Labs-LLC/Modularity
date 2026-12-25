@@ -241,10 +241,10 @@ void Engine::renderMainMenuBar(bool embedded) {
     }
 
     if (ImGui::BeginMenu(Loc::T("MENU_ACTIONS", "Actions"))) {
-      if (ImGui::MenuItem(Loc::T("MENU_ACTIONS_UNDO", "Undo"), "Ctrl+Z", false, !undoStack.empty())) {
+      if (ImGui::MenuItem(Loc::T("MENU_ACTIONS_UNDO", "Undo"), "Ctrl+Z", false, canUndo())) {
         undo();
       }
-      if (ImGui::MenuItem(Loc::T("MENU_ACTIONS_REDO", "Redo"), "Ctrl+Y", false, !redoStack.empty())) {
+      if (ImGui::MenuItem(Loc::T("MENU_ACTIONS_REDO", "Redo"), "Ctrl+Y", false, canRedo())) {
         redo();
       }
       ImGui::Separator();

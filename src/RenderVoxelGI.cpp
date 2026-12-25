@@ -85,11 +85,16 @@ std::string ReadGiShaderText(const char* path) {
     return stream.str();
 }
 
-GLuint CompileGiComputeProgram(const char* path, std::string& error) {
-    const std::string source = ReadGiShaderText(path);
+GLuint CompileGiComputeProgram(const char* path, std::string& error, const char* define = nullptr) {
+    std::string source = ReadGiShaderText(path);
     if (source.empty()) {
         error = std::string(path) + " was not found";
         return 0;
+    }
+    if (define) {
+        const size_t line = source.find("#version");
+        const size_t end = line == std::string::npos ? std::string::npos : source.find('\n', line);
+        if (end != std::string::npos) source.insert(end + 1, std::string("#define ") + define + " 1\n");
     }
     GLuint stage = glCreateShader(GL_COMPUTE_SHADER);
     const char* text = source.c_str();
@@ -430,6 +435,28 @@ void Renderer::voxelizeGIDraws(const std::vector<VoxelGIDraw>& draws, bool stati
 #endif
 }
 
+// Units 17-19: 3D bindings nothing else uses, so no 2D texture the renderer tracks is disturbed.
+void Renderer::bindGIBakeOuter(unsigned int program) {
+#if MODULARITY_OPENGL_ES
+    (void)program;
+#else
+    const auto& outer = voxelGI.bake.outer;
+    const GLuint textures[3] = {outer.albedo, outer.coarse, outer.aniso};
+    for (int i = 0; i < 3; ++i) {
+        glActiveTexture(GL_TEXTURE17 + i);
+        glBindTexture(GL_TEXTURE_3D, textures[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    SetInt(program, "outerAlbedo", 17);
+    SetInt(program, "outerCoarse", 18);
+    SetInt(program, "outerAniso", 19);
+    SetVec3(program, "outerMin", outer.boundsMin);
+    SetFloat(program, "outerExtent", outer.extent);
+    SetInt(program, "outerResolution", outer.resolution);
+    SetFloat(program, "outerAnisoMaxLevel", static_cast<float>(std::max(0, outer.anisoLevels - 1)));
+#endif
+}
+
 bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
                              const SkyboxSettings& settings, int viewWidth, int viewHeight,
                              const glm::mat4& viewProj) {
@@ -500,7 +527,19 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
     glm::vec3 dynamicMin(FLT_MAX);
     glm::vec3 dynamicMax(-FLT_MAX);
     bool anyDynamicBounds = true;   // false once a dynamic object without bounds is seen
-    for (const SceneObject& obj : sceneObjects) {
+    if (gi.bake.active) {
+        // The bake gathered its geometry once; a tile only needs what touches its volume.
+        const glm::vec3 margin(gi.bake.extent * 0.5f + 2.0f * gi.bake.extent / static_cast<float>(gi.resolution));
+        const glm::vec3 lo = gi.bake.center - margin;
+        const glm::vec3 hi = gi.bake.center + margin;
+        for (size_t i = 0; i < gi.bake.draws.size(); ++i) {
+            if (glm::any(glm::lessThan(gi.bake.drawMax[i], lo)) ||
+                glm::any(glm::greaterThan(gi.bake.drawMin[i], hi))) continue;
+            gi.staticDraws.push_back(gi.bake.draws[i]);
+        }
+    }
+    static const std::vector<SceneObject> kNoObjects;
+    for (const SceneObject& obj : gi.bake.active ? kNoObjects : sceneObjects) {
         if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
         if (obj.hasTerrain || obj.hasInstancer) continue;
         if (obj.renderType == RenderType::Sprite || obj.renderType == RenderType::Mirror) continue;
@@ -544,11 +583,9 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
         motion.lastSeenFrame = std::max<uint64_t>(frameSerial, 1);
 
         const bool skinned = obj.hasSkeletalAnimation && obj.skeletal.enabled;
-        // Baking: only invariable geometry goes into the bake, all of it static.
-        if (gi.bake.active && (!obj.IsInvariable || skinned)) continue;
         const bool recentlyMoved = motion.lastChangeFrame != 0 &&
                                    frameSerial - motion.lastChangeFrame < kSettleFrames;
-        const bool dynamic = !gi.bake.active && (skinned || recentlyMoved);
+        const bool dynamic = skinned || recentlyMoved;
         if (dynamic && !settings.giDynamicObjects) continue;
 
         VoxelGIDraw draw;
@@ -582,7 +619,7 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
             else ++it;
         }
     }
-    if (gi.staticDraws.empty() && gi.dynamicDraws.empty()) {
+    if (!gi.bake.active && gi.staticDraws.empty() && gi.dynamicDraws.empty()) {
         return bindForSurfaces();
     }
 
@@ -629,7 +666,7 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
     }
     if (gi.bake.active) {
         center = gi.bake.center;
-        extent = std::max(1.0f, gi.bake.extent);
+        extent = std::max(0.01f, gi.bake.extent);
     }
     const float voxelSize = extent / static_cast<float>(res);
     const glm::vec3 boundsMin = glm::floor((center - glm::vec3(extent * 0.5f)) / voxelSize) * voxelSize;
@@ -923,8 +960,10 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
         glBindImageTexture(5, gi.coarse, 0, GL_TRUE, 0, GL_READ_ONLY, GL_R8UI);
         glBindImageTexture(6, gi.brickLights, 0, GL_TRUE, 0, GL_READ_ONLY, GL_R32UI);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, gi.lightBuffer);
-        const GLuint p = gi.injectProgram;
+        const bool detail = gi.bake.active && gi.bake.outer.active;
+        const GLuint p = detail ? gi.detailInjectProgram : gi.injectProgram;
         glUseProgram(p);
+        if (detail) bindGIBakeOuter(p);
         SetVec3(p, "volumeMin", gi.boundsMin);
         SetFloat(p, "volumeExtent", gi.extent);
         SetInt(p, "volumeResolution", res);
@@ -1008,7 +1047,8 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
 
     // 4. Extra bounces, each gathering from the mips of the one before.
     if (runBounces && (fullUpdate || regionValid)) {
-        const GLuint p = gi.bounceProgram;
+        const bool detail = gi.bake.active && gi.bake.outer.active;
+        const GLuint p = detail ? gi.detailBounceProgram : gi.bounceProgram;
         const int passes = fullUpdate ? bounces - 1 : 1;
         for (int bounce = 0; bounce < passes; ++bounce) {
             bindVoxelImages();
@@ -1018,6 +1058,12 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
             glActiveTexture(GL_TEXTURE0 + kAnisoUnit);
             glBindTexture(GL_TEXTURE_3D, gi.aniso);
             glUseProgram(p);
+            if (detail) {
+                bindGIBakeOuter(p);
+                SetVec3(p, "volumeMin", gi.boundsMin);
+                SetFloat(p, "volumeExtent", gi.extent);
+                SetFloat(p, "coneReach", gi.bake.bounceReach);
+            }
             SetInt(p, "directRadiance", kRadianceUnit);
             SetInt(p, "anisoAtlas", kAnisoUnit);
             SetInt(p, "volumeResolution", res);
@@ -1210,13 +1256,13 @@ void Renderer::gpuSpanRelease(GpuSpan& span) {
 }
 
 namespace VoxelGIHelpers {
-unsigned int CompileComputeProgram(const char* path, std::string& error) {
+unsigned int CompileComputeProgram(const char* path, std::string& error, const char* define) {
 #if MODULARITY_OPENGL_ES
-    (void)path;
+    (void)path; (void)define;
     error = "compute shaders are not available on GLES";
     return 0;
 #else
-    return CompileGiComputeProgram(path, error);
+    return CompileGiComputeProgram(path, error, define);
 #endif
 }
 } // namespace VoxelGIHelpers

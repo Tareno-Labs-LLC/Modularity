@@ -70,6 +70,16 @@ public class TopDownMovement2D : ModuNode
 
 This is a good fit for public fields because the script is primarily an authored component, not a custom editor tool.
 
+### Several Fields On One Line
+Fields of the same type can share a declaration, each with its own default:
+
+```cpp
+[Slider(0, 200)] public float acceleration = 18, drag = 8;
+public SceneObj heart, moveSound, selectSound;
+```
+
+Attributes on the line apply to every field in it, so a field that needs its own `[Label]`, `[Header]` or range gets its own line. Values are saved under the same names either way, so scripts can switch between the two forms without losing scene data.
+
 ## Private Fields: Runtime-Only State
 
 ### What Private Fields Are For

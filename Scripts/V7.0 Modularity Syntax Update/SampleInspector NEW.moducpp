@@ -1,0 +1,54 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Most functions and layout have been changed. Remove the old config/apply
+//    boilerplate so editor scripts feel like regular ModuCPP scripts.
+//
+// 2. vec3 stores three actual XYZ float values and displays three Inspector fields.
+//    [Range(min, max)] supplies Inspector slider limits, not vector components.
+//    The limits apply independently to each axis and do not clamp runtime values.
+//
+// 3. [Button("ButtonName")] on a parameterless void function registers that
+//    function directly as an Inspector button. No duplicated ModuGUI.Button()
+//    calls or Script_OnInspector() are needed for ordinary buttons.
+//    Invalid function signatures should receive a compiler diagnostic.
+//
+// 4. 'to' supports a single statement or a braced statement block.
+//    Use dt consistently rather than introducing another deltaTime alias.
+//
+// 5. Public fields appear in the Inspector by default. [Hide] opts out,
+//    [Expose] opts a private field in, and [ReadOnly] disables Inspector edits.
+//    These attributes do not change script-level access or mutability.
+
+#if MODU_EDITOR
+add ModuCPP;
+add ModuEngine;
+public class SampleInspectorSimplified : ModuEditor {
+    [Header("SampleInspector")]
+    [Separator]
+    public bool autoRotate = false;
+
+    [Tooltip("Rotation in degrees per second on each axis.")]
+    [Range(-360, 360)] public vec3 spinSpeed = (0.0f, 1.0f, 0.0f);
+
+    [Range(-1000, 1000)] public vec3 offset = (0.1f, 0.0f, 0.0f);
+    public string targetName = "MyTarget";
+
+    [Button("Nudge Target")]
+    void NudgeTarget() {
+        SceneObj target = ResolveObject(targetName);
+        if (target) then target.position += offset;
+    }
+
+    [Button("Apply Offset To Self")]
+    void ApplyOffsetToSelf() {
+        if (obj) then obj.position += offset;
+    }
+
+    void TickUpdate() to ApplyAutoRotate();
+    void ApplyAutoRotate() {
+        if (!autoRotate || !obj) return;
+        obj.SetRotation(obj.rotation + spinSpeed * dt);
+    }
+}
+#endif

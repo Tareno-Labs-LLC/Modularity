@@ -81,13 +81,17 @@ const char* CueKey(Cue cue) {
 }
 
 void ThemeLibrary::refresh() {
+    refresh(kThemesRoot);
+}
+
+void ThemeLibrary::refresh(const std::string& themesRoot) {
     loadedThemes.clear();
     infoList.clear();
     warningList.clear();
     scanned = true;
 
     std::error_code ec;
-    const fs::path root(kThemesRoot);
+    const fs::path root = PathFromUtf8(themesRoot);
     std::vector<fs::path> themeDirs;
     if (fs::is_directory(root, ec)) {
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
@@ -98,7 +102,7 @@ void ThemeLibrary::refresh() {
         }
     }
     if (themeDirs.empty()) {
-        warningList.push_back(std::string("No sound themes found in ") + kThemesRoot +
+        warningList.push_back(std::string("No sound themes found in ") + themesRoot +
                               " (each theme folder needs a " + kManifestName + ").");
     }
     std::sort(themeDirs.begin(), themeDirs.end());
@@ -176,8 +180,7 @@ void ThemeLibrary::refresh() {
                                           kCueKeys[cueIndex] + " sound not found: " + file);
                     continue;
                 }
-                // Same shape as every other editor sound path: relative, forward slashes.
-                sounds.files.push_back(std::string(kThemesRoot) + "/" + theme.info.id + "/" + file);
+                sounds.files.push_back(themesRoot + "/" + theme.info.id + "/" + file);
             }
         }
 

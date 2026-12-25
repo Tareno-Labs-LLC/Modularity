@@ -1007,6 +1007,15 @@ void ScriptContext::XRHapticPulse(int device, float amplitude, float duration,
     if (device != static_cast<int>(XRDevice::Left) && device != static_cast<int>(XRDevice::Right)) {
         return;
     }
+    // NaN fails the comparisons too. Zero-length or silent pulses are not worth a queue slot,
+    // and neither is hardware that cannot play them.
+    if (!(amplitude > 0.0f) || !(duration > 0.0f) || !std::isfinite(amplitude) || !std::isfinite(duration)) return;
+    if (!std::isfinite(frequency) || frequency < 0.0f) frequency = 0.0f;
+    if (!Modularity::XR::InputState().sessionActive) return;
+    const size_t hand = device == static_cast<int>(XRDevice::Right) ? 1u : 0u;
+    const auto& hardware = Modularity::XR::DeviceDescriptor().controllers[hand];
+    // A controller can be tracked a frame before its profile is reported.
+    if (hardware.bound() ? !hardware.supportsHaptics : !Modularity::XR::InputState().controllers[hand].active) return;
     Modularity::XR::XRHapticRequest request;
     request.device = static_cast<XRDevice>(device);
     request.amplitude = amplitude;
@@ -1019,6 +1028,10 @@ std::string ScriptContext::GetXRInteractionProfile(int device) const {
     const auto* controller = ResolveXRController(device);
     if (!controller) return {};
     return controller->interactionProfile;
+}
+
+const Modularity::XR::XRDeviceDescriptor& ScriptContext::GetXRDeviceDescriptor() const {
+    return Modularity::XR::DeviceDescriptor();
 }
 
 // Common.h declares these two, but in this translation unit ScriptSdkCommon.h wins
@@ -2857,6 +2870,28 @@ ImTextureID ScriptContext::GetUIImageTexture(const std::string& path, int* outWi
     return engine->getUIImageTextureFromScript(path, outWidth, outHeight);
 }
 
+bool ScriptContext::DrawObjectReferenceField(const char* label, std::string& objectRef, const char* typeName,
+                                             int requiredComponent) {
+#if MODULARITY_RUNTIME_ONLY
+    (void)label; (void)objectRef; (void)typeName; (void)requiredComponent;
+    return false;
+#else
+    if (!engine) return false;
+    return engine->drawScriptObjectReferenceField(*this, label, objectRef, typeName, requiredComponent);
+#endif
+}
+
+bool ScriptContext::DrawAssetReferenceField(const char* label, std::string& assetPath, int assetKind,
+                                            const char* typeName) {
+#if MODULARITY_RUNTIME_ONLY
+    (void)label; (void)assetPath; (void)assetKind; (void)typeName;
+    return false;
+#else
+    if (!engine) return false;
+    return engine->drawScriptAssetReferenceField(label, assetPath, assetKind, typeName);
+#endif
+}
+
 std::string ScriptContext::GetSelectedFilePath() const {
     if (!engine) {
         return {};
@@ -3517,7 +3552,7 @@ ScriptRuntime::Module* ScriptRuntime::getModule(const fs::path& binaryPath) {
 }
 
 void ScriptRuntime::tickModule(const fs::path& binaryPath, ScriptContext& ctx, float deltaTime,
-                               bool runSpec, bool runTest) {
+                               int tickCount, float tickDeltaTime, bool runSpec, bool runTest) {
     ScriptContextBinding binding(ctx);
     Module* mod = getModule(binaryPath);
     if (!mod) return;
@@ -3529,9 +3564,17 @@ void ScriptRuntime::tickModule(const fs::path& binaryPath, ScriptContext& ctx, f
         if (!ctx.object || !ctx.script) return;
     }
 
-    if (mod->tickUpdate) {
-        mod->tickUpdate(ctx, deltaTime);
-    } else if (mod->update) {
+    // Fixed-step ticks first, then the per-frame Update (the same order as Unity's FixedUpdate
+    // and Update). A script may define either or both.
+    // A tick with no time in it (first frame, stalled clock, NaN) is not dispatched, so scripts
+    // can divide by dt without checking it. The delta itself is passed on untouched.
+    if (mod->tickUpdate && std::isfinite(tickDeltaTime) && tickDeltaTime > 0.0f) {
+        for (int tick = 0; tick < tickCount; ++tick) {
+            mod->tickUpdate(ctx, tickDeltaTime);
+            if (!ctx.object || !ctx.script) return;
+        }
+    }
+    if (mod->update) {
         mod->update(ctx, deltaTime);
     }
 

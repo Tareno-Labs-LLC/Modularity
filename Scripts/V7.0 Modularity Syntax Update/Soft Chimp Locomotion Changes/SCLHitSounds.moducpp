@@ -1,0 +1,224 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Introduce native Dictionary(KeyType, ValueType) collections,
+//    supporting typed keys, initializer lists, indexed access,
+//    GetOrDefault(), and safe collection references.
+// 2. Replace attribute-based SoundSet declarations with native
+//    SoundSet[N] types. Each slot represents a typed audio asset
+//    reference. Preserve existing Inspector labels, serialized
+//    fields, slot counts, and assigned audio assets.
+// 3. Replace automatic SoundSet tag metadata with explicit
+//    dictionary mappings initialized in Begin(). Support multiple
+//    tags referencing the same collection without copying its data.
+//    Preserve existing surface aliases and fallback behavior.
+// 4. Introduce typed AudioSource and AudioClip references.
+//    AudioSource supports direct playback through component
+//    references, while AudioClip exposes native asset identifiers.
+// 5. Add native collection operations such as HasAnyClip(),
+//    RandomNonEmpty(), and SameReference(). Random selection must
+//    uniformly select populated slots without temporary allocations.
+// 6. Standardize ModuCPP control flow and function declarations.
+//    Make "then" and "to" optional rather than mandatory.
+//    Preserve compatibility with existing ModuCPP syntax.
+// 7. Improve existing collider and XR controller references.
+//    Support direct property access, validated references, and
+//    null checks without requiring explicit pointer dereferencing.
+//    Preserve Col as a supported type.
+// 8. Standardize engine-facing types and properties:
+//    vec3                    -> Vec3 (support both)
+//    glm::dot()              -> Math.Dot()
+//    ctx.PhysicsPose()       -> Physics.Pose
+//    ctx.GetContactNormal()  -> Physics.GetContactNormal()
+//    CurrentObject().Id()    -> Object.Id
+//    Transform.position      -> Transform.Position (support both)
+//    OnCollideEnter()        -> OnCollisionEnter() (support both)
+//    - Existing lifecycle callbacks and property names must remain
+//      functional without additional runtime overhead.
+//    - Both callback aliases must resolve to the same engine event.
+//    - Declaring both aliases produces a compile-time diagnostic.
+//    - Physics.Pose must retain the existing Transform fallback.
+// 9. Introduce native string operations such as Contains() and
+//    explicit output parameters using the "out" keyword.
+//    Avoid exposing unnecessary C++ implementation details.
+// 10. Standardize object construction using "new" without requiring
+//     heap allocation for value types or fixed-size collections.
+//     Preserve native C++ performance and predictable ownership.
+// 11. Merge SCLSurfaceHaptics.h functionality into ModuEngine.
+//     Expose existing SCLHaptics and SCLSoundEnvelopes functionality
+//     through "add ModuEngine;" without requiring external headers.
+//     Preserve existing envelope, surface, impact, and pulse algorithms.
+//     Retain #include and :: support for native C++ interoperability.
+// 12. Ensure dictionary references, typed asset handles, and
+//     component references remain safe across Inspector changes,
+//     scene serialization, destruction, and script hot-reloading.
+//     Invalid or destroyed references must be safely invalidated.
+// 13. Introduce Modu.Platform as a native platform descriptor.
+//     Resolve the execution platform first, followed by the actual
+//     headset, controller, and supported hardware capabilities.
+//     Platform identifiers:
+//       0 = Android / Standalone XR
+//       1 = PCVR
+//     Expose headset, controller, interaction profile, and hardware
+//     calibration through the descriptor.
+//     Platform detection must not assume PCVR means Valve Index or
+//     Android means Quest. Support connected and future XR devices.
+//     Refresh device information when interaction profiles change.
+// 14. Introduce native adjust(Context, Value) functionality.
+//     Allow numeric values to be adjusted using engine-provided
+//     platform and hardware calibration.
+//     For XR haptics, adjust(Modu.Platform, HapticGain) applies the
+//     appropriate controller-specific calibration automatically.
+//     Keep adjustment allocation-free and avoid repeated detection.
+//     Preserve existing Index and Quest calibration defaults.
+// 15. Automatically validate frame delta before TickUpdate().
+//     Do not dispatch TickUpdate() with non-positive or invalid dt.
+//     Preserve the original frame delta for motion sampling and
+//     tracking discontinuity detection.
+// 16. Move XR session and tracking validation into the native
+//     haptic pattern runtime. Inactive sessions and untracked
+//     controllers must safely reset active haptic patterns.
+//     Native haptic ticking must handle controller-specific behavior
+//     without requiring manual interaction profile comparisons.
+//     HapticPulse must safely ignore invalid or unsupported pulses.
+// 17. Support a controller-aware overload of SCLHaptics::Pattern.tick().
+//     Replace the explicit Index boolean with an XRController reference.
+//     Resolve controller-specific behavior internally while preserving
+//     existing pulse generation, timing, and calibration algorithms.
+// 18. Replace separate Index and Quest gain fields with HapticGain.
+//     Treat HapticGain as the developer-controlled baseline, with
+//     device-specific offsets determined by Modu.Platform.
+//     Preserve customized legacy calibration through migration data
+//     rather than silently discarding existing Inspector settings.
+// 19. Support comma-separated variable and field declarations,
+//     including fixed-size arrays, native types, and asset references.
+//     Example:
+//       public SoundSet[4] water, stone, roughStone, tree;
+//     Each declared field must have independent storage, retain its
+//     declared type and array size, and appear separately in the
+//     Inspector under the currently active tab.
+//     Preserve individual field names, serialization identifiers,
+//     default values, and existing asset assignments.
+//     Attributes preceding grouped declarations must apply to all
+//     declared fields where applicable, without duplicating tabs.
+//     Support both grouped and individual declarations interchangeably
+//     without affecting compilation or runtime performance.
+// ---- Existing Functionality to Preserve ----
+// ContactSet, Timer, MotionHistory, typed SceneObj references,
+// automatic Inspector tabs, XR controller selection, contact pruning,
+// tracking discontinuity rejection, collision ordering, per-hand
+// seeds, audio impact behavior, and existing motion sampling are
+// already implemented and should not be unnecessarily rewritten.
+// ---- Implementation Goals ----
+// - Maintain compatibility with existing ModuCPP projects.
+// - Preserve serialized scene and component data.
+// - Avoid unnecessary runtime allocations and collection copies.
+// - Maintain or improve native compilation and runtime performance.
+// - Prefer reusable language features over specialized attributes.
+// - Move platform-specific and hardware-specific logic into the engine.
+// - Eliminate redundant validation from ordinary gameplay scripts.
+// - Retain full native C++ interoperability.
+// - Avoid introducing unnecessary syntax or runtime abstractions.
+// This script represents the intended ModuCPP V7 syntax and API,
+// not necessarily the currently supported compiler implementation.
+add ModuCPP;
+add ModuEngine;
+add ModuInput.XR;
+public class SCLHitSounds : ModuNode {
+    [Tab("Settings")]
+    public bool leftHand = true;
+    public SceneObj handTargetRef;
+    [Range(0, 1)]       public float hapticAmplitude = 0.15f;
+    [Range(0, 0.5)]     public float hapticDuration = 0.15f;
+    [Range(0.5, 10)]    public float hardHitSpeed = 4;
+    [Range(0, 1)]       public float quietHitVolume = 0.08f;
+    [Range(0, 1)]       public float loudHitVolume = 1;
+    [Range(0, 1)]       public float soundHapticMix = 0.65f;
+    [Range(0, 2)]       public float HapticGain = 0.85f;
+    [Range(0.02, 0.3)]  public float impactCooldown = 0.07f;
+    [Tab("Sounds")]
+    public AudioSource HitsoundAudio;
+    public SoundSet[4] water;
+    [Label("Stone / Concrete")] public SoundSet[4] stone;
+    public SoundSet[4] roughStone, tree, grass, snow, dirt, sand, metal, glass, wood, carpet, untagged;
+    private Dictionary(string, SoundSet[]) surfaceSounds;
+    private SCLHaptics::Pattern pattern;
+    private ContactSet contacts = new ContactSet(16);
+    private Timer cooldown;
+    private MotionHistory targetMotion;
+    private MotionHistory handMotion;
+    private Vec3 approachVelocity = Vec3.Zero;
+    void Begin() {
+        surfaceSounds = new Dictionary(string, SoundSet[]) {
+            { "Water",       water },
+            { "Stone",       stone },
+            { "Concrete",    stone },
+            { "RoughStone",  roughStone },
+            { "Rough Stone", roughStone },
+            { "Rock",        roughStone },
+            { "Tree",        tree },
+            { "Grass",       grass },
+            { "Snow",        snow },
+            { "Dirt",        dirt },
+            { "Sand",        sand },
+            { "Metal",       metal },
+            { "Glass",       glass },
+            { "Wood",        wood },
+            { "Carpet",      carpet },
+            { "Untagged",    untagged }
+        };
+        contacts.Clear();
+        cooldown.Stop();
+        targetMotion.Reset();
+        handMotion.Reset();
+        approachVelocity = Vec3.Zero;
+        pattern = SCLHaptics.Pattern();
+        pattern.seed = leftHand ? 1234567 : 7654321;
+    }
+    AudioClip GetImpactSound(string tag) {
+        SoundSet[] sounds = surfaceSounds.GetOrDefault(tag, untagged);
+        if (sounds.SameReference(roughStone) && !sounds.HasAnyClip()) sounds = stone;
+        return sounds.RandomNonEmpty();
+    }
+    void TickUpdate() {
+        Vec3 hand = Physics.Pose.Position;
+        Vec3 target = handTargetRef != null ? handTargetRef.Transform.Position : hand;
+        approachVelocity = targetMotion.Sample(target, dt, 0.1f, 12);
+        Vec3 slideVelocity = handMotion.Sample(hand, dt, 0.1f, 12);
+        contacts.Prune(Object.Id);
+        float slideSpeed = 0;
+        Vec3 normal;
+        if (contacts.Count > 0 && Physics.GetContactNormal(out normal)) {
+            string tag = contacts.LastTag;
+            SCLHaptics::Surface material = SCLHaptics::surface(tag);
+            if (!pattern.active && pattern.material != material) {
+                AudioClip clip = GetImpactSound(tag);
+                pattern.material = material;
+                pattern.clip = SCLSoundEnvelopes::find(clip != null ? clip.AssetPath : "");
+                pattern.textureAge = 0;
+            }
+            slideSpeed = Math.Length(Math.ProjectOnPlane(slideVelocity, normal));
+        }
+        EmitHaptic(slideSpeed);
+    }
+    void EmitHaptic(float slideSpeed) {
+        XRController controller = InputXR.Controller(leftHand);
+        float gain = adjust(Modu.Platform, HapticGain); // Modu-Platform chooses what platform your on, then uses that platform settings from your session to offset HapticGain to the right amount to match in both platforms and headsets.
+        SCLHaptics::Pulse pulse = pattern.tick(dt, contacts.Count > 0, slideSpeed, hapticAmplitude / 0.15f, hapticDuration, soundHapticMix, controller, gain);
+        controller.HapticPulse(pulse.amplitude, pulse.duration, pulse.frequency);
+    }
+    void OnCollideEnter(Col other) {
+        if (other == null || other.Tag == "Player") return;
+        if (contacts.Contains(other.Id)) return;
+        contacts.TryAdd(other.Id, other.Tag);
+        if (cooldown.Running) return;
+        Vec3 normal;
+        float speed = Physics.GetContactNormal(out normal) ? Math.Max(0, -Math.Dot(approachVelocity, normal)) : 0;
+        cooldown.Start(Math.Max(0.02f, impactCooldown));
+        AudioClip clip = GetImpactSound(other.Tag);
+        float loudness = SCLHaptics::volume(speed, hardHitSpeed, quietHitVolume, loudHitVolume);
+        AudioSource source = HitsoundAudio != null ? HitsoundAudio : Object; // unassigned: this object's own audio, as before V7
+        if (clip != null) source.PlayOneShot(clip, loudness);
+        pattern.impact(SCLHaptics::surface(other.Tag), speed, hardHitSpeed, clip != null ? clip.AssetPath : "");
+    }
+}

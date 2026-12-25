@@ -23,6 +23,7 @@ struct MaterialShaderProfile {
     std::string name, path, vert, frag, gbufferFrag, shadowDirVert, shadowCubeVert;
     std::string depthFrag;
     bool textureArrays = false, twoSided = false, cutout = false, instancing = false;
+    bool reflections = true;   // false: too rough for screen-space reflections, skip that pass
     std::string instancedVert, instancedShadowDirVert, instancedShadowCubeVert;
     std::vector<MaterialShaderField> fields;
 };
@@ -79,6 +80,7 @@ inline uint8_t RegisterMaterialShaderProfile(const std::string& path) {
             else if(key=="shadowdirectionalvertex") profile->shadowDirVert=stage();
             else if(key=="shadowcubevertex") profile->shadowCubeVert=stage();
             else if(key=="texturearrays") profile->textureArrays=value=="1";
+            else if(key=="reflections") profile->reflections=value!="0";
             else if(key=="twosided") profile->twoSided=value=="1";
             else if(key=="cutout") profile->cutout=value=="1";
             else if(key=="instancing") profile->instancing=value=="1";

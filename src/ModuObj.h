@@ -15,6 +15,9 @@ constexpr int kMaxNestingDepth = 16;
 
 constexpr const char* kAssetExtension = ".moduobj";
 
+void RemapScriptObjectRefs(SceneObject& obj, const std::unordered_map<int, int>& idMap,
+                           std::vector<std::string>* outExternalRefs = nullptr);
+
 struct NestedRef {
     int localId = -1;
     std::string assetId;

@@ -11,6 +11,10 @@ namespace Loc = Modularity::Loc;
 #include <windows.h>
 #endif
 #include "Engine.h"
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include "ModuObj.h"
 #include "Platform/ExecutablePath.h"
 #include "InstancerTools.h"
 #include "InstancerRuntime.h"
@@ -59,6 +63,10 @@ namespace Loc = Modularity::Loc;
 #include <cctype>
 #include <cstring>
 #include <ctime>
+#if defined(__linux__) || defined(__APPLE__)
+#include <signal.h>
+#include <sys/types.h>
+#endif
 #include <regex>
 #include "../include/Textures/TextureTranscode.h"
 #include "../include/Textures/StbFlipScope.h"
@@ -5244,27 +5252,42 @@ glm::vec3 Engine::getSelectionCenterWorld(bool worldSpace) const {
     return acc / (float)count;
 }
 
+void Engine::resetSelection(int id) {
+    selectedObjectIds.clear();
+    if (id >= 0) selectedObjectIds.push_back(id);
+    selectedObjectId = hierarchyRangeAnchorId = id;
+}
+
+void Engine::commitSelection(std::vector<int> ids, int primary, int anchor) {
+    if (selectedObjectId == primary && selectedObjectIds == ids) {
+        hierarchyRangeAnchorId = anchor;
+        return;
+    }
+
+    SceneSnapshot before;
+    before.kind = SceneSnapshot::Kind::Selection;
+    before.selectedIds = std::move(selectedObjectIds);
+    before.primaryId = selectedObjectId;
+    before.rangeAnchorId = hierarchyRangeAnchorId;
+    pushUndoSnapshot(std::move(before), "selection");
+    selectedObjectIds = std::move(ids);
+    selectedObjectId = primary;
+    hierarchyRangeAnchorId = anchor;
+}
+
 void Engine::setPrimarySelection(int id, bool additive) {
-    if (!additive) {
-        selectedObjectIds.clear();
+    if (id < 0) {
+        clearSelection();
+        return;
     }
-    if (id >= 0) {
-        if (std::find(selectedObjectIds.begin(), selectedObjectIds.end(), id) == selectedObjectIds.end()) {
-            selectedObjectIds.push_back(id);
-        }
-        selectedObjectId = id;
-        hierarchyRangeAnchorId = id;
-    } else {
-        selectedObjectIds.clear();
-        selectedObjectId = -1;
-        hierarchyRangeAnchorId = -1;
-    }
+    std::vector<int> ids;
+    if (additive) ids = selectedObjectIds;
+    if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+    commitSelection(std::move(ids), id, id);
 }
 
 void Engine::clearSelection() {
-    selectedObjectIds.clear();
-    selectedObjectId = -1;
-    hierarchyRangeAnchorId = -1;
+    commitSelection({}, -1, -1);
 }
 
 Camera Engine::makeCameraFromObject(const SceneObject& obj) const {
@@ -5720,6 +5743,8 @@ Engine::SceneSnapshot Engine::captureSceneSnapshot() const {
     SceneSnapshot snap;
     snap.objects = sceneObjects;
     snap.selectedIds = selectedObjectIds;
+    snap.primaryId = selectedObjectId;
+    snap.rangeAnchorId = hierarchyRangeAnchorId;
     snap.nextId = nextObjectId;
     snap.meshEditMode = meshEditMode;
     snap.meshEditLoaded = meshEditLoaded;
@@ -5759,7 +5784,8 @@ void Engine::restoreSceneSnapshot(SceneSnapshot snap) {
         }
     }
     selectedObjectIds = std::move(snap.selectedIds);
-    selectedObjectId = selectedObjectIds.empty() ? -1 : selectedObjectIds.back();
+    selectedObjectId = snap.primaryId;
+    hierarchyRangeAnchorId = snap.rangeAnchorId;
     nextObjectId = snap.nextId;
     meshEditMode = snap.meshEditMode;
     meshEditLoaded = snap.meshEditLoaded;
@@ -5805,7 +5831,7 @@ void Engine::restoreSceneSnapshot(SceneSnapshot snap) {
     activePlayerId = -1;
     playerControllerGroundProbeDebug = {};
     updateHierarchyWorldTransforms();
-    gizmoHistoryCaptured = false;
+    gizmoDragObjectId = -1;
     gizmoDragActive = false;
     gizmoDragPivotShift = glm::vec3(0.0f);
     gizmoDragStartTransforms.clear();
@@ -5825,13 +5851,14 @@ void Engine::restoreSceneSnapshot(SceneSnapshot snap) {
 
 void Engine::pushUndoSnapshot(SceneSnapshot snap, const char* /*reason*/) {
 #if !MODULARITY_RUNTIME_ONLY
-    ++undoPushCounter;
+    if (snap.kind != SceneSnapshot::Kind::Selection) ++undoPushCounter;
 #endif
-    undoStack.push_back(std::move(snap));
-    if (undoStack.size() > 64) {
-        undoStack.erase(undoStack.begin());
+    sceneHistory.resize(historyIndex); // A new edit replaces the redo branch.
+    if (sceneHistory.size() == 64) {
+        sceneHistory.erase(sceneHistory.begin());
     }
-    redoStack.clear();
+    sceneHistory.push_back(std::move(snap));
+    historyIndex = sceneHistory.size();
 }
 
 void Engine::recordState(const char* reason) {
@@ -5879,52 +5906,46 @@ void Engine::restorePlayModeSnapshot() {
     playModeSnapshot = {};
 }
 
-void Engine::undo() {
-    if (undoStack.empty()) return;
+void Engine::stepSceneHistory(bool forward) {
+    if (forward ? !canRedo() : !canUndo()) return;
 
-#if !MODULARITY_RUNTIME_ONLY
-    if (undoStack.back().kind == SceneSnapshot::Kind::AssemblageCells) {
-        SceneSnapshot snap = std::move(undoStack.back());
-        undoStack.pop_back();
-        applyAssemblageEdit(snap.assemblageEdit, false);
-        redoStack.push_back(std::move(snap));
-        projectManager.currentProject.hasUnsavedChanges = true;
+    const size_t slot = forward ? historyIndex : historyIndex - 1;
+    SceneSnapshot& entry = sceneHistory[slot];
+    if (entry.kind == SceneSnapshot::Kind::Selection) {
+        // A collaborator may have removed objects since this selection was made.
+        refreshSceneObjectIndexCache();
+        selectedObjectIds.swap(entry.selectedIds);
+        std::swap(selectedObjectId, entry.primaryId);
+        std::swap(hierarchyRangeAnchorId, entry.rangeAnchorId);
+        auto missing = [&](int id) { return sceneObjectIndexById.count(id) == 0; };
+        selectedObjectIds.erase(std::remove_if(selectedObjectIds.begin(), selectedObjectIds.end(), missing),
+                                selectedObjectIds.end());
+        if (missing(selectedObjectId)) selectedObjectId = selectedObjectIds.empty() ? -1 : selectedObjectIds.back();
+        if (missing(hierarchyRangeAnchorId)) hierarchyRangeAnchorId = selectedObjectId;
+        historyIndex = forward ? slot + 1 : slot;
         return;
     }
+#if !MODULARITY_RUNTIME_ONLY
+    if (entry.kind == SceneSnapshot::Kind::AssemblageCells) {
+        applyAssemblageEdit(entry.assemblageEdit, forward);
+    } else
 #endif
-
-    SceneSnapshot current = captureSceneSnapshot();
-
-    SceneSnapshot snap = undoStack.back();
-    undoStack.pop_back();
-
-    redoStack.push_back(std::move(current));
-    restoreSceneSnapshot(std::move(snap));
+    {
+        // Applied slots hold the before state. Undone slots hold the after state.
+        SceneSnapshot current = captureSceneSnapshot();
+        std::swap(current, entry);
+        restoreSceneSnapshot(std::move(current));
+    }
+    historyIndex = forward ? slot + 1 : slot;
     projectManager.currentProject.hasUnsavedChanges = true;
 }
 
+void Engine::undo() {
+    stepSceneHistory(false);
+}
+
 void Engine::redo() {
-    if (redoStack.empty()) return;
-
-#if !MODULARITY_RUNTIME_ONLY
-    if (redoStack.back().kind == SceneSnapshot::Kind::AssemblageCells) {
-        SceneSnapshot snap = std::move(redoStack.back());
-        redoStack.pop_back();
-        applyAssemblageEdit(snap.assemblageEdit, true);
-        undoStack.push_back(std::move(snap));
-        projectManager.currentProject.hasUnsavedChanges = true;
-        return;
-    }
-#endif
-
-    SceneSnapshot current = captureSceneSnapshot();
-
-    SceneSnapshot snap = redoStack.back();
-    redoStack.pop_back();
-
-    undoStack.push_back(std::move(current));
-    restoreSceneSnapshot(std::move(snap));
-    projectManager.currentProject.hasUnsavedChanges = true;
+    stepSceneHistory(true);
 }
 #pragma endregion
 
@@ -6288,7 +6309,11 @@ void Engine::getRuntimeInternalResolution(int& outWidth, int& outHeight) const {
         }
     };
 
-    if (projectManager.currentProject.playerSettings.nativeDisplayResolution) {
+    // Native Display Resolution describes the exported game. In the editor "the display" is only
+    // the editor window, so a size picked in the Game Viewport wins over it; it still decides
+    // what Default means there.
+    const bool editorPickedSize = !playerMode && gameViewportResolutionIndex != 0;
+    if (projectManager.currentProject.playerSettings.nativeDisplayResolution && !editorPickedSize) {
         int w = 0, h = 0;
 #ifdef __ANDROID__
         Modularity::AndroidRuntime::GetSurfaceSize(&w, &h);
@@ -6405,12 +6430,22 @@ void Engine::applyProjectGraphicsToRenderer() {
     applyPresentationSettings();
 }
 
+// MODULARITY_BENCH_UNCAPPED=1: benchmarking only. Presents with swap interval 0 and skips the
+// frame-rate cap so before/after frame times measure the engine, not the display or the pacer.
+static bool benchUncappedPresentation() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("MODULARITY_BENCH_UNCAPPED");
+        return env && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
 void Engine::applyPresentationSettings() {
     if (usingVulkan()) return;
     if (!editorWindow) return;
 
     const bool xrPacesFrames = xrSystem.isRunning();
-    const bool wantVSync = !xrPacesFrames &&
+    const bool wantVSync = !xrPacesFrames && !benchUncappedPresentation() &&
         (playerMode ? projectManager.currentProject.graphicsSettings.vsync
                     : editorVSyncEnabled);
     const int desiredInterval = wantVSync ? 1 : 0;
@@ -6426,7 +6461,7 @@ void Engine::applyPresentationSettings() {
 }
 
 void Engine::paceFrame(double frameStart) {
-    if (xrSystem.isRunning()) {
+    if (xrSystem.isRunning() || benchUncappedPresentation()) {
         framePacingDeadline = framePacingInterval = 0.0;
         return; // xrWaitFrame owns headset pacing, independent of the desktop cap.
     }
@@ -6922,6 +6957,87 @@ SceneWindState computeSceneWindState(const WindSettings& wind, const WeatherDriv
 }
 } // namespace
 
+void Engine::updateModuHubStatus() {
+#if !MODULARITY_RUNTIME_ONLY
+    static const char* statusPath = std::getenv("MODUHUB_STATUS_FILE");
+    if (!statusPath || !*statusPath) return;
+
+    // The Hub keeps its window on top while we boot underneath it at the same spot; once it
+    // has gone, take focus so this window simply becomes the one the user was looking at.
+    if (!moduHubFocusDone_ && editorWindow) {
+        const double nowT = glfwGetTime();
+        if (nowT >= moduHubNextHubCheck_) {
+            moduHubNextHubCheck_ = nowT + 0.25;
+            const char* pidEnv = std::getenv("MODUHUB_PID");
+            const long hubPid = pidEnv ? std::atol(pidEnv) : 0;
+            bool hubAlive = false;
+#if defined(__linux__) || defined(__APPLE__)
+            hubAlive = hubPid > 1 && (::kill((pid_t)hubPid, 0) == 0);
+#endif
+            if (!hubAlive) {
+                glfwFocusWindow(editorWindow);
+                moduHubFocusDone_ = true;
+            }
+        }
+    }
+
+    // Stage the Hub shows: starting (no frame yet) -> loading (project/scene) -> ready.
+    // A start with a project path is not "ready" while the project picker is still up for the
+    // first frames before the load kicks in.
+    const char* stage = "starting";
+    float progress = 0.0f;
+    std::string message = "Starting Modularity";
+    const bool loading = projectLoadInProgress || sceneLoadInProgress;
+    if (loading) {
+        stage = "loading";
+        message = projectLoadInProgress ? std::string("Loading project") : sceneLoadStatus;
+        if (message.empty()) message = "Loading scene";
+        progress = sceneLoadInProgress ? sceneLoadProgress : 0.1f;
+    } else if ((!showLauncher && projectManager.currentProject.isLoaded) ||
+               (showLauncher && startupProjectPath.empty() && launcherIntroFinished)) {
+        // Loaded, but the first frames of the opened project are the heavy ones (shader
+        // variants, GPU uploads, panel layout). Hold the Hub's screen over them so it hands
+        // over to a fully drawn, responsive editor rather than a half-initialized one.
+        constexpr int kSettleFrames = 6;
+        if (moduHubReadyFrames_ < kSettleFrames) {
+            ++moduHubReadyFrames_;
+            stage = "loading";
+            message = "Initializing editor";
+            progress = 1.0f;
+        } else {
+            stage = "ready";
+            message = "Ready";
+            progress = 1.0f;
+        }
+    } else if (!startupProjectPath.empty()) {
+        stage = "loading";
+        message = "Opening project";
+        progress = 0.05f;
+    }
+    if (loading) moduHubReadyFrames_ = 0;
+
+    char buf[512];
+    std::snprintf(buf, sizeof(buf), "%s\n%.2f\n%s\n", stage, progress, message.c_str());
+    const std::string text(buf);
+    const double now = glfwGetTime();
+    if (text == moduHubLastStatus_) return;
+    if (!loading && std::strcmp(stage, "ready") != 0 && now - moduHubLastStatusWrite_ < 0.1) return;
+    if (loading && now - moduHubLastStatusWrite_ < 0.1) return;   // throttle progress chatter
+    moduHubLastStatus_ = text;
+    moduHubLastStatusWrite_ = now;
+
+    // Written in one rename so the Hub never reads half a file.
+    const std::string tmp = std::string(statusPath) + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << text;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, statusPath, ec);
+#endif
+}
+
 void Engine::run() {
     constexpr float kRigidbody2DFixedStep = 1.0f / 120.0f;
     constexpr int kMaxRigidbody2DStepsPerFrame = 4;
@@ -7060,6 +7176,15 @@ void Engine::run() {
             continue;
         }
 #endif
+        // The menu can request close while ImGui still holds this frame's texture IDs.
+        // Retire them with the main context current, before loading another scene.
+        if (projectClosePending) {
+            projectClosePending = false;
+            releaseProjectResources();
+            projectManager.currentProject = Project();
+            resetBuildSettings();
+            initializeNewSceneSerializationState();
+        }
         sampleCapturedMouse();
         pollProjectLoad();
         pollSceneLoad();
@@ -7080,6 +7205,7 @@ void Engine::run() {
 #if !MODULARITY_RUNTIME_ONLY
         if (!playerMode) updateGIBake();
 #endif
+        if (rendererInitialized && !usingVulkan()) renderer.updateBakeAreas(sceneObjects);
 
 #if MODULARITY_RUNTIME_ONLY
         const bool termsPending = false;
@@ -7165,6 +7291,7 @@ void Engine::run() {
                 // and callbacks for requests still in flight must not reach the instances
                 // that are about to be destroyed.
                 scriptServicesLastRunning = runScripts;
+                scriptTickAccumulator = 0.0;
                 if (!runScripts) restoreRuntimeGraphicsSnapshot();
                 Net::Http::CancelCallbacks();
                 ScriptSharedValues::Clear();
@@ -7313,6 +7440,7 @@ void Engine::run() {
         }
 
         const SceneObject* runtimeCameraObject = findPlayerCameraObject();
+        updateWorldStreaming(runtimeCameraObject);
 
         if (usingVulkan() && vulkanRendererInitialized && vulkanRenderer) {
             if (!showLauncher && projectManager.currentProject.isLoaded) {
@@ -7820,6 +7948,9 @@ void Engine::run() {
             if (gpuFrameQueryOpen) {
                 profiler.endOpenGlGpuFrame();
             }
+#if !MODULARITY_RUNTIME_ONLY
+            if (!giBakeQueue.empty() && !giBakeOverlay.captured) captureGIBakeBackground(displayW, displayH);
+#endif
 
             ImGuiIO& io = ImGui::GetIO();
             if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
@@ -7942,6 +8073,7 @@ void Engine::run() {
                 } else {
                     glfwSwapBuffers(editorWindow);
                 }
+                updateModuHubStatus();
 #endif
             };
             if (runtime2DProfileThisFrame) {
@@ -7973,14 +8105,17 @@ void Engine::run() {
 
 #if !MODULARITY_RUNTIME_ONLY && !defined(__ANDROID__)
         {
-            // Low performance mode: an editor nobody is touching has nothing new to show, but it
-            // would otherwise redraw both viewports at full rate and keep a weak laptop's CPU and
-            // GPU pinned. Once input has been quiet for a moment, block on the event queue instead
-            // of sleeping - any input wakes it at once, so interaction latency is unchanged.
+            // An editor nobody is touching has nothing new to show, but it would otherwise redraw
+            // both viewports at full rate and keep the GPU pinned. Once input has been quiet for a
+            // moment, block on the event queue instead of sleeping - any input wakes it at once,
+            // so interaction latency is unchanged. Low performance mode idles further down; the
+            // others keep water, grass and clouds moving smoothly while the window is focused.
             // MODULARITY_EDITOR_IDLE_THROTTLE=0 turns it off.
             constexpr double kIdleGraceSec = 1.0;
-            constexpr double kIdleFocusedInterval = 1.0 / 15.0;
-            constexpr double kIdleUnfocusedInterval = 1.0 / 8.0;
+            const bool lowTier = projectManager.preferences.effectiveTier() ==
+                                 Modularity::HardwareProfile::Tier::Low;
+            const double idleFocusedInterval = lowTier ? 1.0 / 15.0 : 1.0 / 60.0;
+            const double idleUnfocusedInterval = lowTier ? 1.0 / 8.0 : 1.0 / 20.0;
             static const bool idleThrottleAllowed = [] {
                 const char* v = std::getenv("MODULARITY_EDITOR_IDLE_THROTTLE");
                 return !(v && v[0] == '0' && v[1] == '\0');
@@ -7991,18 +8126,18 @@ void Engine::run() {
             const bool editorBusy =
                 playerMode || isPlaying || specMode || testMode || showLauncher ||
                 projectLoadInProgress || sceneLoadInProgress || xrSystem.isRunning() ||
-                autoShot_.enabled ||
+                autoShot_.enabled || benchUncappedPresentation() ||
                 cursorLocked || gameViewCursorLocked || EditorFrameHadUserInput();
             if (editorBusy) {
                 lastEditorActivityTime = now;
             } else if (idleThrottleAllowed &&
                        now - lastEditorActivityTime > kIdleGraceSec &&
-                       projectManager.preferences.effectiveTier() ==
-                           Modularity::HardwareProfile::Tier::Low) {
+                       // A shared session shows other people's cursors and edits as they happen.
+                       (lowTier || !moduNet.inSession())) {
                 MODU_PROFILE_SCOPE("Idle Throttle", ProfilerSampleCategory::Render);
                 const double interval = glfwGetWindowAttrib(editorWindow, GLFW_FOCUSED)
-                                            ? kIdleFocusedInterval
-                                            : kIdleUnfocusedInterval;
+                                            ? idleFocusedInterval
+                                            : idleUnfocusedInterval;
                 const double remaining = frameStart + interval - now;
                 if (remaining > 0.0) {
                     glfwWaitEventsTimeout(remaining);
@@ -8113,6 +8248,7 @@ Engine::~Engine() {
     // Also covers exception unwinding or callers that omit shutdown(). Member
     // futures otherwise join after the mutexes their workers use are destroyed.
     waitForBackgroundJobs();
+    resetWorldStreaming();
     // Window is the first member and dies last. Keep the main GL context current
     // through destruction of the renderer and the other GPU-owning members.
     if (editorWindow && !usingVulkan()) glfwMakeContextCurrent(editorWindow);
@@ -8130,6 +8266,23 @@ void Engine::waitForBackgroundJobs() {
         if (worker.valid()) worker.wait();
     }
     compileWorkers.clear();
+    if (scriptBuildPrewarmJob.valid()) scriptBuildPrewarmJob.wait();
+}
+
+static void ReleaseCanvasContexts(auto& uiCanvas3DContexts, auto& uiFontContexts, bool vulkan) {
+    ImGuiContext* previous = ImGui::GetCurrentContext();
+    for (auto& entry : uiCanvas3DContexts) {
+        if (!entry.second.context) continue;
+        ImGui::SetCurrentContext(entry.second.context);
+        if (entry.second.backendReady && !vulkan) {
+            ImGui_ImplOpenGL3_Shutdown();
+            entry.second.backendReady = false;
+        }
+        uiFontContexts.erase(entry.second.context);
+        ImGui::DestroyContext(entry.second.context);
+    }
+    uiCanvas3DContexts.clear();
+    ImGui::SetCurrentContext(previous);
 }
 
 void Engine::shutdown() {
@@ -8150,7 +8303,7 @@ void Engine::shutdown() {
 
     if (
 #ifndef MODULARITY_PLAYER
-        projectManager.currentProject.isLoaded && projectManager.currentProject.hasUnsavedChanges
+        !projectClosePending && projectManager.currentProject.isLoaded && projectManager.currentProject.hasUnsavedChanges
 #else
         false
 #endif
@@ -8159,24 +8312,14 @@ void Engine::shutdown() {
     }
     Modularity::FlushDurableWrites();
 
+    resetWorldStreaming();
     physics->onPlayStop();
     audio.onPlayStop();
     audio.shutdown();
     physics->shutdown();
 
-    for (auto& entry : uiCanvas3DContexts) {
-        if (!entry.second.context) continue;
-        ImGui::SetCurrentContext(entry.second.context);
-        if (entry.second.backendReady && !usingVulkan()) {
-            ImGui_ImplOpenGL3_Shutdown();
-            entry.second.backendReady = false;
-        }
-        uiFontContexts.erase(entry.second.context);
-        ImGui::DestroyContext(entry.second.context);
-    }
-    uiCanvas3DContexts.clear();
+    ReleaseCanvasContexts(uiCanvas3DContexts, uiFontContexts, usingVulkan());
     uiKeyboardCanvasId = -1;
-
     if (mainContext) {
         ImGui::SetCurrentContext(mainContext);
 #if MODULARITY_HAS_VULKAN
@@ -8229,7 +8372,7 @@ void Engine::importOBJToScene(const std::string& filepath, const std::string& ob
     obj.meshId = meshId;
 
     sceneObjects.push_back(obj);
-    setPrimarySelection(id);
+    resetSelection(id);
 
     if (projectManager.currentProject.isLoaded) {
         projectManager.currentProject.hasUnsavedChanges = true;
@@ -8268,7 +8411,7 @@ void Engine::importModelToScene(const std::string& filepath, const std::string& 
         obj.meshId = -1;
         sceneObjects.push_back(obj);
         markRuntimeScriptBindingsDirty();
-        setPrimarySelection(id);
+        resetSelection(id);
         if (projectManager.currentProject.isLoaded) {
             projectManager.currentProject.hasUnsavedChanges = true;
         }
@@ -8295,7 +8438,7 @@ void Engine::importModelToScene(const std::string& filepath, const std::string& 
         obj.meshPath = filepath;
         obj.meshId = fallback.meshIndex;
         sceneObjects.push_back(obj);
-        setPrimarySelection(id);
+        resetSelection(id);
         if (projectManager.currentProject.isLoaded) {
             projectManager.currentProject.hasUnsavedChanges = true;
         }
@@ -8515,7 +8658,7 @@ void Engine::importModelToScene(const std::string& filepath, const std::string& 
                 }
 
                 sceneObjects.push_back(obj);
-                setPrimarySelection(id);
+                resetSelection(id);
                 if (projectManager.currentProject.isLoaded) {
                     projectManager.currentProject.hasUnsavedChanges = true;
                 }
@@ -8850,7 +8993,7 @@ void Engine::importModelToScene(const std::string& filepath, const std::string& 
 
     updateHierarchyWorldTransforms();
     if (rootSelectionId != -1) {
-        setPrimarySelection(rootSelectionId);
+        resetSelection(rootSelectionId);
     }
 
     if (projectManager.currentProject.isLoaded) {
@@ -9703,13 +9846,18 @@ void Engine::handleKeyboardShortcuts() {
         snapPressed = false;
     }
 
-    if (ctrlDown && !shiftDown && ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
-        undo();
-    }
-    if (ctrlDown &&
-        (ImGui::IsKeyPressed(ImGuiKey_Y, false) ||
-         (shiftDown && ImGui::IsKeyPressed(ImGuiKey_Z, false)))) {
-        redo();
+    if (ctrlDown && !textInputFocused) {
+        const bool zPressed = ImGui::IsKeyPressed(ImGuiKey_Z, false);
+        const bool yPressed = ImGui::IsKeyPressed(ImGuiKey_Y, false);
+        if (zPressed || yPressed) {
+            ImGuiWindow* focused = ImGui::GetCurrentContext()->NavWindow;
+            const bool spriteFocused = showPixelSpriteEditorWindow && focused &&
+                focused->RootWindow == ImGui::FindWindowByName(Loc::Window("WINDOW_PIXEL_SPRITE_EDITOR", "Pixel Sprite Editor"));
+            if (!spriteFocused) {
+                if (zPressed && !shiftDown) undo();
+                else redo();
+            }
+        }
     }
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) && gameViewCursorLocked) {
@@ -9979,6 +10127,30 @@ void Engine::updateScripts(float delta) {
     if (runtimeScriptBindings.empty()) return;
     refreshSceneObjectIndexCache();
 
+    // TickUpdate() runs on a fixed step so scripts see a constant dt however fast frames come.
+    // Tick Rate 0 keeps the original "once per frame with the frame time" behaviour. A frame
+    // that took longer than a few steps runs at most kMaxTicksPerFrame of them and drops the
+    // rest, so a hitch can never snowball into ever longer frames.
+    int scriptTickCount = 1;
+    float scriptTickDelta = delta;
+    {
+        const int tickRate = std::clamp(projectManager.currentProject.playerSettings.scriptTickRate, 0, 1000);
+        if (tickRate > 0) {
+            constexpr int kMaxTicksPerFrame = 8;
+            const double step = 1.0 / static_cast<double>(tickRate);
+            scriptTickAccumulator += std::max(0.0f, delta);
+            scriptTickCount = static_cast<int>(scriptTickAccumulator / step);
+            if (scriptTickCount > kMaxTicksPerFrame) {
+                scriptTickCount = kMaxTicksPerFrame;
+                scriptTickAccumulator = step;
+            }
+            scriptTickAccumulator -= static_cast<double>(scriptTickCount) * step;
+            scriptTickDelta = static_cast<float>(step);
+        } else {
+            scriptTickAccumulator = 0.0;
+        }
+    }
+
 #if MODULARITY_RUNTIME_ONLY
     constexpr bool traceScripts = false;
 #else
@@ -10156,7 +10328,7 @@ void Engine::updateScripts(float delta) {
                     scriptSampleName = "script:" + binary.stem().string();
                 }
                 ProfilerScope scriptSample(scriptSampleName, ProfilerSampleCategory::Script);
-                scriptRuntime.tickModule(binary, ctx, delta, specMode, testMode);
+                scriptRuntime.tickModule(binary, ctx, delta, scriptTickCount, scriptTickDelta, specMode, testMode);
             }
             if (traceScripts) {
                 std::cerr << "[RuntimeTrace] script end obj=\"" << (ctx.object ? ctx.object->name : "<deleted>")
@@ -10319,8 +10491,22 @@ void Engine::queueScriptCompile(const fs::path& scriptPath) {
 }
 
 void Engine::queueScriptCompileBatch(const std::vector<fs::path>& scriptPaths) {
-    for (const auto& scriptPath : scriptPaths) {
-        queueScriptCompile(scriptPath);
+    // Largest sources first: with more scripts than workers, the batch finishes when its
+    // longest compile does, so starting that one last leaves every other core idle while it
+    // runs. Managed (C#) builds stay behind the native ones, as one worker runs them alone.
+    std::vector<std::pair<uintmax_t, size_t>> order;
+    order.reserve(scriptPaths.size());
+    for (size_t i = 0; i < scriptPaths.size(); ++i) {
+        const std::string ext = scriptPaths[i].extension().string();
+        const bool managed = (ext == ".cs" || ext == ".csproj");
+        std::error_code sizeEc;
+        const uintmax_t size = managed ? 0 : fs::file_size(scriptPaths[i], sizeEc);
+        order.emplace_back(sizeEc ? 0 : size, i);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& entry : order) {
+        queueScriptCompile(scriptPaths[entry.second]);
     }
 
     if (!compileInProgress) {
@@ -10334,7 +10520,14 @@ void Engine::queueScriptCompileBatch(const std::vector<fs::path>& scriptPaths) {
 }
 
 namespace {
-    int compileMaxParallelJobs() {
+    // Peak resident size of one script compiler process. With the shared PCH a small script
+    // peaks near 450 MB and a large one near 650 MB; a worker that has to parse the headers
+    // itself (no PCH yet) reaches 700-950 MB. Budget for the PCH case plus some slack.
+    constexpr unsigned long long kScriptCompileJobMB = 768;
+    // Kept free for the editor itself while a batch runs.
+    constexpr unsigned long long kEditorHeadroomMB = 512;
+
+    int computeCompileParallelJobs() {
         unsigned hw = std::thread::hardware_concurrency();
         if (hw == 0) hw = 1u;
 
@@ -10343,9 +10536,8 @@ namespace {
         // threads, total stall at 2.
         unsigned jobs = (hw > 1u) ? (hw - 1u) : 1u;
 
-        // A single script TU pulls in the whole script API surface and can peak near a gigabyte in
-        // the compiler. Past roughly one worker per GB of RAM the extra parallelism is paid for in
-        // swap, which on a low-memory machine is far worse than compiling serially.
+        // Past roughly one worker per GB of RAM the extra parallelism is paid for in swap, which on
+        // a low-memory machine is far worse than compiling serially.
         const unsigned long long memMB = Modularity::HardwareProfile::SystemMemoryMB();
         if (memMB > 0) {
             const unsigned long long byMemory = memMB / 1024ull;
@@ -10353,7 +10545,35 @@ namespace {
                 std::min<unsigned long long>(jobs, byMemory > 0ull ? byMemory : 1ull));
         }
 
+        // Total RAM says nothing about the browser and IDE already holding most of it: size the
+        // batch to what is free now, or the compilers push the desktop into swap.
+        const unsigned long long availableMB = Modularity::HardwareProfile::AvailableMemoryMB();
+        if (availableMB > 0) {
+            const unsigned long long usable = availableMB > kEditorHeadroomMB ? availableMB - kEditorHeadroomMB : 0ull;
+            const unsigned long long byAvailable = usable / kScriptCompileJobMB;
+            jobs = static_cast<unsigned>(
+                std::min<unsigned long long>(jobs, byAvailable > 0ull ? byAvailable : 1ull));
+        }
+
+        // Cores other programs are using are not ours either. The 1-minute average trails our
+        // own previous batch, so it may take back at most half the machine.
+        const double load = Modularity::HardwareProfile::SystemLoadAverage();
+        if (load >= 0.0 && hw > 2u) {
+            const unsigned busy = static_cast<unsigned>(std::lround(load));
+            const unsigned idle = busy < hw ? hw - busy : 0u;
+            const unsigned floorJobs = std::max(1u, hw / 2u);
+            jobs = std::min(jobs, std::max(idle, floorJobs));
+        }
+
         return static_cast<int>(jobs > 0u ? jobs : 1u);
+    }
+
+    // Measured when a batch starts (nothing compiling) and held for the rest of it: once our
+    // own compilers are running, free memory and load describe them, not the machine.
+    int compileMaxParallelJobs(size_t runningWorkers) {
+        static int batchLimit = 0;
+        if (runningWorkers == 0 || batchLimit <= 0) batchLimit = computeCompileParallelJobs();
+        return batchLimit;
     }
 }
 
@@ -10366,7 +10586,7 @@ bool Engine::isScriptScanExcludedDir(const std::string& name, bool atScanRoot) {
 }
 
 void Engine::startQueuedCompileJobs() {
-    while (static_cast<int>(compileWorkers.size()) < compileMaxParallelJobs() &&
+    while (static_cast<int>(compileWorkers.size()) < compileMaxParallelJobs(compileWorkers.size()) &&
            !compileRequestQueue.empty()) {
         if (compileRequestQueue.front().managed && !compileWorkers.empty()) {
             break;
@@ -10690,6 +10910,14 @@ Engine::runScriptAutoCompileScan(ScriptAutoCompileScanRequest request) {
 
     result.checkedSourceTime = std::move(request.checkedSourceTime);
     result.binaryCache = std::move(request.binaryCache);
+    result.dependencyCache = std::move(request.dependencyCache);
+    for (auto it = result.dependencyCache.begin(); it != result.dependencyCache.end();) {
+        if (sources.find(it->first) == sources.end()) {
+            it = result.dependencyCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
     for (auto it = result.checkedSourceTime.begin(); it != result.checkedSourceTime.end();) {
         if (sources.find(it->first) == sources.end()) {
             it = result.checkedSourceTime.erase(it);
@@ -10717,6 +10945,56 @@ Engine::runScriptAutoCompileScan(ScriptAutoCompileScanRequest request) {
         fs::path binaryPath = request.outDir / relativeParent;
         binaryPath /= baseName + NativeScriptArtifactExtension();
         return binaryPath;
+    };
+
+    // Headers a script includes from the project (the compiler's .d lists every one) can
+    // change without the script itself changing. Engine and SDK headers are left to the
+    // toolchain stamp: the running editor was built against the old ones, so rebuilding
+    // scripts against edited engine headers would only make them unloadable here.
+    std::error_code projectRootEc;
+    fs::path projectRootAbs = fs::absolute(projectRoot, projectRootEc);
+    if (projectRootEc) projectRootAbs = projectRoot;
+    const std::string projectRootKey = projectRootAbs.lexically_normal().string();
+    auto isUnderProject = [&](const std::string& key) {
+        if (projectRootKey.empty() || key.size() <= projectRootKey.size()) return false;
+        if (key.compare(0, projectRootKey.size(), projectRootKey) != 0) return false;
+        const char next = key[projectRootKey.size()];
+        return next == '/' || next == '\\';
+    };
+    std::unordered_map<std::string, std::optional<fs::file_time_type>> headerTimeMemo;
+    auto newestProjectHeader = [&](const std::string& sourceKey, const fs::path& binaryPath)
+        -> std::optional<fs::file_time_type> {
+        fs::path depFile = binaryPath;
+        depFile.replace_extension(".d");
+        std::error_code depEc;
+        const fs::file_time_type depTime = fs::last_write_time(depFile, depEc);
+        if (depEc) {
+            result.dependencyCache.erase(sourceKey);
+            return std::nullopt;
+        }
+        auto cached = result.dependencyCache.find(sourceKey);
+        if (cached == result.dependencyCache.end() || cached->second.depFileTime != depTime) {
+            ScriptDependencyCacheEntry entry;
+            entry.depFileTime = depTime;
+            for (const fs::path& dep : ScriptCompiler::readDependencyList(depFile)) {
+                const std::string key = dep.lexically_normal().string();
+                if (key == sourceKey || !isUnderProject(key) || isUnderOutDir(key)) continue;
+                entry.projectHeaders.push_back(dep);
+            }
+            cached = result.dependencyCache.insert_or_assign(sourceKey, std::move(entry)).first;
+        }
+        std::optional<fs::file_time_type> newest;
+        for (const fs::path& header : cached->second.projectHeaders) {
+            const std::string key = header.string();
+            auto memo = headerTimeMemo.find(key);
+            if (memo == headerTimeMemo.end()) {
+                std::error_code timeEc;
+                const fs::file_time_type time = fs::last_write_time(header, timeEc);
+                memo = headerTimeMemo.emplace(key, timeEc ? std::nullopt : std::optional<fs::file_time_type>(time)).first;
+            }
+            if (memo->second && (!newest || *newest < *memo->second)) newest = memo->second;
+        }
+        return newest;
     };
 
     std::unordered_set<std::string> shadowedSources;
@@ -10815,12 +11093,19 @@ Engine::runScriptAutoCompileScan(ScriptAutoCompileScanRequest request) {
             }
         }
 
-        if (binaryUsable && sourceTime <= binaryTime) continue;
+        // The newest input this binary answers for: the source or a project header it includes.
+        fs::file_time_type inputTime = sourceTime;
+        if (binaryUsable) {
+            if (const auto headerTime = newestProjectHeader(sourceKey, binaryPath)) {
+                inputTime = std::max(inputTime, *headerTime);
+            }
+        }
+        if (binaryUsable && inputTime <= binaryTime) continue;
 
         auto it = request.lastAutoCompileTime.find(sourceKey);
-        if (it != request.lastAutoCompileTime.end() && sourceTime <= it->second) continue;
+        if (it != request.lastAutoCompileTime.end() && inputTime <= it->second) continue;
 
-        result.outdatedSources.push_back({std::move(sourcePath), sourceTime, false});
+        result.outdatedSources.push_back({std::move(sourcePath), inputTime, false});
     }
 
     if (request.scanManaged) {
@@ -10883,6 +11168,7 @@ void Engine::applyScriptAutoCompileScanResult(ScriptAutoCompileScanResult& resul
     scriptAutoCompileDiscoveredSources = std::move(result.discoveredSources);
     scriptAutoCompileCheckedSourceTime = std::move(result.checkedSourceTime);
     scriptAutoCompileBinaryCache = std::move(result.binaryCache);
+    scriptAutoCompileDependencyCache = std::move(result.dependencyCache);
 
     for (auto it = scriptLastAutoCompileTime.begin(); it != scriptLastAutoCompileTime.end();) {
         if (result.knownSources.find(it->first) == result.knownSources.end()) {
@@ -10930,6 +11216,46 @@ void Engine::applyScriptAutoCompileScanResult(ScriptAutoCompileScanResult& resul
         }
         queueAutoCompile(entry.path, entry.sourceTime);
     }
+
+#if !MODULARITY_RUNTIME_ONLY && !defined(__ANDROID__)
+    // Warm the toolchain once per scripts config, in the background and below the UI thread,
+    // so the first edit of the session does not also pay for the transpiler's tables and the
+    // shared precompiled header. Only projects with ModuCPP scripts use that PCH.
+    if (scriptBuildPrewarmJob.valid() &&
+        scriptBuildPrewarmJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        scriptBuildPrewarmJob.get();
+    }
+    if (scriptAutoCompileConfigValid && !scriptBuildPrewarmJob.valid()) {
+        std::string prewarmKey = scriptAutoCompileConfig.outDir.string() + "|" + scriptAutoCompileConfig.cppStandard;
+        for (const fs::path& dir : scriptAutoCompileConfig.includeDirs) prewarmKey += "|" + dir.string();
+        for (const std::string& def : scriptAutoCompileConfig.defines) prewarmKey += "|D" + def;
+        for (const std::string& flag : scriptAutoCompileConfig.extraCompileFlags) prewarmKey += "|F" + flag;
+        if (prewarmKey != scriptBuildPrewarmKey) {
+            const bool hasModuCppSource = std::any_of(
+                result.knownSources.begin(), result.knownSources.end(), [](const std::string& key) {
+                    std::string ext = fs::path(key).extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    return ext == ".moducpp" || ext == ".mko" || ext == ".modumako";
+                });
+            // The PCH build peaks near 850 MB. On a machine without that to spare, leave it to
+            // the first compile, which builds it inside its own worker slot instead of
+            // alongside it; this is retried on later scans in case memory frees up.
+            const unsigned long long availableMB = Modularity::HardwareProfile::AvailableMemoryMB();
+            const bool memoryForPrewarm = availableMB == 0 || availableMB >= 1536;
+            if (hasModuCppSource && memoryForPrewarm) {
+                scriptBuildPrewarmKey = std::move(prewarmKey);
+                scriptBuildPrewarmJob = std::async(std::launch::async, [config = scriptAutoCompileConfig]() {
+                    ScriptBackgroundBuildScope backgroundPriority;
+                    try {
+                        ScriptCompiler().prewarmProjectBuild(config);
+                    } catch (...) {
+                    }
+                });
+            }
+        }
+    }
+#endif
 
     if (!result.managedScanned) return;
 
@@ -11038,6 +11364,8 @@ void Engine::updateAutoCompileScripts() {
     scriptAutoCompileCheckedSourceTime.clear();
     request.binaryCache = std::move(scriptAutoCompileBinaryCache);
     scriptAutoCompileBinaryCache.clear();
+    request.dependencyCache = std::move(scriptAutoCompileDependencyCache);
+    scriptAutoCompileDependencyCache.clear();
     request.lastAutoCompileTime = scriptLastAutoCompileTime;
 
     if (hasManagedScripts) {
@@ -13688,7 +14016,7 @@ void Engine::updateAutoShot() {
         // MODU_AUTOSHOT_SELECT=<object id> selects it so the live Inspector draws its sections during the
         // delay frames; MODU_AUTOSHOT_BRUSH=<mode 0..5> also arms the terrain brush (Raise..Grass density).
         if (const char* selectId = std::getenv("MODU_AUTOSHOT_SELECT")) {
-            setPrimarySelection(std::atoi(selectId));
+            resetSelection(std::atoi(selectId));
         }
         if (const char* brushMode = std::getenv("MODU_AUTOSHOT_BRUSH")) {
             terrainBrushEnabled = true;
@@ -13711,6 +14039,13 @@ void Engine::updateAutoShot() {
         }
     }
 
+    // A long hitch after the scene reports ready (first-draw shader compiles, deferred asset loads)
+    // is still loading as far as a measurement is concerned: restart the settle window after it.
+    if (lastFrameWallMs > 250.0f) {
+        autoShotReadySince_ = now;
+        autoShotFrames_.clear();
+        return;
+    }
     autoShotFrames_.emplace_back(now, lastFrameWallMs);
     while (!autoShotFrames_.empty() && now - autoShotFrames_.front().first > 2.0) {
         autoShotFrames_.pop_front();
@@ -14105,10 +14440,9 @@ void Engine::beginDeferredSceneLoad(const std::string& sceneName) {
     traceProjectLoad("beginDeferredSceneLoad: enter");
 
     sceneObjects.clear();
-    clearSelection();
+    resetSelection();
     nextObjectId = 0;
-    undoStack.clear();
-    redoStack.clear();
+    clearSceneHistory();
 
     sceneLoadInProgress = true;
     sceneLoadProgress = 0.0f;
@@ -14173,6 +14507,31 @@ void Engine::beginDeferredSceneLoad(const std::string& sceneName) {
         }
     }
 
+    // Baked lighting is the largest read of a scene: start it now, beside the meshes. Only the
+    // variant an area shows first; the renderer reads the others when it needs them.
+    if (!usingVulkan() && sceneLoadSkyboxSettings.giBakedEnabled) {
+        std::vector<std::string> bakes;
+        for (const SceneObject& obj : sceneLoadObjects) {
+            if (!obj.hasBakeConfig || !obj.bakeConfig.enabled) continue;
+            const BakeConfigVariant* shown = nullptr;
+            for (const BakeConfigVariant& variant : obj.bakeConfig.variants) {
+                if (variant.conditionObjectId < 0) {
+                    if (!shown) shown = &variant;
+                    continue;
+                }
+                const auto condition = std::find_if(sceneLoadObjects.begin(), sceneLoadObjects.end(),
+                    [&](const SceneObject& other) { return other.id == variant.conditionObjectId; });
+                if (condition != sceneLoadObjects.end() && condition->enabled) {
+                    shown = &variant;
+                    break;
+                }
+            }
+            if (shown) bakes.push_back(shown->bakePath);
+        }
+        bakes.push_back(sceneLoadSkyboxSettings.giBakePath);
+        PreloadGIBakes(bakes);
+    }
+
     if (sceneLoadAssetIndices.empty()) {
         sceneLoadProgress = 1.0f;
         sceneLoadStatus = "Finalizing scene...";
@@ -14193,18 +14552,14 @@ void Engine::loadSceneObjectMesh(SceneObject& obj) {
             std::cerr << "Failed to load OBJ: " << err << std::endl;
         }
     } else if (obj.renderType == RenderType::Model) {
-        ModelSceneData sceneData;
         std::string err;
-        if (getModelLoader().loadModelScene(obj.meshPath, sceneData, err)) {
-            int sourceIndex = obj.meshSourceIndex;
-            if (sourceIndex < 0 || sourceIndex >= (int)sceneData.meshIndices.size()) {
-                sourceIndex = 0;
+        if (const auto* sceneData = getModelLoader().loadModelSceneCached(obj.meshPath, err)) {
+            const auto& indices = sceneData->meshIndices;
+            if (!indices.empty()) {
+                const int index = obj.meshSourceIndex;
+                obj.meshId = indices[index >= 0 && static_cast<size_t>(index) < indices.size() ? index : 0];
             }
-            if (!sceneData.meshIndices.empty() &&
-                sourceIndex >= 0 && sourceIndex < (int)sceneData.meshIndices.size()) {
-                obj.meshId = sceneData.meshIndices[sourceIndex];
-            }
-            ApplyModelRootTransform(obj, sceneData);
+            ApplyModelRootTransform(obj, *sceneData);
         } else {
             std::cerr << "Failed to load model from scene: " << err << std::endl;
             obj.meshId = -1;
@@ -14213,19 +14568,28 @@ void Engine::loadSceneObjectMesh(SceneObject& obj) {
 }
 
 void Engine::pollSceneLoad() {
-    if (!sceneLoadInProgress) return;
+    if (!sceneLoadInProgress) {
+        // The first frames took the bakes they show; anything still held was for an area that
+        // is switched off after all.
+        if (bakePreloadFrames > 0 && --bakePreloadFrames == 0) DropPreloadedGIBakes();
+        return;
+    }
 
     if (sceneLoadAssetIndices.empty()) {
         return;
     }
 
-#if defined(_WIN32)
-    constexpr size_t kAssetsPerFrame = 3;
-#else
-    constexpr size_t kAssetsPerFrame = 1;
-#endif
+    // Most objects reuse a mesh that is already loaded, which takes microseconds. A fixed count
+    // per frame spent the load drawing the launcher over a thousand times; a time slice keeps
+    // the progress bar moving just as well.
+    constexpr double kAssetSliceMs = 24.0;
+    const auto sliceStart = std::chrono::steady_clock::now();
+    const auto sliceLeft = [&]() {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - sliceStart).count() < kAssetSliceMs;
+    };
     size_t processed = 0;
-    while (sceneLoadAssetsDone < sceneLoadAssetIndices.size() && processed < kAssetsPerFrame) {
+    while (sceneLoadAssetsDone < sceneLoadAssetIndices.size() && (processed == 0 || sliceLeft())) {
         size_t objIndex = sceneLoadAssetIndices[sceneLoadAssetsDone];
         SceneObject& obj = sceneLoadObjects[objIndex];
         const auto __aT0 = std::chrono::steady_clock::now();
@@ -14280,9 +14644,8 @@ void Engine::finalizeDeferredSceneLoad() {
     if (!autoShot_.enabled)
 #endif
     projectManager.currentProject.saveProjectFile();
-    clearSelection();
+    resetSelection();
 
-    recordState("sceneLoaded");
     addConsoleMessage("Loaded scene: " + sceneLoadSceneName, ConsoleMessageType::Success);
     applySceneSkyboxSettings(sceneLoadSkyboxSettings);
     applySceneTimeOfDay(sceneLoadTimeOfDay >= 0.0f ? sceneLoadTimeOfDay : 0.5f);
@@ -14300,6 +14663,7 @@ void Engine::finalizeDeferredSceneLoad() {
     }
 
     sceneLoadInProgress = false;
+    bakePreloadFrames = 30;
     sceneLoadProgress = 1.0f;
     sceneLoadStatus.clear();
     sceneLoadAssetIndices.clear();
@@ -14370,11 +14734,13 @@ void Engine::finishProjectLoad(ProjectLoadResult& result) {
         return;
     }
 
+    if (projectManager.currentProject.isLoaded) releaseProjectResources();
     projectManager.currentProject = std::move(result.project);
     const ProjectConsoleSettings& consoleSettings = projectManager.currentProject.consoleSettings;
     consolePanelExpanded = consoleSettings.alwaysOpenOnLaunch;
     showConsole = consoleSettings.mode == ProjectConsoleMode::DockedMiniButton ||
                   consoleSettings.alwaysOpenOnLaunch;
+    resetWorldStreaming();
     if (physics) physics->shutdown();
     physics = CreatePhysicsBackend(projectManager.currentProject.physicsSettings.backend);
     if (physics) physics->setProjectSettings(projectManager.currentProject.physicsSettings);
@@ -14482,6 +14848,7 @@ void Engine::finishProjectLoad(ProjectLoadResult& result) {
     scriptLastAutoCompileTime.clear();
     scriptAutoCompileCheckedSourceTime.clear();
     scriptAutoCompileBinaryCache.clear();
+    scriptAutoCompileDependencyCache.clear();
     scriptAutoCompileDiscoveredSources.clear();
     ++scriptAutoCompileScanGeneration;
     scriptAutoCompileConfigValid = false;
@@ -14672,7 +15039,7 @@ void Engine::applyAutoStartMode() {
     isPlaying = true;
     specMode = false;
     testMode = false;
-    clearSelection();
+    resetSelection();
     // Not captured yet: updateRuntimeMouseCapture grabs it once something steers with the
     // mouse, so a game that never does (menus, 2D) keeps its pointer from the start.
     gameViewCursorLocked = false;
@@ -16542,32 +16909,100 @@ void Engine::startExportBuild(const fs::path& outputDir, bool runAfter) {
 
                 if (!nativeSourcesToCompile.empty()) {
                     setStatus(0.84f, "Compiling native scripts...");
-                    for (const fs::path& resolvedSource : nativeSourcesToCompile) {
-                        if (exportCancelRequested.load()) {
-                            result.message = "Export cancelled.";
-                            result.success = false;
-                            return result;
-                        }
+                    // Independent translation units: build several at once, like the editor's
+                    // compile workers, instead of one after another.
+                    struct NativeScriptBuild {
+                        bool attempted = false;
+                        bool ok = false;
+                        std::string message;
+                        std::string log;
+                        fs::path binaryPath;
+                    };
+                    std::vector<NativeScriptBuild> builds(nativeSourcesToCompile.size());
+                    std::atomic<size_t> nextBuild{0};
+                    std::atomic<bool> buildFailed{false};
+                    auto buildWorker = [&]() {
+                        for (;;) {
+                            if (buildFailed.load() || exportCancelRequested.load()) return;
+                            const size_t index = nextBuild.fetch_add(1);
+                            if (index >= nativeSourcesToCompile.size()) return;
+                            const fs::path& resolvedSource = nativeSourcesToCompile[index];
+                            NativeScriptBuild& build = builds[index];
+                            build.attempted = true;
 
-                        ScriptBuildCommands commands;
-                        std::string buildError;
-                        if (!scriptCompiler.makeCommands(scriptConfig, resolvedSource, commands, buildError)) {
-                            result.message = "Failed to prepare native script build for '" +
-                                             resolvedSource.filename().string() + "': " + buildError;
-                            return result;
+                            ScriptBuildCommands commands;
+                            std::string buildError;
+                            if (!scriptCompiler.makeCommands(scriptConfig, resolvedSource, commands, buildError)) {
+                                build.message = "Failed to prepare native script build for '" +
+                                                resolvedSource.filename().string() + "': " + buildError;
+                                buildFailed.store(true);
+                                return;
+                            }
+                            ScriptCompileOutput compileOutput;
+                            const bool compiled = scriptCompiler.compile(commands, compileOutput, buildError);
+                            build.log = compileOutput.compileLog + compileOutput.linkLog;
+                            if (!compiled) {
+                                build.message = "Failed to compile native script '" +
+                                                resolvedSource.filename().string() + "': " + buildError;
+                                buildFailed.store(true);
+                                return;
+                            }
+                            // A relinked module lands in .staging, which the copy below skips:
+                            // move it over the binary the export ships, as the editor does.
+                            if (!compileOutput.producedBinaryPath.empty() &&
+                                compileOutput.producedBinaryPath != commands.binaryPath) {
+                                std::error_code stageEc;
+                                fs::create_directories(commands.binaryPath.parent_path(), stageEc);
+                                stageEc.clear();
+                                fs::remove(commands.binaryPath, stageEc);
+                                stageEc.clear();
+                                fs::rename(compileOutput.producedBinaryPath, commands.binaryPath, stageEc);
+                                if (stageEc) {
+                                    stageEc.clear();
+                                    fs::copy_file(compileOutput.producedBinaryPath, commands.binaryPath,
+                                                  fs::copy_options::overwrite_existing, stageEc);
+                                    if (!stageEc) {
+                                        std::error_code removeEc;
+                                        fs::remove(compileOutput.producedBinaryPath, removeEc);
+                                    }
+                                }
+                                if (stageEc) {
+                                    build.message = "Failed to finalize linked script binary: " +
+                                                    commands.binaryPath.string();
+                                    buildFailed.store(true);
+                                    return;
+                                }
+                            }
+                            build.binaryPath = commands.binaryPath;
+                            build.ok = true;
                         }
+                    };
+                    const size_t buildThreads = std::min<size_t>(
+                        nativeSourcesToCompile.size(), static_cast<size_t>(computeCompileParallelJobs()));
+                    std::vector<std::thread> buildPool;
+                    for (size_t t = 1; t < buildThreads; ++t) buildPool.emplace_back(buildWorker);
+                    buildWorker();
+                    for (std::thread& thread : buildPool) thread.join();
 
-                        appendLog("Compiling native script: " + resolvedSource.string());
-                        ScriptCompileOutput compileOutput;
-                        if (!scriptCompiler.compile(commands, compileOutput, buildError)) {
-                            if (!compileOutput.compileLog.empty()) appendLog(compileOutput.compileLog);
-                            if (!compileOutput.linkLog.empty()) appendLog(compileOutput.linkLog);
-                            result.message = "Failed to compile native script '" +
-                                             resolvedSource.filename().string() + "': " + buildError;
+                    for (size_t index = 0; index < builds.size(); ++index) {
+                        const NativeScriptBuild& build = builds[index];
+                        if (!build.attempted) continue;
+                        appendLog("Compiling native script: " + nativeSourcesToCompile[index].string());
+                        if (!build.log.empty()) appendLog(build.log);
+                        if (build.ok) {
+                            result.compiledScripts.emplace_back(nativeSourcesToCompile[index], build.binaryPath);
+                        }
+                    }
+                    for (const NativeScriptBuild& build : builds) {
+                        if (build.attempted && !build.ok) {
+                            result.message = build.message;
                             return result;
                         }
-                        if (!compileOutput.compileLog.empty()) appendLog(compileOutput.compileLog);
-                        if (!compileOutput.linkLog.empty()) appendLog(compileOutput.linkLog);
+                    }
+                    if (exportCancelRequested.load()) {
+                        result.message = "Export cancelled.";
+                        result.success = false;
+                        return result;
                     }
                 }
             } else if (!assignedNativeScriptSources.empty()) {
@@ -17051,6 +17486,12 @@ void Engine::pollExportBuild() {
     if (state != std::future_status::ready) return;
 
     ExportJobResult result = exportJob.future.get();
+    // Scripts the export (re)built: their binaries changed under the editor, so record them
+    // as current or the next change scan would take them for stale builds.
+    for (const auto& compiled : result.compiledScripts) {
+        recordScriptHistoryEntry(compiled.first, compiled.second);
+    }
+    if (!result.compiledScripts.empty()) flushScriptHistory();
     {
         std::lock_guard<std::mutex> lock(exportMutex);
         exportJob.done = true;
@@ -17586,6 +18027,7 @@ void Engine::createNewProject(const char* name, const char* location) try {
             }
         }
 
+        if (projectManager.currentProject.isLoaded) releaseProjectResources();
         projectManager.currentProject = newProject;
         projectManager.addToRecentProjects(name,
                                           (newProject.projectPath / "project.modu").string());
@@ -17604,7 +18046,7 @@ void Engine::createNewProject(const char* name, const char* location) try {
         }
 
         sceneObjects.clear();
-        clearSelection();
+        resetSelection();
         nextObjectId = 0;
 
         if (projectManager.newProjectTemplatePath.empty()) {
@@ -17636,6 +18078,7 @@ void Engine::createNewProject(const char* name, const char* location) try {
         scriptLastAutoCompileTime.clear();
         scriptAutoCompileCheckedSourceTime.clear();
         scriptAutoCompileBinaryCache.clear();
+        scriptAutoCompileDependencyCache.clear();
         scriptAutoCompileDiscoveredSources.clear();
         ++scriptAutoCompileScanGeneration;
         scriptAutoCompileConfigValid = false;
@@ -17699,10 +18142,9 @@ void Engine::createNewProject(const char* name, const char* location) try {
 #pragma region Scene Management
 void Engine::loadRecentScenes() {
     sceneObjects.clear();
-    clearSelection();
+    resetSelection();
     nextObjectId = 0;
-    undoStack.clear();
-    redoStack.clear();
+    clearSceneHistory();
 
     fs::path scenePath = projectManager.currentProject.getSceneFilePath(projectManager.currentProject.currentSceneName);
     if (fs::exists(scenePath)) {
@@ -17712,7 +18154,6 @@ void Engine::loadRecentScenes() {
         addConsoleMessage("Default scene not found, starting with a new scene.", ConsoleMessageType::Info);
         createPipelineDefaultSceneObjects();
         initializeNewSceneSerializationState(projectManager.currentProject.getSceneFilePath(projectManager.currentProject.currentSceneName));
-        recordState("sceneLoaded");
     }
 
     fs::path contentRoot = projectManager.currentProject.usesNewLayout
@@ -18100,8 +18541,7 @@ void Engine::performLoadScene(const std::string& sceneName) {
             msL(__lsAfterPS, __lsAfterSkel),
             msL(__lsTotal, __lsAfterSkel),
             sceneName.c_str());
-        undoStack.clear();
-        redoStack.clear();
+        clearSceneHistory();
         {
             const fs::path tintPath = fs::path(scenePath.string() + ".editor");
             if (std::ifstream tin(tintPath); tin.good()) {
@@ -18134,8 +18574,7 @@ void Engine::performLoadScene(const std::string& sceneName) {
 #endif
         projectManager.currentProject.hasUnsavedChanges = false;
         projectManager.currentProject.saveProjectFile();
-        clearSelection();
-        recordState("sceneLoaded");
+        resetSelection();
         addConsoleMessage("Loaded scene: " + sceneName, ConsoleMessageType::Success);
         applySceneSkyboxSettings(loadedSkyboxSettings);
         applySceneTimeOfDay(loadedTimeOfDay >= 0.0f ? loadedTimeOfDay : 0.5f);
@@ -18165,10 +18604,9 @@ void Engine::performCreateNewScene(const std::string& sceneName) {
 
     sceneObjects.clear();
     markRuntimeScriptBindingsDirty();
-    clearSelection();
+    resetSelection();
     nextObjectId = 0;
-    undoStack.clear();
-    redoStack.clear();
+    clearSceneHistory();
 
     projectManager.currentProject.currentSceneName = sceneName;
 #if !MODULARITY_RUNTIME_ONLY
@@ -18181,7 +18619,6 @@ void Engine::performCreateNewScene(const std::string& sceneName) {
     createPipelineDefaultSceneObjects();
     initializeNewSceneSerializationState(projectManager.currentProject.getSceneFilePath(sceneName));
     saveCurrentScene(false);
-    recordState("newScene");
 
     addConsoleMessage("Created new scene: " + sceneName, ConsoleMessageType::Success);
 }
@@ -18200,13 +18637,86 @@ void Engine::createNewScene(const std::string& sceneName) {
     performCreateNewScene(sceneName);
 }
 
-void Engine::performCloseProject() {
-    projectManager.currentProject = Project();
-    sceneObjects.clear();
-    clearSelection();
+void Engine::releaseProjectResources() {
+    const auto started = std::chrono::steady_clock::now();
+    const size_t meshes = g_objLoader.getMeshCount() + getModelLoader().getMeshCount();
+    const size_t textures = renderer.getTextureCacheUsageBytes();
+    const size_t objects = sceneObjects.size();
+    const size_t history = sceneHistory.size();
+
+    if (editorWindow && !usingVulkan()) glfwMakeContextCurrent(editorWindow);
+    resetWorldStreaming();
+    clearVideoPlayers();
+    videoAssetPreviewPlayer.reset();
+    videoAssetPreviewPath.clear();
+    audio.stopPreview();
+    audio.onPlayStop();
+    if (physics && physics->isReady()) physics->shutdown();
+    isPlaying = specMode = testMode = false;
+    resetScriptRuntimeStateForReload(false);
     scriptEditorWindows.clear();
     scriptEditorWindowsDirty = true;
-    resetBuildSettings();
+    runtimeScriptBindings.clear();
+    runtimeAnimationClipCache.clear();
+    worldVegetationKinds.clear();
+    aiPathGrid = {};
+    aiAgentRuntimeStates.clear();
+    aiPathLastSourceHash = 0;
+    aiPreviewAgentId = aiPreviewTargetId = -1;
+    playerControllerRuntimeStates.clear();
+    activePlayerId = -1;
+    assemblageRuntime.clear();
+#if !MODULARITY_RUNTIME_ONLY
+    resetModuNetSceneSync();
+    clearFileBrowserPreviews();
+#endif
+
+    // Mesh IDs are loader indices. No undo, clipboard or temporary scene may
+    // carry them into the next project, where those indices are reused.
+    clearSceneHistory();
+    playModeSnapshot = {};
+    moduObjEditReturnScene = {};
+    moduObjEditMode = moduObjEditDirty = moduObjEditReturnValid = false;
+    std::vector<SceneObject>().swap(objectClipboard);
+    std::vector<SceneObject>().swap(sceneLoadObjects);
+    sceneLoadAssetIndices.clear();
+    sceneLoadInProgress = false;
+    std::vector<SceneObject>().swap(sceneObjects);
+    resetSelection();
+    nextObjectId = 0;
+    sceneObjectIndexById.clear();
+    sceneObjectIndexData = nullptr;
+    sceneObjectIndexCount = 0;
+    hierarchyTopoValid = false;
+    gizmoDragActive = false;
+    gizmoDragObjectId = -1;
+    gizmoDragStartTransforms.clear();
+    gizmoDragLastAppliedTransforms.clear();
+    meshEditMode = meshEditLoaded = meshEditDirty = false;
+    meshEditAutoObjectId = -1;
+    meshEditAsset = {};
+    meshEditPath.clear();
+    meshEditSelectedVertices.clear();
+    meshEditSelectedEdges.clear();
+    meshEditSelectedFaces.clear();
+
+    ReleaseCanvasContexts(uiCanvas3DContexts, uiFontContexts, usingVulkan());
+    uiKeyboardCanvasId = -1;
+    if (rendererInitialized) renderer.releaseProjectResources();
+    if (vulkanRendererInitialized && vulkanRenderer) vulkanRenderer->releaseProjectResources();
+    g_objLoader.clear();
+    getModelLoader().clear();
+#if defined(__linux__) && defined(__GLIBC__)
+    // Release free arena pages before a second project starts allocating its assets.
+    malloc_trim(0);
+#endif
+    std::fprintf(stderr, "[ProjectUnload] %zu objects, %zu history entries, %zu meshes, "
+                 "%zu MiB cached textures; %.1f ms\n", objects, history, meshes, textures >> 20,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+}
+
+void Engine::performCloseProject() {
+    projectClosePending = true;
     showBuildSettings = false;
     playerMode = false;
     autoStartRequested = false;
@@ -18215,7 +18725,6 @@ void Engine::performCloseProject() {
     showLegacySceneLayoutDialog = false;
     legacySceneLayoutDialogOpened = false;
     resetPendingSceneSaveRequest();
-    initializeNewSceneSerializationState();
 }
 #pragma endregion
 
@@ -18232,7 +18741,7 @@ void Engine::addObject(ObjectType type, const std::string& baseName) {
     obj.localInitialized = true;
     sceneObjects.push_back(obj);
     markRuntimeScriptBindingsDirty();
-    setPrimarySelection(id);
+    resetSelection(id);
     if (projectManager.currentProject.isLoaded) {
         projectManager.currentProject.hasUnsavedChanges = true;
     }
@@ -18300,6 +18809,9 @@ void Engine::duplicateSelected() {
         newObj.videoPlayer = it->videoPlayer;
         newObj.hasReverbZone = it->hasReverbZone;
         newObj.reverbZone = it->reverbZone;
+        newObj.hasBakeConfig = it->hasBakeConfig;
+        newObj.bakeConfig = it->bakeConfig;
+        for (BakeConfigVariant& variant : newObj.bakeConfig.variants) variant.bakePath.clear();
         newObj.hasInstancer = it->hasInstancer;
         newObj.instancer = it->instancer;   // shares the copy-on-write instance list
         newObj.hasTerrain = it->hasTerrain;
@@ -18340,7 +18852,7 @@ void Engine::duplicateSelected() {
 
         sceneObjects.push_back(newObj);
         markRuntimeScriptBindingsDirty();
-        setPrimarySelection(id);
+        resetSelection(id);
         if (projectManager.currentProject.isLoaded) {
             projectManager.currentProject.hasUnsavedChanges = true;
         }
@@ -18357,16 +18869,23 @@ void Engine::copySelected() {
         return;
     }
 
+    // parentId is authoritative even when a loaded object's child list is incomplete.
+    std::unordered_map<int, std::vector<int>> children;
+    for (const auto& obj : sceneObjects) {
+        if (obj.parentId >= 0) children[obj.parentId].push_back(obj.id);
+    }
     std::unordered_set<int> idSet(ids.begin(), ids.end());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        auto it = children.find(ids[i]);
+        if (it == children.end()) continue;
+        for (int child : it->second) {
+            if (idSet.insert(child).second) ids.push_back(child);
+        }
+    }
     objectClipboard.clear();
     objectClipboard.reserve(idSet.size());
     for (const auto& obj : sceneObjects) {
-        if (idSet.count(obj.id) == 0) continue;
-        SceneObject copy = obj;
-        copy.childIds.erase(std::remove_if(copy.childIds.begin(), copy.childIds.end(),
-                          [&idSet](int id) { return idSet.count(id) == 0; }),
-                          copy.childIds.end());
-        objectClipboard.push_back(std::move(copy));
+        if (idSet.count(obj.id)) objectClipboard.push_back(obj);
     }
 
     addConsoleMessage("Copied " + std::to_string(objectClipboard.size()) + " object(s).", ConsoleMessageType::Info);
@@ -18383,69 +18902,61 @@ void Engine::pasteClipboard() {
     idMap.reserve(objectClipboard.size());
     std::vector<int> newIds;
     newIds.reserve(objectClipboard.size());
-    std::vector<int> oldParents;
-    oldParents.reserve(objectClipboard.size());
+    for (const auto& tpl : objectClipboard) idMap.emplace(tpl.id, nextObjectId++);
 
+    std::vector<int> pastedRoots;
     for (const auto& tpl : objectClipboard) {
         SceneObject copy = tpl;
-        const int oldId = copy.id;
-        const int newId = nextObjectId++;
-        idMap[oldId] = newId;
-        oldParents.push_back(copy.parentId);
+        copy.id = idMap.at(tpl.id);
+        copy.position.x += 1.0f;
+        auto parent = idMap.find(tpl.parentId);
+        if (parent == idMap.end()) {
+            copy.name += " (Copy)";
+            pastedRoots.push_back(copy.id);
+            copy.localInitialized = false;
+        } else {
+            copy.parentId = parent->second;
+        }
 
-        copy.id = newId;
-        copy.name += " (Copy)";
-        copy.position = tpl.position + glm::vec3(1.0f, 0.0f, 0.0f);
-        copy.parentId = -1;
         copy.childIds.clear();
-        copy.localPosition = copy.position;
-        copy.localRotation = NormalizeEulerDegrees(copy.rotation);
-        copy.localScale = copy.scale;
-        copy.localInitialized = true;
+        for (int child : tpl.childIds) {
+            auto mapped = idMap.find(child);
+            if (mapped != idMap.end()) copy.childIds.push_back(mapped->second);
+        }
+        auto remap = [&](int& id) {
+            auto mapped = idMap.find(id);
+            if (mapped != idMap.end()) id = mapped->second;
+        };
+        remap(copy.ui.linkedObjectId);
+        remap(copy.videoPlayer.outputAudioSourceObjectId);
+        for (auto& prototype : copy.instancer.prototypes) {
+            remap(prototype.sourceObjectId);
+            remap(prototype.lodSourceObjectId);
+        }
+        ModuObj::RemapScriptObjectRefs(copy, idMap);
+        if (copy.hasTerrain) {
+            copy.terrain.dataPath.clear();
+            copy.terrain.savedHeightRevision = 0;
+            copy.terrain.savedSplatRevision = 0;
+        }
         if (copy.hasRig25DNode) {
             copy.rig25DNode.nodeId = AllocateNextRig25DNodeId(sceneObjects);
             copy.rig25DNode.nodeName = copy.name;
         }
-
+        newIds.push_back(copy.id);
         sceneObjects.push_back(std::move(copy));
-        newIds.push_back(newId);
     }
 
-    for (size_t i = 0; i < newIds.size(); ++i) {
-        SceneObject* newObj = findObjectById(newIds[i]);
-        if (!newObj) continue;
-
-        auto linkedUi = idMap.find(newObj->ui.linkedObjectId);
-        if (linkedUi != idMap.end()) newObj->ui.linkedObjectId = linkedUi->second;
-        const int oldParentId = oldParents[i];
-        int resolvedParent = -1;
-        auto mapped = idMap.find(oldParentId);
-        if (mapped != idMap.end()) {
-            resolvedParent = mapped->second;
-        } else if (findObjectById(oldParentId) != nullptr) {
-            resolvedParent = oldParentId;
+    // All parents now exist, including parents stored after their children.
+    for (int id : newIds) {
+        SceneObject* obj = findObjectById(id);
+        if (SceneObject* parent = findObjectById(obj->parentId)) {
+            auto& children = parent->childIds;
+            if (std::find(children.begin(), children.end(), id) == children.end()) children.push_back(id);
+        } else {
+            obj->parentId = -1;
         }
-        newObj->parentId = resolvedParent;
-
-        if (resolvedParent != -1) {
-            if (SceneObject* parent = findObjectById(resolvedParent)) {
-                if (std::find(parent->childIds.begin(), parent->childIds.end(), newObj->id) == parent->childIds.end()) {
-                    parent->childIds.push_back(newObj->id);
-                }
-            }
-        }
-
-        glm::vec3 parentPos(0.0f);
-        glm::quat parentRot(1.0f, 0.0f, 0.0f, 0.0f);
-        glm::vec3 parentScale(1.0f);
-        if (newObj->parentId != -1) {
-            if (SceneObject* parent = findObjectById(newObj->parentId)) {
-                parentPos = parent->position;
-                parentRot = QuatFromEulerXYZ(parent->rotation);
-                parentScale = parent->scale;
-            }
-        }
-        updateLocalFromWorld(*newObj, parentPos, parentRot, parentScale);
+        if (!obj->localInitialized) syncLocalTransform(*obj);
     }
 
     {
@@ -18464,18 +18975,18 @@ void Engine::pasteClipboard() {
     if (projectManager.currentProject.isLoaded) {
         projectManager.currentProject.hasUnsavedChanges = true;
     }
-    selectedObjectIds = newIds;
+    selectedObjectIds = std::move(pastedRoots);
     selectedObjectId = selectedObjectIds.empty() ? -1 : selectedObjectIds.back();
+    hierarchyRangeAnchorId = selectedObjectId;
     addConsoleMessage("Pasted " + std::to_string(newIds.size()) + " object(s).", ConsoleMessageType::Success);
 }
 
 void Engine::selectAllObjects() {
-    selectedObjectIds.clear();
-    selectedObjectIds.reserve(sceneObjects.size());
-    for (const auto& obj : sceneObjects) {
-        selectedObjectIds.push_back(obj.id);
-    }
-    selectedObjectId = selectedObjectIds.empty() ? -1 : selectedObjectIds.back();
+    std::vector<int> ids;
+    ids.reserve(sceneObjects.size());
+    for (const auto& obj : sceneObjects) ids.push_back(obj.id);
+    const int primary = ids.empty() ? -1 : ids.back();
+    commitSelection(std::move(ids), primary, primary);
 }
 
 void Engine::deleteSelected() {
@@ -18538,15 +19049,68 @@ void Engine::deleteSelected() {
         }
         updateHierarchyWorldTransforms();
         logToConsole("Deleted object");
-        clearSelection();
+        resetSelection();
         if (projectManager.currentProject.isLoaded) {
             projectManager.currentProject.hasUnsavedChanges = true;
         }
     }
 }
 
-void Engine::setParent(int childId, int parentId, int beforeSiblingId) {
+void Engine::selectHierarchyRange(int firstId, int lastId) {
+    auto first = std::find(hierarchyVisibleOrder.begin(), hierarchyVisibleOrder.end(), firstId);
+    auto last = std::find(hierarchyVisibleOrder.begin(), hierarchyVisibleOrder.end(), lastId);
+    if (first == hierarchyVisibleOrder.end() || last == hierarchyVisibleOrder.end()) {
+        setPrimarySelection(lastId, true);
+        return;
+    }
+    if (first > last) std::swap(first, last);
+    auto ids = selectedObjectIds;
+    std::unordered_set<int> selected(selectedObjectIds.begin(), selectedObjectIds.end());
+    for (auto it = first; it != last + 1; ++it) {
+        if (selected.insert(*it).second) ids.push_back(*it);
+    }
+    commitSelection(std::move(ids), lastId, firstId);
+}
+
+void Engine::dropHierarchyObjects(int draggedId, int parentId, int beforeSiblingId) {
+    refreshSceneObjectIndexCache();
+    if (std::find(selectedObjectIds.begin(), selectedObjectIds.end(), draggedId) == selectedObjectIds.end()) {
+        setParent(draggedId, parentId, beforeSiblingId);
+        return;
+    }
+
+    // Validate the entire drop before moving anything. Descendants travel with their roots.
+    std::unordered_set<int> selected(selectedObjectIds.begin(), selectedObjectIds.end());
+    std::unordered_set<int> visited;
+    for (int id = parentId; id != -1;) {
+        if (selected.count(id) || !visited.insert(id).second) return;
+        const auto* parent = findObjectById(id);
+        if (!parent) return;
+        id = parent->parentId;
+    }
+    std::vector<int> roots;
+    std::unordered_set<int> pending = selected;
+    auto collect = [&](int id) {
+        if (!pending.erase(id)) return;
+        const auto* obj = findObjectById(id);
+        if (!obj) return;
+        visited.clear();
+        while (obj->parentId != -1) {
+            if (selected.count(obj->parentId) || !visited.insert(obj->parentId).second) return;
+            obj = findObjectById(obj->parentId);
+            if (!obj) break;
+        }
+        roots.push_back(id);
+    };
+    // Keep visual order, including when the range was selected upwards.
+    for (int id : hierarchyVisibleOrder) collect(id);
+    for (int id : selectedObjectIds) collect(id);
+    if (roots.empty() || selected.count(beforeSiblingId)) return;
     recordState("reparent");
+    for (int id : roots) setParent(id, parentId, beforeSiblingId, false);
+}
+
+void Engine::setParent(int childId, int parentId, int beforeSiblingId, bool recordUndo) {
     auto childIt = std::find_if(sceneObjects.begin(), sceneObjects.end(),
         [childId](const SceneObject& obj) { return obj.id == childId; });
 
@@ -18571,6 +19135,7 @@ void Engine::setParent(int childId, int parentId, int beforeSiblingId) {
         }
     }
 
+    if (recordUndo) recordState("reparent");
     const int oldParentId = childIt->parentId;
 
     if (oldParentId != -1) {
@@ -20829,7 +21394,7 @@ bool Engine::deleteSceneObjectFromScript(int objectId) {
             [&toDelete](int id) { return toDelete.count(id) > 0; }), obj.childIds.end());
     }
     if (toDelete.count(selectedObjectId) > 0) {
-        clearSelection();
+        resetSelection();
     }
     updateHierarchyWorldTransforms();
     if (projectManager.currentProject.isLoaded) {
@@ -21515,6 +22080,7 @@ void Engine::reloadScriptDomain(bool clearCompiledScripts) {
     scriptLastAutoCompileTime.clear();
     scriptAutoCompileCheckedSourceTime.clear();
     scriptAutoCompileBinaryCache.clear();
+    scriptAutoCompileDependencyCache.clear();
     scriptAutoCompileDiscoveredSources.clear();
     scriptBinaryResolveCache.clear();
     scriptBuildConfigCache.clear();
@@ -21619,7 +22185,7 @@ void Engine::compileScriptFile(const fs::path& scriptPath) {
         return;
     }
 
-    if (static_cast<int>(compileWorkers.size()) >= compileMaxParallelJobs()) {
+    if (static_cast<int>(compileWorkers.size()) >= compileMaxParallelJobs(compileWorkers.size())) {
         compileUiToast = false;
         compilePopupOpened = false;
         showCompilePopup = true;
@@ -24353,9 +24919,29 @@ void Engine::exportEditorThemeLayout() {
     addConsoleMessage("Exported UI layout to: " + layoutPath.string(), ConsoleMessageType::Success);
 }
 
+// Outside the editor guard because the inspector panels compile into the player too.
+void Engine::requestGIBakeArea(int configId, int variant) {
+    const SceneObject* config = findObjectById(configId);
+    if (!config || !config->hasBakeConfig) return;
+    for (int i = 0; i < static_cast<int>(config->bakeConfig.variants.size()); ++i) {
+        if (variant >= 0 && variant != i) continue;
+        giBakeQueue.push_back({configId, i});
+        ++giBakeQueueTotal;
+    }
+}
+
+void Engine::requestGIBakeAllAreas() {
+    std::vector<int> ids;
+    for (const SceneObject& obj : sceneObjects) {
+        if (obj.hasBakeConfig && obj.bakeConfig.enabled) ids.push_back(obj.id);
+    }
+    for (int id : ids) requestGIBakeArea(id);
+}
+
 #if !MODULARITY_RUNTIME_ONLY
 void Engine::updateGIBake() {
-    static const bool bakeOnLoad = std::getenv("MODU_GI_BAKE_ON_LOAD") != nullptr;
+    // MODU_GI_BAKE_ON_LOAD=areas bakes every Bake Config area instead of the scene.
+    static const char* bakeOnLoad = std::getenv("MODU_GI_BAKE_ON_LOAD");
     static const bool exitAfterBake = std::getenv("MODU_GI_EXIT_AFTER_BAKE") != nullptr;
     static int loadedFrames = 0;
     static bool autoRequested = false;
@@ -24363,60 +24949,383 @@ void Engine::updateGIBake() {
         !sceneLoadInProgress && !sceneObjects.empty()) {
         // A few frames in, so meshes and textures the first frames load are resident.
         if (++loadedFrames > 30) {
-            renderer.requestGIBake();
+            if (std::string(bakeOnLoad) == "areas") requestGIBakeAllAreas();
+            else renderer.requestGIBake();
             autoRequested = true;
+            if (exitAfterBake && giBakeQueue.empty() && !renderer.giBakeRequested) {
+                std::cerr << "[GIBake] the scene has no Bake Config areas\n";
+                glfwSetWindowShouldClose(editorWindow, GLFW_TRUE);
+            }
         }
     }
-    if (!renderer.giBakeRequested) return;
-    renderer.giBakeRequested = false;
+    if (renderer.giBakeRequested) {
+        renderer.giBakeRequested = false;
+        giBakeQueue.push_back({});
+        ++giBakeQueueTotal;
+    }
+    if (giBakeQueue.empty()) {
+        giBakeQueueTotal = 0;
+        return;
+    }
 
-    auto finish = [&](const std::string& message, bool success) {
-        renderer.giBakeStatusText = message;
-        std::cerr << "[GIBake] " << message << "\n";
-        addConsoleMessage("GI bake: " + message, success ? ConsoleMessageType::Success : ConsoleMessageType::Error);
-        if (exitAfterBake && autoRequested) {
-            if (success) saveCurrentScene(false);
-            glfwSetWindowShouldClose(editorWindow, GLFW_TRUE);
-        }
+    // One more editor frame first: it becomes the backdrop of the progress window.
+    if (!usingVulkan() && !giBakeOverlay.captured) return;
+
+    const GIBakeJob job = giBakeQueue.front();
+    giBakeQueue.erase(giBakeQueue.begin());
+    std::string message;
+    const bool success = runGIBakeJob(job, message);
+    if (giBakeQueue.empty()) giBakeOverlay.captured = false;
+    renderer.giBakeStatusText = message;
+    std::cerr << "[GIBake] " << message << "\n";
+    addConsoleMessage("GI bake: " + message, success ? ConsoleMessageType::Success : ConsoleMessageType::Error);
+    if (exitAfterBake && autoRequested && giBakeQueue.empty()) {
+        if (success) saveCurrentScene(false);
+        glfwSetWindowShouldClose(editorWindow, GLFW_TRUE);
+    }
+}
+
+// Called with the finished editor frame still in the back buffer.
+void Engine::captureGIBakeBackground(int width, int height) {
+    GIBakeOverlay& overlay = giBakeOverlay;
+    overlay.captured = true;
+    overlay.width = overlay.height = 0;
+    if (width <= 0 || height <= 0) return;   // minimised: plain backdrop
+    GLint previousTexture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+    if (!overlay.background) glGenTextures(1, &overlay.background);
+    glBindTexture(GL_TEXTURE_2D, overlay.background);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 0, 0, width, height, 0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
+    overlay.width = width;
+    overlay.height = height;
+}
+
+void Engine::beginGIBakeOverlay() {
+    GIBakeOverlay& overlay = giBakeOverlay;
+    overlay.lastDraw = 0.0;
+    // Sticky input: a click or key tap between two progress frames still counts.
+    overlay.stickyKeys = glfwGetInputMode(editorWindow, GLFW_STICKY_KEYS);
+    overlay.stickyButtons = glfwGetInputMode(editorWindow, GLFW_STICKY_MOUSE_BUTTONS);
+    glfwSetInputMode(editorWindow, GLFW_STICKY_KEYS, GLFW_TRUE);
+    glfwSetInputMode(editorWindow, GLFW_STICKY_MOUSE_BUTTONS, GLFW_TRUE);
+    glfwGetKey(editorWindow, GLFW_KEY_ESCAPE);                    // drop presses from before the bake
+    glfwGetMouseButton(editorWindow, GLFW_MOUSE_BUTTON_LEFT);
+    if (usingVulkan()) return;
+    glfwSwapInterval(0);   // never wait for the display between tiles
+    ImGuiContext* mainContext = ImGui::GetCurrentContext();
+    const ImGuiIO& mainIo = ImGui::GetIO();
+    const ImGuiStyle mainStyle = ImGui::GetStyle();
+    ImFont* font = ImGui::GetFont();
+    overlay.context = ImGui::CreateContext(mainIo.Fonts);
+    ImGui::SetCurrentContext(overlay.context);
+    ImGui::GetStyle() = mainStyle;
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.FontDefault = font;
+    ImGui_ImplOpenGL3_Init(Modularity::OpenGLImGuiGlslVersion());
+    ImGui::SetCurrentContext(mainContext);
+}
+
+bool Engine::drawGIBakeOverlay(const std::string& title, float fraction, double elapsed, size_t jobNumber) {
+    GIBakeOverlay& overlay = giBakeOverlay;
+    int fbWidth = 0, fbHeight = 0, windowWidth = 0, windowHeight = 0;
+    glfwGetFramebufferSize(editorWindow, &fbWidth, &fbHeight);
+    glfwGetWindowSize(editorWindow, &windowWidth, &windowHeight);
+    if (!overlay.context || fbWidth <= 0 || fbHeight <= 0 || windowWidth <= 0 || windowHeight <= 0) return true;
+
+    ImGuiContext* mainContext = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(overlay.context);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(static_cast<float>(windowWidth), static_cast<float>(windowHeight));
+    io.DisplayFramebufferScale = ImVec2(static_cast<float>(fbWidth) / windowWidth, static_cast<float>(fbHeight) / windowHeight);
+    const double now = glfwGetTime();
+    io.DeltaTime = overlay.lastDraw > 0.0 ? std::max(0.001f, static_cast<float>(now - overlay.lastDraw)) : 1.0f / 60.0f;
+    overlay.lastDraw = now;
+    double mouseX = 0.0, mouseY = 0.0;
+    glfwGetCursorPos(editorWindow, &mouseX, &mouseY);
+    io.AddMousePosEvent(static_cast<float>(mouseX), static_cast<float>(mouseY));
+    // The click itself is tested below; feeding it only gives the button its pressed look.
+    const bool clicked = glfwGetMouseButton(editorWindow, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    io.AddMouseButtonEvent(0, clicked);
+
+    GLint previousFramebuffer = 0;
+    GLint previousViewport[4] = {0, 0, 0, 0};
+    GLfloat previousClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+    glGetIntegerv(GL_VIEWPORT, previousViewport);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClear);
+    const GLboolean scissorWas = glIsEnabled(GL_SCISSOR_TEST);
+
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui::NewFrame();
+    ImDrawList* backdrop = ImGui::GetBackgroundDrawList();
+    if (overlay.background && overlay.width > 0) {
+        backdrop->AddImage(static_cast<ImTextureID>(overlay.background), ImVec2(0.0f, 0.0f), io.DisplaySize,
+                           ImVec2(0.0f, 1.0f), ImVec2(1.0f, 0.0f));
+    }
+    backdrop->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, IM_COL32(0, 0, 0, 140));
+
+    bool cancel = false;
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(em * 30.0f, io.DisplaySize.x * 0.9f), 0.0f));
+    ImGui::SetNextWindowBgAlpha(1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em, em * 0.75f));
+    ImGui::Begin("Baking GI", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::TextWrapped("%s", title.c_str());
+    ImGui::ProgressBar(std::clamp(fraction, 0.0f, 1.0f), ImVec2(-FLT_MIN, 0.0f));
+    const auto clock = [](double seconds) {
+        char text[32];
+        const int total = static_cast<int>(std::max(0.0, seconds) + 0.5);
+        std::snprintf(text, sizeof(text), "%d:%02d", total / 60, total % 60);
+        return std::string(text);
     };
+    std::string timing = "Elapsed " + clock(elapsed);
+    if (elapsed > 3.0 && fraction > 0.01f) timing += ", about " + clock(elapsed * (1.0f - fraction) / fraction) + " left";
+    ImGui::TextDisabled("%s", timing.c_str());
+    if (giBakeQueueTotal > 1) ImGui::TextDisabled("Bake %zu of %zu", jobNumber, giBakeQueueTotal);
+    ImGui::Button("Cancel (Esc)", ImVec2(-FLT_MIN, 0.0f));
+    const ImVec2 buttonMin = ImGui::GetItemRectMin(), buttonMax = ImGui::GetItemRectMax();
+    cancel = clicked && mouseX >= buttonMin.x && mouseX < buttonMax.x && mouseY >= buttonMin.y && mouseY < buttonMax.y;
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::Render();
 
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, fbWidth, fbHeight);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.1f, 0.1f, 0.12f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    static const char* shotPath = std::getenv("MODU_GI_PROGRESS_SHOT");   // saves this window once, half way
+    if (shotPath && fraction >= 0.5f) {
+        std::vector<unsigned char> pixels(static_cast<size_t>(fbWidth) * fbHeight * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, fbWidth, fbHeight, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        std::ofstream out(shotPath, std::ios::binary);
+        out << "P6\n" << fbWidth << " " << fbHeight << "\n255\n";
+        for (int y = fbHeight - 1; y >= 0; --y)
+            out.write(reinterpret_cast<const char*>(pixels.data() + static_cast<size_t>(y) * fbWidth * 3), fbWidth * 3);
+        shotPath = nullptr;
+    }
+    glfwSwapBuffers(editorWindow);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
+    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
+    glClearColor(previousClear[0], previousClear[1], previousClear[2], previousClear[3]);
+    if (scissorWas) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    ImGui::SetCurrentContext(mainContext);
+    return !cancel;
+}
+
+void Engine::endGIBakeOverlay() {
+    GIBakeOverlay& overlay = giBakeOverlay;
+    if (overlay.context) {
+        ImGuiContext* mainContext = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(overlay.context);
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui::DestroyContext(overlay.context);
+        overlay.context = nullptr;
+        ImGui::SetCurrentContext(mainContext);
+    }
+    if (giBakeQueue.empty() && overlay.background) {
+        glDeleteTextures(1, &overlay.background);
+        overlay.background = 0;
+    }
+    glfwSetInputMode(editorWindow, GLFW_STICKY_KEYS, overlay.stickyKeys);
+    glfwSetInputMode(editorWindow, GLFW_STICKY_MOUSE_BUTTONS, overlay.stickyButtons);
+    // Input meant for the progress window must not reach the editor now.
+    ImGuiIO& io = ImGui::GetIO();
+    io.ClearEventsQueue();
+    io.ClearInputKeys();
+    io.ClearInputMouse();
+    if (!usingVulkan()) {
+        presentSwapIntervalApplied = -2;   // reapply the editor's V-Sync setting
+        applyPresentationSettings();
+    }
+}
+
+// Runs one bake to completion. The editor is paused meanwhile: a progress window covers it, and
+// Cancel or Escape stops this bake and everything queued behind it.
+bool Engine::runGIBakeJob(const GIBakeJob& job, std::string& message) {
     Skybox* sky = renderer.getSkybox();
     if (!sky || !projectManager.currentProject.isLoaded) {
-        finish("no project/scene is open", false);
-        return;
+        message = "no project/scene is open";
+        return false;
     }
     SkyboxSettings settings = sky->getSettings();
-    GIBakeData data;
-    std::string status;
-    if (!renderer.bakeGI(sceneObjects, settings, data, status)) {
-        finish(status, false);
-        return;
-    }
-
+    const auto fileSafe = [](std::string name) {
+        for (char& c : name) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (!std::isalnum(u) && c != '-' && c != '_') c = '_';
+        }
+        return name;
+    };
     std::string sceneName = projectManager.currentProject.currentSceneName;
     if (sceneName.empty()) sceneName = "Scene";
-    for (char& c : sceneName) {
-        const unsigned char u = static_cast<unsigned char>(c);
-        if (!std::isalnum(u) && c != '-' && c != '_') c = '_';
-    }
-    const std::string relativePath = "Assets/Baked/GI/" + sceneName + ".modugi";
+    std::string relativePath = "Assets/Baked/GI/" + fileSafe(sceneName);
+    std::string label;
 
-    // Make the grid live first so the reflection probes are captured with it.
-    settings.giBakedEnabled = true;
-    settings.giBakePath = relativePath;
-    applySceneSkyboxSettings(settings);
-    renderer.installBakedGI(data, relativePath);
+    // An area is baked as if it and this variant were what is enabled; the scene's own enabled
+    // states come back afterwards.
+    std::vector<std::pair<bool, bool>> savedEnabled;
+    std::unordered_set<int> members;
+    Renderer::GIBakeScope scope;
+    const bool areaBake = job.configId >= 0;
+    if (areaBake) {
+        SceneObject* config = findObjectById(job.configId);
+        if (!config || !config->hasBakeConfig || job.variant < 0 ||
+            job.variant >= static_cast<int>(config->bakeConfig.variants.size())) {
+            message = "the Bake Config no longer exists";
+            return false;
+        }
+        const BakeConfigComponent bake = config->bakeConfig;
+        const BakeConfigVariant& variant = bake.variants[static_cast<size_t>(job.variant)];
+        const std::string areaName = bake.tag.empty() ? config->name : bake.tag;
+        label = areaName + " (" + variant.name + "): ";
+        if (!bake.enabled) {
+            message = label + "its Bake Config is switched off";
+            return false;
+        }
+        if (variant.conditionObjectId >= 0 && !findObjectById(variant.conditionObjectId)) {
+            message = label + "the variant's When Enabled object is gone; pick another one";
+            return false;
+        }
+        relativePath += "_" + fileSafe(areaName) + "_" + std::to_string(job.configId) + "_" +
+                        std::to_string(job.variant) + "_" + fileSafe(variant.name);
+        // Variants keep their files when others are removed, so a name can already be taken.
+        const auto taken = [&](const std::string& path) {
+            for (size_t i = 0; i < bake.variants.size(); ++i) {
+                if (static_cast<int>(i) != job.variant && bake.variants[i].bakePath == path + ".modugi") return true;
+            }
+            return false;
+        };
+        while (taken(relativePath)) relativePath += "_b";
+
+        savedEnabled.reserve(sceneObjects.size());
+        std::unordered_map<int, size_t> indexOf;
+        for (size_t i = 0; i < sceneObjects.size(); ++i) {
+            savedEnabled.emplace_back(sceneObjects[i].enabled, sceneObjects[i].hierarchyEnabled);
+            indexOf.emplace(sceneObjects[i].id, i);
+        }
+        const auto enableChain = [&](int id) {
+            for (int depth = 0; depth < 256; ++depth) {
+                const auto it = indexOf.find(id);
+                if (it == indexOf.end()) return;
+                sceneObjects[it->second].enabled = true;
+                id = sceneObjects[it->second].parentId;
+            }
+        };
+        for (const BakeConfigVariant& other : bake.variants) {
+            const auto it = indexOf.find(other.conditionObjectId);
+            if (it != indexOf.end()) sceneObjects[it->second].enabled = false;
+        }
+        enableChain(job.configId);
+        if (variant.conditionObjectId >= 0) enableChain(variant.conditionObjectId);
+        for (SceneObject& obj : sceneObjects) {
+            obj.hierarchyEnabled = true;
+            int parent = obj.parentId;
+            for (int depth = 0; depth < 256; ++depth) {
+                const auto it = indexOf.find(parent);
+                if (it == indexOf.end()) break;
+                if (!sceneObjects[it->second].enabled) { obj.hierarchyEnabled = false; break; }
+                parent = sceneObjects[it->second].parentId;
+            }
+        }
+        members = renderer.bakeAreaMembers(sceneObjects, job.configId);
+        scope.configId = job.configId;
+        scope.members = &members;
+        scope.includeSurroundings = bake.includeSurroundings;
+        if (bake.probeSpacing > 0.0f) settings.giBakeProbeSpacing = bake.probeSpacing;
+        if (bake.resolution > 0) settings.giBakeResolution = bake.resolution;
+    }
+    relativePath += ".modugi";
+
+    const size_t jobNumber = giBakeQueueTotal > giBakeQueue.size() ? giBakeQueueTotal - giBakeQueue.size() : 1;
+    int windowWidth = 0, windowHeight = 0;
+    glfwGetWindowSize(editorWindow, &windowWidth, &windowHeight);
+    // Events are polled during the bake so the desktop does not call the editor frozen, but a
+    // resize must not rebuild render targets in the middle of it.
+    glfwSetWindowSizeCallback(editorWindow, nullptr);
+    beginGIBakeOverlay();
+    const double bakeStart = glfwGetTime();
+    scope.progress = [&](float fraction) {
+        std::string title = "Baking " + (label.empty() ? std::string("scene: ") : label) +
+                            std::to_string(static_cast<int>(fraction * 100.0f)) + "%";
+        if (giBakeQueueTotal > 1) title += " [" + std::to_string(jobNumber) + "/" + std::to_string(giBakeQueueTotal) + "]";
+        glfwSetWindowTitle(editorWindow, title.c_str());
+        glfwPollEvents();
+        const std::string what = label.empty() ? "Whole scene" : label.substr(0, label.size() - 2);
+        const bool keepGoing = drawGIBakeOverlay(what + " at " + std::to_string(settings.giBakeResolution), fraction,
+                                                 glfwGetTime() - bakeStart, jobNumber);
+        if (keepGoing && !glfwWindowShouldClose(editorWindow) &&
+            glfwGetKey(editorWindow, GLFW_KEY_ESCAPE) != GLFW_PRESS) return true;
+        giBakeQueue.clear();
+        return false;
+    };
+
+    GIBakeData data;
+    std::string status;
     std::string reflectionStatus;
-    renderer.bakeGIReflections(sceneObjects, 0.1f, 1000.0f, data.reflections, reflectionStatus);
-    renderer.installBakedGI(data, relativePath);
+    bool ok = renderer.bakeGI(sceneObjects, settings, data, status, &scope);
+    if (ok) {
+        // Make the grid live first so the reflection probes are captured with it.
+        SkyboxSettings live = sky->getSettings();
+        live.giBakedEnabled = true;
+        if (!areaBake) live.giBakePath = relativePath;
+        applySceneSkyboxSettings(live);
+        const auto install = [&]() {
+            return areaBake ? renderer.installBakeArea(job.configId, job.variant, data, relativePath)
+                            : renderer.installBakedGI(data, relativePath);
+        };
+        ok = install();
+        if (!ok) status += "; the grid did not fit in video memory";
+        else {
+            renderer.bakeGIReflections(sceneObjects, 0.1f, 1000.0f, data.reflections, reflectionStatus,
+                                       areaBake ? &members : nullptr);
+            ok = install();
+        }
+    }
+
+    if (areaBake) {
+        for (size_t i = 0; i < sceneObjects.size() && i < savedEnabled.size(); ++i) {
+            sceneObjects[i].enabled = savedEnabled[i].first;
+            sceneObjects[i].hierarchyEnabled = savedEnabled[i].second;
+        }
+        renderer.rescanBakeAreas();
+    }
+    endGIBakeOverlay();
+    glfwSetWindowSizeCallback(editorWindow, window_size_callback);
+    int newWidth = 0, newHeight = 0;
+    glfwGetWindowSize(editorWindow, &newWidth, &newHeight);
+    if (newWidth != windowWidth || newHeight != windowHeight) window_size_callback(editorWindow, newWidth, newHeight);
+    applyBuildWindowTitle();
+    if (!ok) {
+        message = label + status;
+        return false;
+    }
 
     const fs::path absolute = projectManager.currentProject.projectPath / fs::path(relativePath);
     std::string saveError;
     if (!SaveGIBake(absolute.string(), data, &saveError)) {
-        finish(status + "; could not save " + relativePath + ": " + saveError, false);
-        return;
+        message = label + status + "; could not save " + relativePath + ": " + saveError;
+        return false;
+    }
+    if (areaBake) {
+        if (SceneObject* config = findObjectById(job.configId)) {
+            config->bakeConfig.variants[static_cast<size_t>(job.variant)].bakePath = relativePath;
+        }
     }
     projectManager.currentProject.hasUnsavedChanges = true;
-    finish(status + "; " + reflectionStatus + "; saved " + relativePath, true);
+    message = label + status + "; " + reflectionStatus + "; saved " + relativePath;
+    return true;
 }
 #endif

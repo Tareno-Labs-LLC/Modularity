@@ -90,12 +90,12 @@ void Engine::renderTouchEditToolbar() {
 
         if (ImGui::BeginTabBar("##qtTabs")) {
             if (ImGui::BeginTabItem("Actions")) {
-                ImGui::BeginDisabled(undoStack.empty());
+                ImGui::BeginDisabled(!canUndo());
                 if (bigButton("Undo")) { undo(); autoHide(); }
                 ImGui::EndDisabled();
 
                 ImGui::SameLine();
-                ImGui::BeginDisabled(redoStack.empty());
+                ImGui::BeginDisabled(!canRedo());
                 if (bigButton("Redo")) { redo(); autoHide(); }
                 ImGui::EndDisabled();
 

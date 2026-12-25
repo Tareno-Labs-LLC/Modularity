@@ -1,0 +1,183 @@
+add ModuCPP;
+add ModuInput;
+add ModuEngine;
+
+public enum FacingDirection {Down, Up, Right, Left, DownRight, DownLeft, UpRight, UpLeft}
+public enum IdleState {Standing, Sitting, AlmostAsleep, Sleeping}
+
+public class TopDownMovement2D : ModuNode {
+    [Header("Top Down Movement 2D")]
+    [Slider(0, 50)]     public float walkSpeed = 4;
+    [Slider(0, 80)]     public float runSpeed = 7;
+    [Slider(0, 200)]    public float acceleration = 18, drag = 8;
+    [Slider(1, 30)]     public float animationFps = 10;
+    [Slider(1, 60)]     public float runAnimationFps = 14;
+    [Slider(0.01f, 10)] public float movementThreshold = 0.15f;
+
+    [Header("Idle & Sleep Animation")]
+    [Slider(0, 60)]     public float sitIdleTime = 3;
+    [Slider(0, 120)]    public float almostAsleepTime = 8;
+    [Slider(0, 180)]    public float sleepIdleTime = 12;
+    [Slider(0.02f, 2)]  public float sitAnimationSpeed = 0.3f, sleepAnimationSpeed = 0.5f;
+
+    // Sprite clip indices, one row per FacingDirection (-1 for none).
+    public int[8] idleClips, almostAsleepClips;
+    public int[8][4] walkClips;
+    public int[8][2] sitIdleClips, sleepingIdleClips;
+    public SoundSet[6] stepSounds;
+
+    private FacingDirection facing = FacingDirection.Down;
+    private IdleState idleState = IdleState.Standing;
+    private Vec2 lastFacingMotion = (0, -1);
+    private float animationTime, idleTime, idleAnimationTime;
+    private int lastWalkFrame = -1, nextFootstepIndex;
+
+    void TickUpdate() {
+        Vec2 move = input.WASDNormalized();
+        bool running = input.sprint();
+        Vec2 targetVelocity = move * (running ? runSpeed : walkSpeed), actualVelocity = targetVelocity;
+        TryMoveRigidbody2D(ctx, targetVelocity, acceleration, drag, dt, ref actualVelocity);
+        Vec2 motion = move.Dot(move) > 0.000001f ? targetVelocity : actualVelocity;
+        if (motion.Dot(motion) > movementThreshold * movementThreshold) Walk(motion, running);
+        else Idle();
+    }
+
+    void Walk(Vec2 motion, bool running) {
+        facing = ResolveFacing(motion);
+        lastFacingMotion = motion;
+        idleTime = idleAnimationTime = 0;
+        idleState = IdleState.Standing;
+        animationTime += dt;
+        int frame = (int)(animationTime * Math.Max(1, running ? runAnimationFps : animationFps)) % 4;
+        Show(WalkClip(frame, motion));
+
+        // Feet land on frames 0 and 2, including any passed since the last tick.
+        for (int probe = lastWalkFrame >= 0 ? lastWalkFrame : 3; probe != frame;) {
+            probe = (probe + 1) % 4;
+            if (probe % 2 == 0) PlayFootstep();
+        }
+        lastWalkFrame = frame;
+    }
+
+    void Idle() {
+        animationTime = 0;
+        lastWalkFrame = -1;
+        idleTime += dt;
+
+        IdleState newState = IdleState.Standing;
+        if (idleTime >= Math.Max(0, sleepIdleTime)) newState = IdleState.Sleeping;
+        else if (idleTime >= Math.Max(0, almostAsleepTime)) newState = IdleState.AlmostAsleep;
+        else if (idleTime >= Math.Max(0, sitIdleTime)) newState = IdleState.Sitting;
+        if (newState != idleState) { idleState = newState; idleAnimationTime = 0; }
+        if (idleState == IdleState.Standing) return Show(IdleClip());
+
+        idleAnimationTime += dt;
+        float frameDuration = Math.Max(0.02f, idleState == IdleState.Sitting ? sitAnimationSpeed : sleepAnimationSpeed);
+        Show(IdleAnimationClip((int)(idleAnimationTime / frameDuration) % 2));
+    }
+
+    // Plays the assigned step sounds in turn.
+    void PlayFootstep() {
+        int count = 0;
+        for (const AudioClip& clip : stepSounds) if (clip != null) count++;
+        if (count == 0) return;
+        int skip = nextFootstepIndex % count;
+        nextFootstepIndex = (nextFootstepIndex + 1) % count;
+        for (const AudioClip& clip : stepSounds) if (clip != null && skip-- == 0) audio.PlayOneShot(clip);
+    }
+
+    // --- Clip selection: the wanted frame, then the direction's first assigned frame, then
+    // --- the nearest straight direction for diagonals, then any standing clip.
+
+    bool IsValidClip(int clip) return clip >= 0 && clip < ctx.GetSpriteClipCount();
+    bool IsDiagonal() return facing >= FacingDirection.DownRight;
+    void Show(int clip) if (clip >= 0) sprite.SetClip(clip);
+
+    int WalkClip(int frame, Vec2 motion) {
+        int clip = WalkFrame((int)facing, frame);
+        if (clip < 0 && IsDiagonal()) clip = WalkFrame((int)Cardinal(motion), frame);
+        return clip >= 0 ? clip : IdleClip();
+    }
+    int WalkFrame(int dir, int frame) {
+        if (IsValidClip(walkClips[dir][frame])) return walkClips[dir][frame];
+        for (int clip : walkClips[dir]) if (IsValidClip(clip)) return clip;
+        return -1;
+    }
+
+    int IdleClip() {
+        int clip = idleClips[(int)facing];
+        if (!IsValidClip(clip) && IsDiagonal()) clip = idleClips[(int)Cardinal(lastFacingMotion)];
+        if (IsValidClip(clip)) return clip;
+        for (int any : idleClips) if (IsValidClip(any)) return any;
+        return -1;
+    }
+
+    int IdleAnimationClip(int frame) {
+        int clip = IdleFrame((int)facing, frame);
+        if (IsDiagonal()) {
+            bool down = facing == FacingDirection.DownRight || facing == FacingDirection.DownLeft;
+            bool right = facing == FacingDirection.DownRight || facing == FacingDirection.UpRight;
+            if (clip < 0) clip = IdleFrame((int)(down ? FacingDirection.Down : FacingDirection.Up), frame);
+            if (clip < 0) clip = IdleFrame((int)(right ? FacingDirection.Right : FacingDirection.Left), frame);
+        }
+        for (int dir = 0; dir < 8 && clip < 0; dir++) clip = IdleFrame(dir, 0);
+        return clip >= 0 ? clip : IdleClip();
+    }
+    int IdleFrame(int dir, int frame) {
+        if (idleState == IdleState.AlmostAsleep) return IsValidClip(almostAsleepClips[dir]) ? almostAsleepClips[dir] : -1;
+        int[2] clips = idleState == IdleState.Sitting ? sitIdleClips[dir] : sleepingIdleClips[dir];
+        if (IsValidClip(clips[frame])) return clips[frame];
+        return IsValidClip(clips[1 - frame]) ? clips[1 - frame] : -1;
+    }
+
+    FacingDirection ResolveFacing(Vec2 motion) {
+        bool hasX = Math.Abs(motion.x) > 0.01f, hasY = Math.Abs(motion.y) > 0.01f;
+        if (!hasX && !hasY) return facing;
+        if (!hasX || !hasY) return Cardinal(motion);
+        if (motion.y > 0) return motion.x > 0 ? FacingDirection.UpRight : FacingDirection.UpLeft;
+        return motion.x > 0 ? FacingDirection.DownRight : FacingDirection.DownLeft;
+    }
+    FacingDirection Cardinal(Vec2 motion) {
+        if (Math.Abs(motion.x) >= Math.Abs(motion.y)) return motion.x >= 0 ? FacingDirection.Right : FacingDirection.Left;
+        return motion.y >= 0 ? FacingDirection.Up : FacingDirection.Down;
+    }
+
+    // --- Inspector -----------------------------------------------------------
+
+    bool EditClip(string label, ref int clip) return EditClipSelector(label.c_str(), clip);
+
+    bool DrawAnimationClipGrid() {
+        int clipCount = ctx.GetSpriteClipCount();
+        if (clipCount <= 0) {
+            ModuGUI::TextDisabled("Enable Sprite Sheet clips on this object to assign animation frames.");
+            return false;
+        }
+        ModuGUI::TextDisabled("%d sprite clips available.", clipCount);
+        bool changed = false;
+        string[8] names = {"Down", "Up", "Right", "Left", "Down Right", "Down Left", "Up Right", "Up Left"};
+        for (int dir = 0; dir < 8; dir++) {
+            if (!ModuGUI::SubsectionFoldout(names[dir].c_str())) continue;
+            string id = TextR(dir);
+            changed |= EditClip("Standing Idle##idle_" + id, idleClips[dir]);
+            ModuGUI::TextDisabled("Walking");
+            for (int i = 0; i < 4; i++) changed |= EditClip("Walk " + TextR(i + 1) + "##walk_" + id, walkClips[dir][i]);
+            ModuGUI::TextDisabled("Sitting");
+            for (int i = 0; i < 2; i++) changed |= EditClip("Sit " + TextR(i + 1) + "##sit_" + id, sitIdleClips[dir][i]);
+            ModuGUI::TextDisabled("Almost Asleep");
+            changed |= EditClip("Almost Asleep##almost_" + id, almostAsleepClips[dir]);
+            ModuGUI::TextDisabled("Sleeping");
+            for (int i = 0; i < 2; i++) changed |= EditClip("Sleeping " + TextR(i + 1) + "##sleeping_" + id, sleepingIdleClips[dir][i]);
+            ModuGUI::TreePop();
+        }
+        return changed;
+    }
+
+    inspector {
+        AutoFields(walkSpeed, runSpeed, acceleration, drag, animationFps, runAnimationFps, movementThreshold);
+        AutoFields(sitIdleTime, almostAsleepTime, sleepIdleTime, sitAnimationSpeed, sleepAnimationSpeed);
+        Separator();
+        Run(changed |= DrawAnimationClipGrid());
+        Separator();
+        SoundSet("Footsteps", stepSounds);
+    }
+}

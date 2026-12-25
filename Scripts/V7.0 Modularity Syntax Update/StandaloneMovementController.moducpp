@@ -1,0 +1,20 @@
+add ModuCPP;
+add ModuEngine;
+add ModuInput;
+public class PlayerMovement : ModuNode {
+    public SceneObj camera;
+    public float walkSpeed = 4, sprintSpeed = 7, acceleration = 20, deceleration = 25;
+    [Header("Ground Check & Jump")]
+    public float groundCheckDistance = 0.1f, jumpForce = 6.5f;
+    void Begin() { Ensure.obj; Ensure.Rigidbody3D(obj); }
+    void TickUpdate() {
+        Vec3 direction = Movement.Direction(Input.WASDMovement(), camera);
+        float speed = Input.ButtonHeld("Sprint") ? sprintSpeed : walkSpeed;
+        bool grounded = obj.Physics.IsGrounded(groundCheckDistance);
+        obj.Rigidbody3D.Accelerate(direction, speed, acceleration, deceleration);
+        obj.Transform.Face(direction);
+        float verticalVelocity = obj.Rigidbody3D.VelocityY;
+        if (grounded) verticalVelocity = Input.ButtonDown("Jump") ? jumpForce : 0;
+        obj.Rigidbody3D.AddVelocityY(verticalVelocity);
+    }
+}

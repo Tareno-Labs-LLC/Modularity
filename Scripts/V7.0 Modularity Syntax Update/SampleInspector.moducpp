@@ -1,0 +1,26 @@
+add ModuCPP;
+add ModuEngine;
+public class SampleInspector : ModuNode {
+    [Header("SampleInspector")]
+    public bool autoRotate;
+    [Label("Spin Speed (deg/s)")] [Range(-360, 360)] public Vec3 spinSpeed = (0, 45, 0);
+    [Range(-1000, 1000)] public Vec3 offset = (0, 1, 0);
+    public string targetName = "MyTarget";
+
+    [Button("Apply Offset To Self")] void ApplyOffsetToSelf() if (obj) obj.position += offset;
+    [Button("Nudge Target")] void NudgeTarget() {
+        SceneObj target = ResolveObject(targetName);
+        if (target) target.position += offset;
+    }
+    Editor Inspector() { Run(DrawAttached()); }
+    void DrawAttached() if (obj) UI.TextDisabled("Attached to: " + Object.Name + " (id=" + TextR(Object.Id) + ")");
+
+    void ApplyAutoRotate() {
+        if (!obj || !autoRotate) return;
+        if (ctx.HasRigidbody() && !obj->rigidbody.isKinematic && ctx.SetRigidbodyAngularVelocity(glm::radians(spinSpeed))) return;
+        obj.rotation += spinSpeed * dt;
+    }
+    void Spec() ApplyAutoRotate();
+    void TestEditor() ApplyAutoRotate();
+    void TickUpdate() ApplyAutoRotate();
+}

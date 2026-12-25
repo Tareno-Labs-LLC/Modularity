@@ -16,5 +16,6 @@ uint64_t HashCombine(uint64_t seed, uint64_t value);
 uint64_t HashFloat(float value);
 uint64_t HashString(const std::string& value);
 // Builds a compute program from a Resources/Shaders path (RenderVoxelGI.cpp). 0 on failure.
-unsigned int CompileComputeProgram(const char* path, std::string& error);
+// `define`, when given, is defined right after the #version line.
+unsigned int CompileComputeProgram(const char* path, std::string& error, const char* define = nullptr);
 } // namespace VoxelGIHelpers

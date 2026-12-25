@@ -1,0 +1,32 @@
+add ModuCPP;
+add ModuEngine;
+public class RigidbodyTest : ModuNode {
+    [Header("RigidbodyTest")]
+    [Label("Launch on Begin")] public bool autoLaunch = true;
+    [Label("Show Velocity Readback")] public bool showVelocity = true;
+    [Range(-50, 50)] public Vec3 launchVelocity = (0, 6, 8);
+    [Range(-10, 10)] public Vec3 teleportOffset = (0, 1, 0);
+    private bool warnedMissingRb;
+
+    void Begin() if (autoLaunch) Launch();
+
+    [Button("Launch Now")] void Launch() {
+        if (!ctx.HasRigidbody()) { warnOnce(ctx, warnedMissingRb, "RigidbodyTest: attach a Rigidbody component"); return; }
+        ctx.SetRigidbodyVelocity(launchVelocity);
+        warnedMissingRb = false;
+    }
+    [Button("Zero Velocity")] void ZeroVelocity() {
+        if (!ctx.SetRigidbodyVelocity(Vec3.Zero)) warnOnce(ctx, warnedMissingRb, "RigidbodyTest: zeroing velocity requires a Rigidbody");
+    }
+    [Button("Teleport Offset")] void Teleport() {
+        if (!ctx.TeleportRigidbody(obj.position + teleportOffset, obj.rotation)) warnOnce(ctx, warnedMissingRb, "RigidbodyTest: teleport failed (needs Rigidbody)");
+    }
+
+    Editor Inspector() { Run(DrawStatus()); }
+    void DrawStatus() {
+        Vec3 v;
+        if (showVelocity && ctx.GetRigidbodyVelocity(v)) UI.Text("Velocity: (" + FloatR(v.x) + ", " + FloatR(v.y) + ", " + FloatR(v.z) + ")");
+        else if (showVelocity) UI.TextDisabled("Velocity readback requires a Rigidbody");
+        if (obj) UI.TextDisabled("Attached to: " + Object.Name + " (id=" + TextR(Object.Id) + ")");
+    }
+}

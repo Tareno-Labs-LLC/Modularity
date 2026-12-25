@@ -758,6 +758,15 @@ bool ModuObjExporter::exportObject(const fs::path& projectRoot,
         collectDependency(deps, projectRoot, obj.occlusionMapPath);
         collectDependency(deps, projectRoot, obj.heightMapPath);
         collectDependency(deps, projectRoot, obj.shaderPackPath);
+        if (obj.hasWorld) {
+            collectDependency(deps, projectRoot, obj.world.definitionPath);
+            for (const TerrainLayer& layer : obj.world.layers) {
+                collectDependency(deps, projectRoot, layer.albedoPath);
+                collectDependency(deps, projectRoot, layer.normalPath);
+                for (const char* suffix : {"Roughness", "AmbientOcclusion"})
+                    collectDependency(deps, projectRoot, TerrainRuntime::SiblingMapPath(layer.normalPath, suffix));
+            }
+        }
         if (obj.hasTerrain) {
             collectDependency(deps, projectRoot, obj.terrain.dataPath);
             for (const TerrainLayer& layer : obj.terrain.layers) {

@@ -30,6 +30,9 @@ using vec4 = glm::vec4;
 using Vector2 = vec2;
 using Vector3 = vec3;
 using Vector4 = vec4;
+using Vec2 = vec2;
+using Vec3 = vec3;
+using Vec4 = vec4;
 // Rotations as a quaternion. Added for ModuInput.XR, whose tracked poses are
 // genuinely quaternions - Euler angles cannot represent a headset orientation
 // without gimbal problems - but useful anywhere a rotation needs composing or
@@ -38,6 +41,36 @@ using Vector4 = vec4;
 using quat = glm::quat;
 using Quaternion = quat;
 using string = std::string;
+#if __cplusplus >= 201703L
+inline constexpr std::nullptr_t null = nullptr;
+#else
+static constexpr std::nullptr_t null = nullptr;
+#endif
+
+// `Vec3.Zero`, `Vector2.One`, ... (the transpiler lowers them here; the types themselves are
+// plain glm vectors, which have no named constants). Forward is -Z, like Transform.Forward().
+namespace VecConst2 {
+inline vec2 Zero() { return vec2(0.0f); }
+inline vec2 One() { return vec2(1.0f); }
+inline vec2 Up() { return vec2(0.0f, 1.0f); }
+inline vec2 Down() { return vec2(0.0f, -1.0f); }
+inline vec2 Left() { return vec2(-1.0f, 0.0f); }
+inline vec2 Right() { return vec2(1.0f, 0.0f); }
+} // namespace VecConst2
+namespace VecConst3 {
+inline vec3 Zero() { return vec3(0.0f); }
+inline vec3 One() { return vec3(1.0f); }
+inline vec3 Up() { return vec3(0.0f, 1.0f, 0.0f); }
+inline vec3 Down() { return vec3(0.0f, -1.0f, 0.0f); }
+inline vec3 Left() { return vec3(-1.0f, 0.0f, 0.0f); }
+inline vec3 Right() { return vec3(1.0f, 0.0f, 0.0f); }
+inline vec3 Forward() { return vec3(0.0f, 0.0f, -1.0f); }
+inline vec3 Back() { return vec3(0.0f, 0.0f, 1.0f); }
+} // namespace VecConst3
+namespace VecConst4 {
+inline vec4 Zero() { return vec4(0.0f); }
+inline vec4 One() { return vec4(1.0f); }
+} // namespace VecConst4
 
 inline glm::vec3 GetObjectReferencePosition(ScriptContext& ctx, const SceneObject& object) {
     if (HasUIComponent(object) && object.ui.type != UIElementType::None) {
@@ -811,7 +844,11 @@ inline void BindSetting(ScriptContext& ctx, const char* key, Sprite& value) {
     BindSetting(ctx, std::string(key ? key : ""), value);
 }
 
-inline bool DrawObjectRefInput(ScriptContext& ctx, const char* label, std::string& objectRef) {
+namespace detail {
+// The pre-V7 text-button picker. Still used for a ref that no longer resolves to an object
+// (a deleted object, or a literal clip path some scripts store in these fields), so the raw
+// value stays visible and is never silently cleared.
+inline bool DrawObjectRefInputLegacy(ScriptContext& ctx, const char* label, std::string& objectRef) {
     bool changed = false;
     ModuGUI::PushID(label ? label : "ObjectRef");
     const char* popupId = "##SceneObjectPicker";
@@ -922,6 +959,30 @@ inline bool DrawObjectRefInput(ScriptContext& ctx, const char* label, std::strin
 
     ModuGUI::PopID();
     return changed;
+}
+} // namespace detail
+
+// SceneOBJ reference field: the editor's icon slot (drag from the Hierarchy, click to pick,
+// right-click to clear / select). `typeName` labels the slot ("SceneOBJ", "AudioSource");
+// requiredComponent 1 only accepts objects with an Audio Source.
+inline bool DrawObjectRefInput(ScriptContext& ctx, const char* label, std::string& objectRef,
+                               const char* typeName, int requiredComponent = 0) {
+    if (!objectRef.empty() && !ctx.ResolveObjectRef(objectRef) && !ctx.FindObjectByName(objectRef)) {
+        return detail::DrawObjectRefInputLegacy(ctx, label, objectRef);
+    }
+    return ctx.DrawObjectReferenceField(label, objectRef, typeName, requiredComponent);
+}
+
+inline bool DrawObjectRefInput(ScriptContext& ctx, const char* label, std::string& objectRef) {
+    return DrawObjectRefInput(ctx, label, objectRef, "SceneOBJ", 0);
+}
+
+// Asset path field with the same slot look (`public Scene level;`, `public ModuOBJ prefab;`).
+// assetKind: 0 any, 1 audio clip, 2 scene, 3 ModuOBJ (scene object "Object.ID-N" or .moduobj path),
+// 4 texture, 5 model.
+inline bool DrawAssetRefInput(ScriptContext& ctx, const char* label, std::string& assetPath,
+                              int assetKind, const char* typeName) {
+    return ctx.DrawAssetReferenceField(label, assetPath, assetKind, typeName);
 }
 
 template <typename T>
@@ -1102,6 +1163,79 @@ inline bool isAccessTargetCurrentCtx(SceneObject* const* pp) {
 }
 } // namespace detail
 
+namespace detail {
+// Identity properties of an object handle. Each reads as a field (`other.Tag == "Player"`)
+// and still takes the older call form (`other.Id()`). They all hold just the pointer the
+// other proxies use, so one union slot carries the whole set.
+struct ObjIdProperty {
+    SceneObject* const* pp;
+    int get() const { const SceneObject* t = resolveAccessTarget(pp); return t ? t->id : -1; }
+    operator int() const { return get(); }
+    int operator()() const { return get(); }
+};
+struct ObjEnabledProperty {
+    SceneObject* const* pp;
+    bool get() const { const SceneObject* t = resolveAccessTarget(pp); return t && t->enabled; }
+    operator bool() const { return get(); }
+    bool operator()() const { return get(); }
+    ObjEnabledProperty& operator=(bool value) {
+        SceneObject* t = resolveAccessTarget(pp);
+        if (t && t->enabled != value) {
+            t->enabled = value;
+            if (ScriptContext* c = ctxPtr()) c->MarkDirty();
+        }
+        return *this;
+    }
+};
+template <std::string SceneObject::*Member>
+struct ObjTextProperty {
+    SceneObject* const* pp;
+    const std::string& get() const {
+        static const std::string empty;
+        const SceneObject* t = resolveAccessTarget(pp);
+        return t ? t->*Member : empty;
+    }
+    operator const std::string&() const { return get(); }
+    std::string operator()() const { return get(); }
+    bool empty() const { return get().empty(); }
+    size_t size() const { return get().size(); }
+    size_t length() const { return get().size(); }
+    const char* c_str() const { return get().c_str(); }
+    template <typename... Args>
+    size_t find(const Args&... args) const { return get().find(args...); }
+    friend bool operator==(const ObjTextProperty& a, const std::string& b) { return a.get() == b; }
+    friend bool operator!=(const ObjTextProperty& a, const std::string& b) { return a.get() != b; }
+    friend bool operator==(const std::string& a, const ObjTextProperty& b) { return a == b.get(); }
+    friend bool operator!=(const std::string& a, const ObjTextProperty& b) { return a != b.get(); }
+    friend bool operator==(const ObjTextProperty& a, const char* b) { return a.get() == b; }
+    friend bool operator!=(const ObjTextProperty& a, const char* b) { return a.get() != b; }
+    friend bool operator==(const char* a, const ObjTextProperty& b) { return b.get() == a; }
+    friend bool operator!=(const char* a, const ObjTextProperty& b) { return b.get() != a; }
+    friend std::string operator+(const ObjTextProperty& a, const std::string& b) { return a.get() + b; }
+    friend std::string operator+(const std::string& a, const ObjTextProperty& b) { return a + b.get(); }
+    friend std::string operator+(const ObjTextProperty& a, const char* b) { return a.get() + b; }
+    friend std::string operator+(const char* a, const ObjTextProperty& b) { return a + b.get(); }
+};
+// Any two text properties compare and join by value (`a.Tag == b.Tag`, `other.Name + other.Tag`).
+template <std::string SceneObject::*A, std::string SceneObject::*B>
+bool operator==(const ObjTextProperty<A>& a, const ObjTextProperty<B>& b) { return a.get() == b.get(); }
+template <std::string SceneObject::*A, std::string SceneObject::*B>
+bool operator!=(const ObjTextProperty<A>& a, const ObjTextProperty<B>& b) { return a.get() != b.get(); }
+template <std::string SceneObject::*A, std::string SceneObject::*B>
+std::string operator+(const ObjTextProperty<A>& a, const ObjTextProperty<B>& b) { return a.get() + b.get(); }
+using ObjNameProperty = ObjTextProperty<&SceneObject::name>;
+using ObjTagProperty = ObjTextProperty<&SceneObject::tag>;
+} // namespace detail
+
+// The owner's constructors initialize `Id`; the others share its storage.
+#define MODUCPP_OBJECT_PROPERTIES() \
+    union { \
+        ::ModuCPP::detail::ObjIdProperty Id; \
+        ::ModuCPP::detail::ObjNameProperty Name; \
+        ::ModuCPP::detail::ObjTagProperty Tag; \
+        ::ModuCPP::detail::ObjEnabledProperty Enabled; \
+    };
+
 struct Rigidbody3DAccess {
     SceneObject* const* pp = nullptr;
 
@@ -1148,34 +1282,86 @@ struct Rigidbody3DAccess {
     void AddImpulse(const Vector3& impulse) const;
 };
 
+namespace detail {
+// One component of a Vector3 property proxy, so `obj.position.y` reads and writes like a
+// field. Every access goes through the owning proxy's get()/set(), which keeps the
+// physics/hierarchy sync those setters do.
+template <typename Owner>
+struct AxisProxy {
+    SceneObject* const* pp = nullptr;
+    int axis = 0;
+    float get() const { return Owner(pp).get()[axis]; }
+    void set(float v) const {
+        Owner owner(pp);
+        Vector3 value = owner.get();
+        value[axis] = v;
+        owner.set(value);
+    }
+    operator float() const { return get(); }
+    AxisProxy& operator=(float v) { set(v); return *this; }
+    AxisProxy& operator=(const AxisProxy& o) { set(o.get()); return *this; }
+    AxisProxy& operator+=(float v) { set(get() + v); return *this; }
+    AxisProxy& operator-=(float v) { set(get() - v); return *this; }
+    AxisProxy& operator*=(float v) { set(get() * v); return *this; }
+};
+
+// Shared operators for the Vector3 property proxies (position/rotation). glm's operators
+// are templates, so the proxies need their own to take part in `a.position + offset`.
+template <typename Proxy>
+struct Vec3ProxyOps {
+    friend Vector3 operator+(const Proxy& a, const Vector3& b) { return a.get() + b; }
+    friend Vector3 operator+(const Vector3& a, const Proxy& b) { return a + b.get(); }
+    friend Vector3 operator-(const Proxy& a, const Vector3& b) { return a.get() - b; }
+    friend Vector3 operator-(const Vector3& a, const Proxy& b) { return a - b.get(); }
+    friend Vector3 operator*(const Proxy& a, float s) { return a.get() * s; }
+    friend Vector3 operator*(float s, const Proxy& a) { return a.get() * s; }
+    friend Vector3 operator/(const Proxy& a, float s) { return a.get() / s; }
+    friend Vector3 operator-(const Proxy& a) { return -a.get(); }
+};
+} // namespace detail
+
 struct TransformAccess {
     SceneObject* const* pp = nullptr;
 
-    struct PositionProxy {
+    struct PositionProxy : detail::Vec3ProxyOps<PositionProxy> {
         SceneObject* const* pp = nullptr;
+        detail::AxisProxy<PositionProxy> x{}, y{}, z{};
+        PositionProxy(SceneObject* const* p = nullptr) : pp(p), x{p, 0}, y{p, 1}, z{p, 2} {}
+        PositionProxy(const PositionProxy& o) : PositionProxy(o.pp) {}
+        void rebind(SceneObject* const* p) { pp = p; x.pp = p; y.pp = p; z.pp = p; }
         Vector3 get() const;
         void set(const Vector3& v) const;
         operator Vector3() const { return get(); }
+        PositionProxy& operator=(const PositionProxy& v) { set(v.get()); return *this; }
         PositionProxy& operator=(const Vector3& v) { set(v); return *this; }
         PositionProxy& operator+=(const Vector3& v) { set(get() + v); return *this; }
+        PositionProxy& operator-=(const Vector3& v) { set(get() - v); return *this; }
     };
 
-    struct RotationProxy {
+    struct RotationProxy : detail::Vec3ProxyOps<RotationProxy> {
         SceneObject* const* pp = nullptr;
+        detail::AxisProxy<RotationProxy> x{}, y{}, z{};
+        RotationProxy(SceneObject* const* p = nullptr) : pp(p), x{p, 0}, y{p, 1}, z{p, 2} {}
+        RotationProxy(const RotationProxy& o) : RotationProxy(o.pp) {}
+        void rebind(SceneObject* const* p) { pp = p; x.pp = p; y.pp = p; z.pp = p; }
         Vector3 get() const;
         void set(const Vector3& v) const;
         operator Vector3() const { return get(); }
+        RotationProxy& operator=(const RotationProxy& v) { set(v.get()); return *this; }
         RotationProxy& operator=(const Vector3& v) { set(v); return *this; }
+        RotationProxy& operator+=(const Vector3& v) { set(get() + v); return *this; }
+        RotationProxy& operator-=(const Vector3& v) { set(get() - v); return *this; }
     };
 
-    PositionProxy position{};
-    RotationProxy rotation{};
+    // `Position`/`Rotation` are the same storage as the lowercase names, not extra members.
+    union { PositionProxy position; PositionProxy Position; };
+    union { RotationProxy rotation; RotationProxy Rotation; };
 
-    TransformAccess() = default;
+    TransformAccess() : position{}, rotation{} {}
     explicit TransformAccess(SceneObject* const* p) : pp(p), position{p}, rotation{p} {}
     TransformAccess(const TransformAccess& o) : pp(o.pp), position{o.pp}, rotation{o.pp} {}
     TransformAccess& operator=(const TransformAccess& o) {
-        pp = o.pp; position.pp = o.pp; rotation.pp = o.pp; return *this;
+        pp = o.pp; position.rebind(o.pp); rotation.rebind(o.pp); return *this;
     }
 
     SceneObject* target() const { return detail::resolveAccessTarget(pp); }
@@ -1237,10 +1423,18 @@ struct ObjectFacade {
     TransformAccess   Transform{};
     PhysicsAccess     Physics{};
     InvariableAccess  Invariable{};
+    // V7 shorthands: `obj.position += v;`, `obj.rotation.y`, `obj.SetRotation(r)`.
+    union { TransformAccess::PositionProxy position; TransformAccess::PositionProxy Position; };
+    union { TransformAccess::RotationProxy rotation; TransformAccess::RotationProxy Rotation; };
+    // Direct-read identity, matching SceneObj: `obj.Id` and `obj.Id()` both work.
+    MODUCPP_OBJECT_PROPERTIES()
 
     explicit ObjectFacade(ScriptContext& ctx)
         : scriptCtx(&ctx), UILabel{ &ctx },
-          UI(MakeUIProxy(ctx, detail::makeScriptInstanceKey(ctx, "ui"))) {}
+          UI(MakeUIProxy(ctx, detail::makeScriptInstanceKey(ctx, "ui"))),
+          position{}, rotation{}, Id{nullptr} {}
+    ObjectFacade(const ObjectFacade& o)
+        : scriptCtx(o.scriptCtx), UILabel(o.UILabel), UI(o.UI), position{}, rotation{}, Id{nullptr} {}
 
     SceneObject* raw() const {
         return scriptCtx ? scriptCtx->object : nullptr;
@@ -1262,11 +1456,13 @@ struct ObjectFacade {
         return raw();
     }
 
-    // Direct-read identity, matching SceneObj::Id() so scripts can write obj.Id().
-    int Id() const { SceneObject* o = raw(); return o ? o->id : -1; }
-
     bool IsInvariable() const { return Invariable.get(); }
     void SetInvariable(bool value) { Invariable.set(value); }
+
+    void SetPosition(const Vector3& v) const { position.set(v); }
+    void SetRotation(const Vector3& v) const { rotation.set(v); }
+    // Same behaviour as `each list.state(b)`: toggles the object and its colliders.
+    void state(bool enabled) const;
 };
 
 inline ObjectFacade MakeObjectFacade(ScriptContext& ctx) {
@@ -1297,6 +1493,101 @@ inline void AddLog(const char* message, ConsoleMessageType type = ConsoleMessage
     AddLog(std::string(message ? message : ""), type);
 }
 
+namespace detail {
+// Enables/disables an object together with its colliders, the behaviour `each list.state(b)`
+// has always had. Shared by SceneObj::state, obj.state and the V7 `each` forms.
+inline void setObjectActive(SceneObject* o, bool enabled) {
+    if (!o) return;
+    bool changed = false;
+    if (o->enabled != enabled) { o->enabled = enabled; changed = true; }
+    if (o->hasCollider && o->collider.enabled != enabled) { o->collider.enabled = enabled; changed = true; }
+    if (o->hasCollider2D && o->collider2D.enabled != enabled) { o->collider2D.enabled = enabled; changed = true; }
+    if (changed) {
+        if (ScriptContext* c = ctxPtr()) c->MarkDirty();
+    }
+}
+
+struct SavedMovement {
+    bool hadController = false;
+    float moveSpeed = 0.0f;
+    float runSpeed = 0.0f;
+};
+inline std::unordered_map<int, SavedMovement>& lockedMovementStore() {
+    static std::unordered_map<int, SavedMovement> store;
+    return store;
+}
+} // namespace detail
+
+// `target.Rigidbody.Speed = Locked;` / `= Unlocked;`
+enum class MovementLock { Locked, Unlocked };
+#if __cplusplus >= 201703L
+inline constexpr MovementLock Locked = MovementLock::Locked;
+inline constexpr MovementLock Unlocked = MovementLock::Unlocked;
+#else
+static constexpr MovementLock Locked = MovementLock::Locked;
+static constexpr MovementLock Unlocked = MovementLock::Unlocked;
+#endif
+
+// Locking zeroes the object's Player Controller move/run speed and its horizontal rigidbody
+// velocity; unlocking restores the speeds it had when it was locked. Locking twice keeps the
+// first saved speeds, so Unlocked always returns to the pre-lock state.
+struct MovementSpeedAccess {
+    SceneObject* const* pp = nullptr;
+    SceneObject* target() const { return detail::resolveAccessTarget(pp); }
+    bool IsLocked() const {
+        SceneObject* t = target();
+        return t && detail::lockedMovementStore().count(t->id) > 0;
+    }
+    MovementSpeedAccess& operator=(MovementLock mode) {
+        SceneObject* t = target();
+        if (!t) return *this;
+        auto& store = detail::lockedMovementStore();
+        ScriptContext* c = ctxPtr();
+        if (mode == MovementLock::Locked) {
+            if (store.count(t->id) == 0) {
+                detail::SavedMovement saved;
+                saved.hadController = t->hasPlayerController;
+                if (t->hasPlayerController) {
+                    saved.moveSpeed = t->playerController.moveSpeed;
+                    saved.runSpeed = t->playerController.runSpeed;
+                    t->playerController.moveSpeed = 0.0f;
+                    t->playerController.runSpeed = 0.0f;
+                }
+                store[t->id] = saved;
+            }
+            if (c && t->hasRigidbody) {
+                Vector3 v(0.0f);
+                if (c->GetObjectRigidbodyVelocity(t->id, v)) {
+                    c->SetObjectRigidbodyVelocity(t->id, Vector3(0.0f, v.y, 0.0f));
+                }
+            }
+        } else {
+            auto it = store.find(t->id);
+            if (it == store.end()) return *this;
+            if (it->second.hadController && t->hasPlayerController) {
+                t->playerController.moveSpeed = it->second.moveSpeed;
+                t->playerController.runSpeed = it->second.runSpeed;
+            }
+            store.erase(it);
+        }
+        if (c) c->MarkDirty();
+        return *this;
+    }
+};
+
+// Rigidbody3D plus the V7 `Speed` lock.
+struct RigidbodyAccess : Rigidbody3DAccess {
+    MovementSpeedAccess Speed{};
+    RigidbodyAccess() = default;
+    explicit RigidbodyAccess(SceneObject* const* p) : Rigidbody3DAccess(p), Speed{p} {}
+    RigidbodyAccess(const RigidbodyAccess& o) : Rigidbody3DAccess(o), Speed{o.pp} {}
+    RigidbodyAccess& operator=(const RigidbodyAccess& o) {
+        Rigidbody3DAccess::operator=(o);
+        Speed.pp = o.pp;
+        return *this;
+    }
+};
+
 // Read-side access to an object's audio component (direct field reads). The
 // action side (play/stop/loop changes) stays in the ObjectAudio:: helpers.
 struct AudioAccess {
@@ -1319,14 +1610,30 @@ struct SceneObj {
     AudioAccess       Audio{&ptr};
     InvariableAccess  Invariable{&ptr};
 
-    // Direct-read identity/state (C#-like, no ctx round-trip).
-    int Id() const { return ptr ? ptr->id : -1; }
-    std::string Name() const { return ptr ? ptr->name : std::string(); }
-    bool Enabled() const { return ptr && ptr->enabled; }
+    // Direct-read identity/state (C#-like, no ctx round-trip): Id, Name, Tag, Enabled.
+    // `other.Tag` and `other.Tag()` are the same read.
+    MODUCPP_OBJECT_PROPERTIES()
     bool HasRigidbody() const { return ptr && ptr->hasRigidbody; }
     bool HasAudio() const { return ptr && ptr->hasAudioSource; }
     bool IsInvariable() const { return Invariable.get(); }
     void SetInvariable(bool value) { Invariable.set(value); }
+    // V7 members. position/rotation read and write like fields (`door.position.y += 1;`).
+    union { TransformAccess::PositionProxy position; TransformAccess::PositionProxy Position; };
+    union { TransformAccess::RotationProxy rotation; TransformAccess::RotationProxy Rotation; };
+    RigidbodyAccess Rigidbody{&ptr};
+    void SetPosition(const Vector3& v) const { position.set(v); }
+    void SetRotation(const Vector3& v) const { rotation.set(v); }
+    // Enables/disables the object and its colliders, exactly like `each list.state(b)`.
+    void state(bool enabled) const { detail::setObjectActive(ptr, enabled); }
+    // Audio source on this object (AudioSource fields are SceneObj handles too).
+    bool Play() const { ScriptContext* c = ctxPtr(); return c && ptr && c->PlayObjectAudio(ptr->id); }
+    bool Stop() const { ScriptContext* c = ctxPtr(); return c && ptr && c->StopObjectAudio(ptr->id); }
+    // Plays a clip once through this object's Audio Source, over whatever it is playing.
+    bool PlayOneShot(const std::string& clip, float volumeScale = 1.0f) const {
+        ScriptContext* c = ctxPtr();
+        return c && ptr && c->PlayObjectAudioOneShot(ptr->id, clip, std::max(0.0f, volumeScale));
+    }
+
     // Enable/disable this object, mirroring the list `each X.state(b)` form.
     void State(bool enabled) const {
         if (ptr && ptr->enabled != enabled) {
@@ -1335,18 +1642,17 @@ struct SceneObj {
         }
     }
 
-    SceneObj() = default;
-    SceneObj(SceneObject* p) : ptr(p) {}
-    SceneObj(std::nullptr_t) : ptr(nullptr) {}
+    SceneObj(SceneObject* p) noexcept : ptr(p), Id{&ptr}, position{&ptr}, rotation{&ptr} {}
+    SceneObj() : SceneObj(static_cast<SceneObject*>(nullptr)) {}
+    SceneObj(std::nullptr_t) : SceneObj() {}
 
-    SceneObj(const SceneObj& o)
-        : ptr(o.ptr), Rigidbody3D(&ptr), Transform(&ptr), Physics(&ptr), Audio(&ptr), Invariable(&ptr) {}
+    // Every accessor points at this handle's own `ptr`, so a copy only takes the pointer.
+    SceneObj(const SceneObj& o) : SceneObj(o.ptr) {}
     SceneObj& operator=(const SceneObj& o) {
         ptr = o.ptr;
         return *this;
     }
-    SceneObj(SceneObj&& o) noexcept
-        : ptr(o.ptr), Rigidbody3D(&ptr), Transform(&ptr), Physics(&ptr), Audio(&ptr), Invariable(&ptr) {}
+    SceneObj(SceneObj&& o) noexcept : SceneObj(o.ptr) {}
     SceneObj& operator=(SceneObj&& o) noexcept {
         ptr = o.ptr;
         return *this;
@@ -1365,6 +1671,21 @@ struct SceneObj {
     friend bool operator!=(const SceneObj& a, const SceneObj& b) { return a.ptr != b.ptr; }
     friend bool operator==(const SceneObj& a, std::nullptr_t) { return a.ptr == nullptr; }
     friend bool operator!=(const SceneObj& a, std::nullptr_t) { return a.ptr != nullptr; }
+    friend bool operator==(const SceneObj& a, const SceneObject* b) { return a.ptr == b; }
+    friend bool operator!=(const SceneObj& a, const SceneObject* b) { return a.ptr != b; }
+    friend bool operator==(const SceneObject* a, const SceneObj& b) { return a == b.ptr; }
+    friend bool operator!=(const SceneObject* a, const SceneObj& b) { return a != b.ptr; }
+};
+
+// `public AudioSource sound;`: a handle to an object whose Audio Source plays the sound.
+using AudioSource = SceneObj;
+
+// The other object in a collision callback (`OnCollisionEnter(Col other)`). A validated handle:
+// `other == null`, `other.Tag`, `other.Id`; `(*other).tag` and `SceneObject*` uses still work.
+struct Col : SceneObj {
+    using SceneObj::SceneObj;
+    Col() = default;
+    Col(const SceneObj& o) : SceneObj(o) {}
 };
 
 // Access proxy implementations
@@ -1615,6 +1936,8 @@ inline bool PhysicsAccess::IsTouchingObject(int otherObjectId) const {
     return c->AreObjectsTouching(t->id, otherObjectId);
 }
 
+inline void ObjectFacade::state(bool enabled) const { detail::setObjectActive(raw(), enabled); }
+
 inline SceneObj CurrentObject() {
     ScriptContext* c = ctxPtr();
     return SceneObj{ c ? c->object : nullptr };
@@ -1828,6 +2151,8 @@ inline bool SliderFloat(const char* label, float* v, float vMin, float vMax, con
 } // namespace UI
 
 } // namespace ModuCPP
+
+#include "ModuCPPV7ScriptApi.h"
 
 #define MODUCPP_JOIN_IMPL(a, b) a##b
 #define MODUCPP_JOIN(a, b) MODUCPP_JOIN_IMPL(a, b)

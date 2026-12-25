@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../include/XR/XRDeviceDescriptor.h"
 #include "../../include/XR/XRInputTypes.h"
 #include "XRMath.h"
 #include "XRSession.h"
@@ -72,6 +73,14 @@ const XRInputState& InputState();
 void ResetInputState();
 // Marks the head and controller poses invalid while keeping buttons and tracking flags.
 void InvalidateTrackedPoses();
+
+// The device behind `Modu.Platform`: platform, headset, controllers and their calibration.
+const XRDeviceDescriptor& DeviceDescriptor();
+// Looks the interaction profile path up in the controller table. An empty path means nothing is
+// bound; an unlisted one is an Unknown controller, never assumed to be a particular device.
+XRControllerDescriptor DescribeController(const std::string& interactionProfile);
+void SetDeviceController(XRDevice device, const std::string& interactionProfile);
+void SetDeviceHeadset(const std::string& systemName);
 
 struct XRHapticRequest {
     XRDevice device = XRDevice::Right;

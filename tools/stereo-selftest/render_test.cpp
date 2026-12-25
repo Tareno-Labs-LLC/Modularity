@@ -347,6 +347,58 @@ int main(int argc, char** argv) {
                         << " " << W << 'x' << H << " per eye, four project meshes + SSR, mean ms=" << totals[i] / 96 << '\n';
                 }
             }
+            // Planar mirrors stay in the shared pass: each eye must show its own reflection.
+            {
+                renderer.setColorPrecision(RendererColorPrecision::HDR16F);
+                auto mirrorSky = sky; mirrorSky.ssrEnabled = false;
+                renderer.getSkybox()->setSettings(mirrorSky);
+                for (int i = 0; i < 2; ++i) {
+                    eyes[i].position = glm::vec3(i == 0 ? -.12f : .12f, 1.2f, 3);
+                    eyes[i].front = glm::normalize(glm::vec3(.02f, -.1f, -1));
+                    projections[i] = BuildCameraProjection(eyes[i], W, H, 74, .1f, 35);
+                    projections[i][2][0] = i == 0 ? -.13f : .09f;
+                }
+                std::vector<SceneObject> room(scene.begin(), scene.begin() + 4);
+                room.push_back(Cube(5, {.2f, 1.4f, 3.9f}, {.5f, .5f, .5f}, {.9f, .8f, .05f}));
+                SceneObject mirror("Mirror", ObjectType::Mirror, 60);
+                mirror.hasRenderer = true; mirror.renderType = RenderType::Mirror;
+                mirror.position = {.3f, 1.2f, -.2f}; mirror.scale = {2.2f, 1.8f, 1};
+                room.push_back(mirror);
+                SceneObject facing = mirror;          // seen only inside the first one: recursion
+                facing.id = 61; facing.position = {-.4f, 1.3f, 5}; facing.rotation = {0, 180, 0};
+                room.push_back(facing);
+                std::vector<float> withoutMirror[2];
+                const std::vector<SceneObject> bare(room.begin(), room.begin() + 5);
+                for (int i = 0; i < 2; ++i) {
+                    renderer.setFrameSerial(serial++);
+                    renderer.renderSceneToTarget(eyes[i], bare, mono[i].fbo, W, H, projections[i], .1f, 35, true, true, i);
+                    withoutMirror[i] = mono[i].pixels();
+                }
+                for (int recursions : {1, 3}) {
+                    for (size_t m = 5; m < room.size(); ++m) room[m].mirror.recursions = recursions;
+                    renderer.setFrameSerial(serial++);
+                    for (int i = 0; i < 2; ++i) renderer.renderSceneToTarget(eyes[i], room, mono[i].fbo,
+                        W, H, projections[i], .1f, 35, true, true, i);
+                    renderer.setFrameSerial(serial++);
+                    Require(renderer.renderStereoSceneToTargets(eyes, room, targets, W, H, projections, .1f, 35),
+                            "Planar mirror left the shared pass");
+                    Require(glGetError() == GL_NO_ERROR, "Stereo mirror GL error");
+                    for (int i = 0; i < 2; ++i) {
+                        const double error = Difference(mono[i].pixels(), stereo[i].pixels());
+                        const double signal = Difference(withoutMirror[i], stereo[i].pixels());
+                        std::cout << "Mirror eye " << i << " recursions=" << recursions
+                                  << " signal=" << signal << " mean error=" << error << '\n';
+                        if (std::getenv("MODULARITY_STEREO_SAVE") || error >= .001) {
+                            const std::string eye = std::to_string(i);
+                            Save(("mirror-mono" + eye).c_str(), mono[i].pixels());
+                            Save(("mirror-stereo" + eye).c_str(), stereo[i].pixels());
+                        }
+                        Require(signal > .004, "Stereo mirror shows no reflection");
+                        Require(error < .001, "Stereo mirror differs from multipass");
+                    }
+                }
+                std::cout << "PASS: planar mirrors match multipass for both eyes\n";
+            }
             // CPU-facing billboards must take the complete per-eye fallback.
             scene[1].renderType = RenderType::Sprite; scene[1].faceCamera = true;
             Require(!renderer.renderStereoSceneToTargets(eyes, scene, targets, W, H, projections, .1f, 35), "CPU billboard did not fall back");

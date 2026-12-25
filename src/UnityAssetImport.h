@@ -11,6 +11,8 @@
 
 namespace UnityAssetImport {
 
+void ClearProjectIndexCache();
+
 enum class AssetKind {
     Unknown = 0,     // unreadable, or not a Unity YAML asset
     Mesh,            // !u!43

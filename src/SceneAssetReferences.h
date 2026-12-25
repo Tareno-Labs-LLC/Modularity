@@ -37,10 +37,22 @@ bool ForEachSceneObjectAssetReference(Object& obj, Visitor&& visit) {
         !visit(obj.videoPlayer.videoPath, SceneAssetRefKind::File, "Video", "video")) return false;
     if (obj.hasLight2D &&
         !visit(obj.light2D.cookieTexturePath, SceneAssetRefKind::File, "Textures", "light cookie")) return false;
+    if (obj.hasBakeConfig) {
+        for (auto& variant : obj.bakeConfig.variants) {
+            if (!visit(variant.bakePath, SceneAssetRefKind::File, "Baked", "baked GI area")) return false;
+        }
+    }
     if (obj.hasAnimation) {
         if (!visit(obj.animation.clipAssetPath, SceneAssetRefKind::File, "Animations", "animation clip")) return false;
         for (auto& clip : obj.animation.clips) {
             if (!visit(clip.assetPath, SceneAssetRefKind::File, "Animations", "animation clip")) return false;
+        }
+    }
+    if (obj.hasWorld) {
+        if (!visit(obj.world.definitionPath, SceneAssetRefKind::File, "World", "world definition")) return false;
+        for (auto& layer : obj.world.layers) {
+            if (!visit(layer.albedoPath, SceneAssetRefKind::File, "Textures", "world albedo")) return false;
+            if (!visit(layer.normalPath, SceneAssetRefKind::File, "Textures", "world normal")) return false;
         }
     }
     if (obj.hasTerrain) {

@@ -19,24 +19,12 @@ out vec4 FragColor;
 in vec2 TexCoord;
 
 uniform sampler2D sourceTex;
-uniform sampler2D sceneDepth;
 
 // One texel step along the axis being blurred, in the SOURCE buffer's texel
 // size - which is half-resolution when the volumetric pass is, so this has to
 // be passed in rather than derived from the depth buffer.
 uniform vec2 blurDirection = vec2(0.0);
 uniform int radius = 3;
-uniform float nearPlane = 0.1;
-uniform float farPlane = 100.0;
-
-// Perspective depth is wildly non-linear, so comparing raw values would make
-// the edge test hypersensitive up close and useless far away.
-float linearizeDepth(float d)
-{
-    float z = d * 2.0 - 1.0;
-    return (2.0 * nearPlane * farPlane) /
-           (farPlane + nearPlane - z * (farPlane - nearPlane));
-}
 
 // Inf/NaN have an all-ones exponent. Tested on the bits so no compiler fast-math
 // assumption can fold the check away. One non-finite pixel would otherwise grow into
@@ -49,8 +37,10 @@ vec3 finiteOrZero(vec3 v)
 
 void main()
 {
-    vec3 centerColor = texture(sourceTex, TexCoord).rgb;
-    float centerDepth = linearizeDepth(texture(sceneDepth, TexCoord).r);
+    // rgb scattered light, a linear view depth (written by volumetric_frag.glsl).
+    vec4 center = texture(sourceTex, TexCoord);
+    vec3 centerColor = center.rgb;
+    float centerDepth = center.a;
 
     // Gaussian sigma tied to the radius, so widening the kernel widens the
     // falloff instead of flattening it into a box blur.
@@ -69,7 +59,8 @@ void main()
         // halves the loop count for free.
         for (int side = 0; side < 2; ++side) {
             vec2 uv = TexCoord + blurDirection * float(i) * (side == 0 ? 1.0 : -1.0);
-            float d = linearizeDepth(texture(sceneDepth, uv).r);
+            vec4 tap = texture(sourceTex, uv);
+            float d = tap.a;
 
             // Relative rather than absolute depth difference, which makes the
             // edge threshold scale-invariant: a 10cm gap matters at 1m and does
@@ -78,10 +69,10 @@ void main()
             float depthWeight = exp(-abs(d - centerDepth) / (centerDepth * 0.1 + 0.01));
             float w = spatial * depthWeight;
 
-            sum += texture(sourceTex, uv).rgb * w;
+            sum += tap.rgb * w;
             weightSum += w;
         }
     }
 
-    FragColor = vec4(finiteOrZero(sum / max(weightSum, 1e-4)), 1.0);
+    FragColor = vec4(finiteOrZero(sum / max(weightSum, 1e-4)), centerDepth);
 }

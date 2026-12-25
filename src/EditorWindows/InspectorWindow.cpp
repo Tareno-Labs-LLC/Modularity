@@ -14,6 +14,7 @@
 #include "RigSetupTransfer.h"
 #include "UnityAssetImport.h"
 #include "SceneObjectIcons.h"
+#include "GIBakeFields.h"
 #include "../../SpritesheetFormat.h"
 #include "DragPreviewOverlay.h"
 #include "imgui.h"
@@ -612,7 +613,9 @@ bool Engine::drawAssetReferenceSlot(const char* id,
                                     FileCategory expectedCategory,
                                     const char* typeName,
                                     fs::path& outAssigned,
-                                    const ReferenceSlotFilter& customFilter) {
+                                    const ReferenceSlotFilter& customFilter,
+                                    const char* iconPathOverride,
+                                    const ReferenceSlotExtraDrop* extraDrop) {
     outAssigned.clear();
     bool changed = false;
 
@@ -663,6 +666,10 @@ bool Engine::drawAssetReferenceSlot(const char* id,
         if (dragging->IsDataType("FILE_PATH") && dragging->Data) {
             dropCandidate = accepts(fs::path(static_cast<const char*>(dragging->Data)));
         }
+        if (extraDrop && extraDrop->payloadType && dragging->IsDataType(extraDrop->payloadType) &&
+            extraDrop->accepts && extraDrop->accepts(*dragging)) {
+            dropCandidate = true;
+        }
     }
 
     const ReferenceSlotFrame frame = BeginReferenceSlotFrame("##Slot", dropCandidate);
@@ -672,6 +679,11 @@ bool Engine::drawAssetReferenceSlot(const char* id,
     }
 
     if (ImGui::BeginDragDropTarget()) {
+        if (extraDrop && extraDrop->payloadType) {
+            if (const ImGuiPayload* extra = ImGui::AcceptDragDropPayload(extraDrop->payloadType)) {
+                if (extraDrop->accepts && extraDrop->accepts(*extra) && extraDrop->apply) extraDrop->apply(*extra);
+            }
+        }
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("FILE_PATH")) {
             const char* dropped = static_cast<const char*>(payload->Data);
             if (dropped && *dropped) {
@@ -700,7 +712,7 @@ bool Engine::drawAssetReferenceSlot(const char* id,
             }
         }
         if (!iconDrawn) {
-            Texture* icon = renderer.getTexture(AssetCategoryIconPath(expectedCategory),
+            Texture* icon = renderer.getTexture(iconPathOverride ? iconPathOverride : AssetCategoryIconPath(expectedCategory),
                                                 MaterialProperties::TextureFilter::Bilinear);
             if (icon && icon->GetID()) {
                 drawList->AddImage((ImTextureID)(intptr_t)icon->GetID(),
@@ -844,7 +856,16 @@ bool Engine::drawObjectReferenceSlot(const char* id,
                                      const char* label,
                                      int& targetId,
                                      int disallowId,
-                                     const char* typeName) {
+                                     const char* typeName,
+                                     const ObjectSlotFilter& accept,
+                                     const char* emptyIconPath,
+                                     const ReferenceSlotExtraDrop* extraDrop) {
+    auto acceptsObject = [&](int objectId) {
+        if (objectId == disallowId) return false;
+        if (!accept) return true;
+        const SceneObject* candidate = findObjectById(objectId);
+        return candidate && accept(*candidate);
+    };
     bool changed = false;
 
     ImGui::PushID(id);
@@ -867,7 +888,11 @@ bool Engine::drawObjectReferenceSlot(const char* id,
     bool dropCandidate = false;
     if (const ImGuiPayload* dragging = ImGui::GetDragDropPayload()) {
         if (dragging->IsDataType("SCENE_OBJECT") && dragging->DataSize == sizeof(int)) {
-            dropCandidate = (*static_cast<const int*>(dragging->Data) != disallowId);
+            dropCandidate = acceptsObject(*static_cast<const int*>(dragging->Data));
+        }
+        if (extraDrop && extraDrop->payloadType && dragging->IsDataType(extraDrop->payloadType) &&
+            extraDrop->accepts && extraDrop->accepts(*dragging)) {
+            dropCandidate = true;
         }
     }
 
@@ -878,10 +903,15 @@ bool Engine::drawObjectReferenceSlot(const char* id,
     }
 
     if (ImGui::BeginDragDropTarget()) {
+        if (extraDrop && extraDrop->payloadType) {
+            if (const ImGuiPayload* extra = ImGui::AcceptDragDropPayload(extraDrop->payloadType)) {
+                if (extraDrop->accepts && extraDrop->accepts(*extra) && extraDrop->apply) extraDrop->apply(*extra);
+            }
+        }
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("SCENE_OBJECT")) {
             if (payload->DataSize == sizeof(int)) {
                 const int droppedId = *static_cast<const int*>(payload->Data);
-                if (droppedId != disallowId && droppedId != targetId) {
+                if (acceptsObject(droppedId) && droppedId != targetId) {
                     targetId = droppedId;
                     current = findObjectById(targetId);
                     changed = true;
@@ -907,7 +937,7 @@ bool Engine::drawObjectReferenceSlot(const char* id,
                                            MaterialProperties::TextureFilter::Bilinear);
             }
         } else {
-            icon = renderer.getTexture("Resources/Engine-Root/Inspector/GameObject Icon.png",
+            icon = renderer.getTexture(emptyIconPath ? emptyIconPath : "Resources/Engine-Root/Inspector/GameObject Icon.png",
                                        MaterialProperties::TextureFilter::Bilinear);
         }
         if (icon && icon->GetID()) {
@@ -930,12 +960,12 @@ bool Engine::drawObjectReferenceSlot(const char* id,
         if (current) {
             ImGui::SetTooltip("%s\nClick to pick another, right-click for more.", current->name.c_str());
         } else {
-            ImGui::SetTooltip("Drag a SceneOBJ here, or click to pick one.");
+            ImGui::SetTooltip("Drag a %s here, or click to pick one.", typeLabel.c_str());
         }
     }
 
     SceneObject* editorSelection = findObjectById(selectedObjectId);
-    const bool canUseSelection = editorSelection && editorSelection->id != disallowId;
+    const bool canUseSelection = editorSelection && acceptsObject(editorSelection->id);
     if (ImGui::BeginPopupContextItem("##ObjectReferenceSlotMenu")) {
         ImGui::BeginDisabled(targetId < 0);
         if (ImGui::MenuItem("Clear")) {
@@ -980,7 +1010,7 @@ bool Engine::drawObjectReferenceSlot(const char* id,
         ImGui::Separator();
         ImGui::BeginChild("##ObjectReferenceSlotList", ImVec2(320.0f, 180.0f), false);
         for (const SceneObject& candidate : sceneObjects) {
-            if (candidate.id == disallowId) {
+            if (candidate.id == disallowId || (accept && !accept(candidate))) {
                 continue;
             }
             const std::string option = candidate.name + " (" + std::to_string(candidate.id) + ")";
@@ -1003,6 +1033,126 @@ bool Engine::drawObjectReferenceSlot(const char* id,
 
     ImGui::PopID();
     return changed;
+}
+// Script inspector fields (ModuCPP SceneObj/AudioSource/Scene/ModuOBJ fields) draw through the
+// same slots as the built-in components. Script refs are strings: "Object.ID-N" for objects.
+bool Engine::drawScriptObjectReferenceField(ScriptContext& ctx, const char* label, std::string& objectRef,
+                                            const char* typeName, int requiredComponent) {
+    int targetId = -1;
+    if (!objectRef.empty()) {
+        SceneObject* resolved = ctx.ResolveObjectRef(objectRef);
+        if (!resolved) resolved = ctx.FindObjectByName(objectRef);
+        if (resolved) targetId = resolved->id;
+    }
+    ObjectSlotFilter accept;
+    const char* emptyIcon = nullptr;
+    if (requiredComponent == 1) {
+        accept = [](const SceneObject& candidate) { return candidate.hasAudioSource; };
+        emptyIcon = "Resources/Engine-Root/Hierarchy/Component Audio Source.png";
+    }
+    const std::string id = std::string("##ScriptRef_") + (label ? label : "Object");
+    const int before = targetId;
+    if (!drawObjectReferenceSlot(id.c_str(), label, targetId, -1, typeName, accept, emptyIcon)) {
+        return false;
+    }
+    if (targetId == before) return false;
+    objectRef = targetId >= 0 ? std::string("Object.ID-") + std::to_string(targetId) : std::string();
+    return true;
+}
+
+bool Engine::drawScriptAssetReferenceField(const char* label, std::string& assetPath, int assetKind,
+                                           const char* typeName) {
+    FileCategory category = FileCategory::Unknown;
+    ReferenceSlotFilter filter;
+    const char* icon = nullptr;
+    switch (assetKind) {
+        case 1: category = FileCategory::Audio; break;
+        case 2: category = FileCategory::Scene; break;
+        // 3 (ModuOBJ) is handled below: it takes scene objects as well as packages.
+        case 4: category = FileCategory::Texture; break;
+        case 5: category = FileCategory::Model; break;
+        default: break;
+    }
+    const std::string id = std::string("##ScriptAsset_") + (label ? label : "Asset");
+    auto relativeToProject = [&](const fs::path& path) {
+        std::string result = path.generic_string();
+        const fs::path root = projectManager.currentProject.projectPath;
+        if (!root.empty()) {
+            std::error_code ec;
+            const fs::path relative = fs::relative(path, root, ec);
+            if (!ec && !relative.empty() && *relative.begin() != "..") result = relative.generic_string();
+        }
+        return result;
+    };
+    if (assetKind == 3) {
+        // A ModuOBJ is a SceneOBJ or a packaged .moduobj (an object saved as its own little
+        // scene). The slot takes either drop and shows whichever one is assigned:
+        // "Object.ID-N" for a scene object, a project-relative path for a package.
+        auto isModuObjFile = [](const fs::path& candidate) {
+            std::string ext = candidate.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            return ext == ".moduobj";
+        };
+        bool extraHit = false;
+        std::string extraValue;
+        if (assetPath.rfind("Object.", 0) == 0) {
+            int targetId = -1;
+            const std::string idText = assetPath.rfind("Object.ID-", 0) == 0 ? assetPath.substr(10) : std::string();
+            if (!idText.empty() && std::all_of(idText.begin(), idText.end(), ::isdigit)) targetId = std::atoi(idText.c_str());
+            ReferenceSlotExtraDrop fileDrop;
+            fileDrop.payloadType = "FILE_PATH";
+            fileDrop.accepts = [&](const ImGuiPayload& payload) {
+                return payload.Data && isModuObjFile(fs::path(static_cast<const char*>(payload.Data)));
+            };
+            fileDrop.apply = [&](const ImGuiPayload& payload) {
+                extraHit = true;
+                extraValue = relativeToProject(fs::path(static_cast<const char*>(payload.Data)));
+            };
+            const int before = targetId;
+            const bool changed = drawObjectReferenceSlot(id.c_str(), label, targetId, -1, typeName, {},
+                                                         "Resources/Engine-Root/Inspector/GameObject Icon.png", &fileDrop);
+            if (extraHit) { assetPath = extraValue; return true; }
+            if (!changed || targetId == before) return false;
+            assetPath = targetId >= 0 ? "Object.ID-" + std::to_string(targetId) : std::string();
+            return true;
+        }
+        ReferenceSlotExtraDrop objectDrop;
+        objectDrop.payloadType = "SCENE_OBJECT";
+        objectDrop.accepts = [](const ImGuiPayload& payload) { return payload.DataSize == sizeof(int); };
+        objectDrop.apply = [&](const ImGuiPayload& payload) {
+            extraHit = true;
+            extraValue = "Object.ID-" + std::to_string(*static_cast<const int*>(payload.Data));
+        };
+        fs::path assigned;
+        const bool changed = drawAssetReferenceSlot(id.c_str(), label, assetPath, FileCategory::Unknown, typeName, assigned,
+                                                    isModuObjFile, "Resources/Engine-Root/Inspector/GameObject Icon.png",
+                                                    &objectDrop);
+        if (extraHit) { assetPath = extraValue; return true; }
+        if (!changed) return false;
+        const std::string next = assigned.empty() ? std::string() : relativeToProject(assigned);
+        if (next == assetPath) return false;
+        assetPath = next;
+        return true;
+    }
+    fs::path assigned;
+    if (!drawAssetReferenceSlot(id.c_str(), label, assetPath, category, typeName, assigned, filter, icon)) {
+        return false;
+    }
+    // Store project-relative paths so the script's value survives moving the project
+    // (or opening it on another OS).
+    std::string next;
+    if (!assigned.empty()) {
+        next = assigned.generic_string();
+        const fs::path root = projectManager.currentProject.projectPath;
+        if (!root.empty()) {
+            std::error_code ec;
+            const fs::path relative = fs::relative(assigned, root, ec);
+            if (!ec && !relative.empty() && *relative.begin() != "..") next = relative.generic_string();
+        }
+    }
+    if (next == assetPath) return false;
+    assetPath = next;
+    return true;
 }
 #pragma endregion
 
@@ -1869,6 +2019,10 @@ void Engine::renderInspectorPanel() {
         static_assert(std::is_trivially_copyable<MaterialProperties>::value,
                       "Material preview signature hashes MaterialProperties byte-wise");
         uint64_t seed = 1469598103934665603ull;
+#if !MODULARITY_RUNTIME_ONLY
+        // Preview targets are released on project close and GL may reuse their names.
+        seed = mix64(seed, sceneSwitchCounter);
+#endif
         std::array<unsigned char, sizeof(MaterialProperties)> materialBytes{};
         std::memcpy(materialBytes.data(), &material, sizeof(MaterialProperties));
         for (unsigned char byte : materialBytes) {
@@ -4402,6 +4556,7 @@ void Engine::renderInspectorPanel() {
     const bool sharedLight = allSelected([](const SceneObject& candidate) { return candidate.hasLight; });
     const bool sharedLight2D = allSelected([](const SceneObject& candidate) { return candidate.hasLight2D; });
     const bool sharedReflectionCast = allSelected([](const SceneObject& candidate) { return candidate.hasReflectionCast; });
+    const bool sharedBakeConfig = allSelected([](const SceneObject& candidate) { return candidate.hasBakeConfig; });
     const bool sharedInstancer = allSelected([](const SceneObject& candidate) { return candidate.hasInstancer; });
     const bool sharedTerrain = allSelected([](const SceneObject& candidate) { return candidate.hasTerrain; });
     const bool sharedShadowCaster2D = allSelected([](const SceneObject& candidate) { return candidate.hasShadowCaster2D; });
@@ -4471,6 +4626,7 @@ void Engine::renderInspectorPanel() {
         hasMixedSelected([](const SceneObject& candidate) { return candidate.hasLight; }) ||
         hasMixedSelected([](const SceneObject& candidate) { return candidate.hasLight2D; }) ||
         hasMixedSelected([](const SceneObject& candidate) { return candidate.hasReflectionCast; }) ||
+        hasMixedSelected([](const SceneObject& candidate) { return candidate.hasBakeConfig; }) ||
         hasMixedSelected([](const SceneObject& candidate) { return candidate.hasInstancer; }) ||
         hasMixedSelected([](const SceneObject& candidate) { return candidate.hasTerrain; }) ||
         hasMixedSelected([](const SceneObject& candidate) { return candidate.hasShadowCaster2D; }) ||
@@ -4789,16 +4945,20 @@ void Engine::renderInspectorPanel() {
     std::string scriptPasteInsertAnchorKey;
     bool inspectorOrderChanged = false;
     EnsureInspectorComponentMetadata(obj);
-    static bool inspectorHistoryPending = false;
-    static SceneSnapshot inspectorHistoryBefore;
+#if !MODULARITY_RUNTIME_ONLY
+    // Record the first change immediately. Only subsequent frames of the same
+    // interaction may reuse that entry, even if focus moves directly to another field.
+    static ImGuiID editWidget = 0;
+    static int editObject = -1;
+    static uint32_t editPush = 0;
+    static uint32_t editRestore = 0;
+    const uint32_t pushesBeforeInspector = undoPushCounter;
+    const bool continuingEdit = editWidget != 0 && editWidget == ImGui::GetActiveID() &&
+        editObject == obj.id && editPush == undoPushCounter && editRestore == sceneRestoreCounter &&
+        !ImGui::GetCurrentContext()->ActiveIdIsJustActivated && !ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (!continuingEdit) editWidget = 0;
 
-    // Inspector undo needs the scene as it was *before* an edit, but a SceneSnapshot deep-copies
-    // every SceneObject (5.8 KB each, plus every non-empty string/keyframe/bone-matrix buffer) and
-    // the mesh-edit asset. Capturing one unconditionally meant paying that on every frame an object
-    // was selected and throwing it away on the frames nothing was edited, which is nearly all of
-    // them. An inspector widget can only report a change while the user is driving this panel, and
-    // the snapshot is only consumed on the first changed frame (see inspectorHistoryPending below),
-    // so capture it only when both of those hold.
+    // Avoid copying the entire scene on idle frames and during sustained drags.
     const ImGuiIO& inspectorIo = ImGui::GetIO();
     bool inspectorInputActivity =
         ImGui::IsAnyItemActive() ||                   // drag/slider/input already being manipulated
@@ -4818,11 +4978,13 @@ void Engine::renderInspectorPanel() {
         ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) ||
         ImGui::GetDragDropPayload() != nullptr;
     const bool inspectorFrameBeforeValid =
-        !inspectorHistoryPending && inspectorInputActivity && inspectorTargeted;
+        !continuingEdit && inspectorInputActivity && inspectorTargeted;
     SceneSnapshot inspectorFrameBefore;
     if (inspectorFrameBeforeValid) {
         inspectorFrameBefore = captureSceneSnapshot();
     }
+
+#endif
 
     // Multi-select propagation diffs the primary object against its own pre-frame state. That needs
     // one object rather than the whole scene, and it has to stay available on the frames the undo
@@ -4843,7 +5005,7 @@ void Engine::renderInspectorPanel() {
 
     auto componentIconForId = [&](const std::string& key) -> InspectorUiIcon {
         if (key == "Camera" || key == "CameraFollow2D") return iconCompCamera;
-        if (key == "Light" || key == "Light2D" || key == "ShadowCaster2D") return iconCompLight;
+        if (key == "Light" || key == "BakeConfig" || key == "Light2D" || key == "ShadowCaster2D") return iconCompLight;
         if (key == "PostFX") return iconCompVolume;
         if (key == "AudioSource" || key == "ReverbZone" || key == "AudioFX") return iconCompAudio;
         if (key == "Renderer" || key == "Terrain" || key == "Instancer") return iconCompMesh;
@@ -5142,6 +5304,7 @@ void Engine::renderInspectorPanel() {
         CameraFollow2D,
         PostFX,
         ReflectionCast,
+        BakeConfig,
         Instancer,
         Terrain,
         Renderer,
@@ -5198,6 +5361,7 @@ void Engine::renderInspectorPanel() {
         CameraFollow2DComponent cameraFollow2D;
         PostFXSettings postFx;
         ReflectionCastComponent reflectionCast;
+        BakeConfigComponent bakeConfig;
         InstancerComponent instancer;
         TerrainComponent terrain;
         InspectorRendererClipboardData renderer;
@@ -8410,6 +8574,56 @@ void Engine::renderInspectorPanel() {
                     ImGui::SetTooltip("Outbound byte budget per second. 0 = unlimited.\n"
                                       "Updates over budget are dropped, not queued.");
                 }
+
+                // Spawn / despawn effect: how networked objects (player avatars) appear
+                // and disappear. Digital Materialize sweeps a glowing scanline front up
+                // the object; the despawn runs it in reverse so the object dissolves.
+                fieldRow("Spawn Effect");
+                {
+                    const char* effectNames[] = {"None", "Digital Materialize"};
+                    int effectIndex = std::clamp(mgr.spawnEffect, 0, 1);
+                    ImGui::SetNextItemWidth(-1);
+                    if (ImGui::Combo("##NetSpawnEffect", &effectIndex, effectNames, 2)) {
+                        mgr.spawnEffect = effectIndex;
+                        changed = true;
+                    }
+                }
+                if (mgr.spawnEffect != 0) {
+                    fieldRow("Spawn Duration (s)");
+                    if (ImGui::DragFloat("##NetSpawnDur", &mgr.spawnEffectDuration, 0.05f, 0.1f, 10.0f, "%.2f")) {
+                        mgr.spawnEffectDuration = std::clamp(mgr.spawnEffectDuration, 0.1f, 10.0f);
+                        changed = true;
+                    }
+                    fieldRow("Despawn Duration (s)");
+                    if (ImGui::DragFloat("##NetDespawnDur", &mgr.despawnEffectDuration, 0.05f, 0.1f, 10.0f, "%.2f")) {
+                        mgr.despawnEffectDuration = std::clamp(mgr.despawnEffectDuration, 0.1f, 10.0f);
+                        changed = true;
+                    }
+                    fieldRow("Effect Color");
+                    ImGui::SetNextItemWidth(-1);
+                    if (ImGui::ColorEdit3("##NetSpawnColor", &mgr.spawnEffectColor.x,
+                                          ImGuiColorEditFlags_NoInputs)) {
+                        changed = true;
+                    }
+                    fieldRow("Effect Height (m)");
+                    if (ImGui::DragFloat("##NetSpawnHeight", &mgr.spawnEffectHeight, 0.05f, 0.1f, 50.0f, "%.2f")) {
+                        mgr.spawnEffectHeight = std::clamp(mgr.spawnEffectHeight, 0.1f, 50.0f);
+                        changed = true;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("World-space height the effect sweeps over, from the object's origin up.");
+                    }
+                    fieldRow("Edge Width");
+                    if (ImGui::DragFloat("##NetSpawnEdge", &mgr.spawnEffectEdge, 0.005f, 0.01f, 0.5f, "%.3f")) {
+                        mgr.spawnEffectEdge = std::clamp(mgr.spawnEffectEdge, 0.01f, 0.5f);
+                        changed = true;
+                    }
+                }
+                if (boolRow("Despawn On Owner Leave", &mgr.despawnOnOwnerLeave)) changed = true;
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Remove everything a player spawned when they leave the room.\n"
+                                      "Off hands their objects to the host instead.");
+                }
                 endCompFields();
             }
             ImGui::PopID();
@@ -11428,6 +11642,150 @@ void Engine::renderInspectorPanel() {
         ImGui::PopStyleColor();
     }
 
+    if (inspectorComponentKey == "bake_config" && obj.hasBakeConfig && sharedBakeConfig) {
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.55f, 0.45f, 0.24f, 1.0f));
+        bool changed = false;
+        bool removeBakeConfig = false;
+        BakeConfigComponent& bake = obj.bakeConfig;
+        const auto pasteBake = [&]() {
+            // Settings travel, the bakes themselves belong to the area they were made for.
+            std::vector<BakeConfigVariant> old = std::move(bake.variants);
+            bake = inspectorClipboard.bakeConfig;
+            for (size_t i = 0; i < bake.variants.size(); ++i) {
+                bake.variants[i].bakePath = i < old.size() ? old[i].bakePath : std::string();
+            }
+            changed = true;
+        };
+        auto header = drawComponentHeader(Loc::T("COMPONENT_BAKE_CONFIG", "Bake Config"), "BakeConfig", "bake_config", &bake.enabled, true, [&]() {
+            drawStandardComponentMenu(
+                "bake_config",
+                "Copy Component Values",
+                "Paste Component Values as New",
+                "Paste Component Values as Value Overrides",
+                inspectorClipboard.kind == InspectorClipboardKind::BakeConfig,
+                [&]() { bake = BakeConfigComponent{}; changed = true; },
+                [&]() { inspectorClipboard.kind = InspectorClipboardKind::BakeConfig; inspectorClipboard.bakeConfig = bake; },
+                [&]() { obj.hasBakeConfig = true; pasteBake(); },
+                pasteBake,
+                removeBakeConfig);
+        });
+        if (header.enabledChanged) changed = true;
+        if (header.open) {
+            InspectorBodyScope _ibs(*this);
+            ImGui::PushID("BakeConfig");
+            const auto editName = [](const char* id, const char* hint, std::string& value) {
+                char buffer[96];
+                std::snprintf(buffer, sizeof(buffer), "%s", value.c_str());
+                if (!ImGui::InputTextWithHint(id, hint, buffer, sizeof(buffer))) return false;
+                value = buffer;
+                return true;
+            };
+            if (beginCompFields("##Fields_BakeConfig")) {
+                fieldRow("Tag");
+                if (editName("##BakeTag", "Area name", bake.tag)) changed = true;
+                fieldRow("Probe Spacing");
+                if (ImGui::DragFloat("##BakeSpacing", &bake.probeSpacing, 0.01f, 0.0f, 4.0f,
+                                     bake.probeSpacing > 0.0f ? "%.2f m" : "Scene Setting")) {
+                    bake.probeSpacing = bake.probeSpacing <= 0.0f ? 0.0f : std::clamp(bake.probeSpacing, 0.05f, 4.0f);
+                    changed = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("Distance between light probes in this area; 0 uses the scene's.\n"
+                                      "Smaller gives sharper light and shadow edges. Every area has its\n"
+                                      "own probe budget (2 million with Baked lights), so a small area\n"
+                                      "can go much finer than a whole-scene bake.");
+                }
+                fieldRow("Bake Resolution");
+                if (GIBakeResolutionField("##BakeAreaResolution", bake.resolution, true)) changed = true;
+                if (boolRow("Include Surroundings", &bake.includeSurroundings)) changed = true;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("On: walls and lights outside this area still block, bounce and light it.\n"
+                                      "Off: only what is under this object counts, as if the rest were gone.");
+                }
+                if (boolRow("Keep Variants Loaded", &bake.keepVariantsLoaded)) changed = true;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("On: every variant stays in video memory and switches instantly.\n"
+                                      "Off: only the current one does; the next is loaded in the background\n"
+                                      "when needed and swaps in a moment later.");
+                }
+                endCompFields();
+            }
+
+            const bool canBake = renderer.giSupported() && bake.enabled;
+            ImGui::SeparatorText("Variants");
+            int removeVariant = -1;
+            for (size_t v = 0; v < bake.variants.size(); ++v) {
+                BakeConfigVariant& variant = bake.variants[v];
+                ImGui::PushID(static_cast<int>(v));
+                const Renderer::BakeAreaInfo info = renderer.bakeAreaInfo(obj.id, static_cast<int>(v));
+                if (beginCompFields("##VariantFields")) {
+                    fieldRow("Name");
+                    if (editName("##VariantName", "Day, Night...", variant.name)) changed = true;
+                    fieldRow("When Enabled");
+                    if (drawObjectReferenceSlot("Condition", "", variant.conditionObjectId, obj.id, "Always")) changed = true;
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("This variant is shown while that object is enabled, for example the\n"
+                                          "parent of the night lights. Baking it switches that object on and\n"
+                                          "the other variants' objects off, then puts everything back.\n"
+                                          "Empty: used when no other variant applies.");
+                    }
+                    fieldRow("Status");
+                    if (variant.bakePath.empty()) ImGui::TextDisabled("Not baked");
+                    else if (info.failed) ImGui::TextColored(ImVec4(0.95f, 0.4f, 0.4f, 1.0f), "Could not load %s", variant.bakePath.c_str());
+                    else if (info.valid) ImGui::TextWrapped("%s, %dx%dx%d probes at %.2f m, %.0f MB",
+                                                            info.shown ? "In use" : "Loaded", info.dims.x, info.dims.y, info.dims.z,
+                                                            info.spacing, static_cast<double>(info.gpuBytes) / (1024.0 * 1024.0));
+                    else ImGui::TextDisabled("Baked, not loaded");
+                    endCompFields();
+                }
+                ImGui::BeginDisabled(!canBake);
+                if (ImGui::Button("Bake")) requestGIBakeArea(obj.id, static_cast<int>(v));
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(variant.bakePath.empty());
+                if (ImGui::Button("Clear")) {
+                    variant.bakePath.clear();
+                    changed = true;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(bake.variants.size() <= 1);
+                if (ImGui::Button("Remove")) removeVariant = static_cast<int>(v);
+                ImGui::EndDisabled();
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            if (removeVariant >= 0) {
+                bake.variants.erase(bake.variants.begin() + removeVariant);
+                changed = true;
+            }
+            if (ImGui::Button("Add Variant") && bake.variants.size() < 64) {
+                BakeConfigVariant fresh;
+                fresh.name = "Variant " + std::to_string(bake.variants.size() + 1);
+                bake.variants.push_back(std::move(fresh));
+                changed = true;
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!canBake);
+            if (ImGui::Button("Bake All Variants")) requestGIBakeArea(obj.id);
+            ImGui::EndDisabled();
+            if (!renderer.giSupported()) ImGui::TextWrapped("Baking needs compute shaders: %s", renderer.giUnsupportedReason().c_str());
+            if (!renderer.giBakeStatusText.empty()) ImGui::TextWrapped("%s", renderer.giBakeStatusText.c_str());
+            ImGui::PopID();
+        }
+        if (removeBakeConfig) {
+            obj.hasBakeConfig = false;
+            obj.bakeConfig = BakeConfigComponent{};
+            changed = true;
+        }
+        if (changed) {
+            renderer.rescanBakeAreas();
+            projectManager.currentProject.hasUnsavedChanges = true;
+        }
+        ImGui::PopStyleColor();
+    }
+
     if (inspectorComponentKey == "instancer" && obj.hasInstancer && sharedInstancer) {
         ImGui::Dummy(ImVec2(0.0f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.30f, 0.48f, 0.30f, 1.0f));
@@ -12177,6 +12535,119 @@ void Engine::renderInspectorPanel() {
         ImGui::PopStyleColor();
     }
 
+    if (inspectorComponentKey == "world" && obj.hasWorld) {
+        // Streamed open world (src/World, docs/World.md): settings only; tiles are created at runtime.
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        bool worldChanged = false;
+        bool removeWorld = false;
+        WorldComponent& wc = obj.world;
+        auto worldHeader = drawComponentHeader("World (Streamed Open World)", "World", "world", &wc.enabled, true, [&]() {
+            if (ImGui::MenuItem("Reset Settings")) {
+                const std::string keepPath = wc.definitionPath;
+                wc = WorldComponent{};
+                wc.definitionPath = keepPath;
+                worldChanged = true;
+            }
+            if (ImGui::MenuItem("Remove Component")) removeWorld = true;
+        });
+        if (worldHeader.enabledChanged) worldChanged = true;
+        if (worldHeader.open) {
+            InspectorBodyScope _ibs(*this);
+            ImGui::PushID("World");
+            char pathBuf[512];
+            std::snprintf(pathBuf, sizeof(pathBuf), "%s", wc.definitionPath.c_str());
+            if (ImGui::InputText("Definition (.moduworld)", pathBuf, sizeof(pathBuf))) {
+                wc.definitionPath = pathBuf;
+                worldChanged = true;
+            }
+            ImGui::TextDisabled("Geography, coastline, regions, reservations: edit the .moduworld text file; it reloads when the path changes.");
+            if (ImGui::CollapsingHeader("Streaming", ImGuiTreeNodeFlags_DefaultOpen)) {
+                worldChanged |= ImGui::DragFloat("View Distance (m)", &wc.viewDistance, 50.0f, 1000.0f, 60000.0f, "%.0f");
+                worldChanged |= ImGui::DragFloat("Collision Distance (m)", &wc.collisionDistance, 10.0f, 100.0f, 3000.0f, "%.0f");
+                worldChanged |= ImGui::DragFloat("Split Factor", &wc.splitFactor, 0.02f, 1.1f, 4.0f, "%.2f");
+                worldChanged |= ImGui::DragInt("Max Collision Tiles", &wc.maxCollisionTiles, 1.0f, 4, 256);
+                worldChanged |= ImGui::DragInt("Hidden Tile Cache", &wc.tileCacheSize, 1.0f, 8, 600);
+                worldChanged |= ImGui::DragInt("Tiles Integrated / Frame", &wc.tilesPerFrame, 0.1f, 1, 16);
+                worldChanged |= ImGui::DragInt("Worker Threads", &wc.workerThreads, 0.1f, 1, 8);
+                worldChanged |= ImGui::Checkbox("Stream In Editor", &wc.streamInEditor);
+                worldChanged |= ImGui::Checkbox("Tint Tiles By Level (debug)", &wc.showTileBounds);
+                ImGui::TextDisabled("Tile resolution changes need a scene reload (%d samples per side).", wc.fineResolution);
+            }
+            if (ImGui::CollapsingHeader("Vegetation", ImGuiTreeNodeFlags_DefaultOpen)) {
+                char libBuf[256];
+                std::snprintf(libBuf, sizeof(libBuf), "%s", wc.vegetationLibrary.c_str());
+                if (ImGui::InputText("Library Object (Instancer)", libBuf, sizeof(libBuf))) { wc.vegetationLibrary = libBuf; worldChanged = true; }
+                worldChanged |= ImGui::DragFloat("Density Multiplier", &wc.vegetationDensity, 0.01f, 0.0f, 2.0f);
+                worldChanged |= ImGui::DragFloat("Dense Forest (trees / ha)", &wc.forestMaxTreesPerHectare, 5.0f, 50.0f, 2000.0f, "%.0f");
+                worldChanged |= ImGui::SliderInt("Impostor Tile Levels", &wc.treeBillboardLevels, 0, 5);
+                worldChanged |= ImGui::DragFloat("Mesh Trees Full Until (m)", &wc.treeMeshDistance, 1.0f, 5.0f, 400.0f, "%.0f");
+                worldChanged |= ImGui::DragFloat("Mesh Trees End (m)", &wc.treeMeshFadeDistance, 1.0f, 10.0f, 800.0f, "%.0f");
+            }
+            if (ImGui::CollapsingHeader("Grass")) {
+                worldChanged |= ImGui::DragFloat("Grass Distance (m)", &wc.grassDistance, 1.0f, 10.0f, 300.0f, "%.0f");
+                worldChanged |= ImGui::DragFloat("Grass Density", &wc.grassDensityScale, 0.01f, 0.0f, 3.0f);
+                worldChanged |= ImGui::ColorEdit3("Blade Base", &wc.grassBaseColor.x);
+                worldChanged |= ImGui::ColorEdit3("Blade Tip", &wc.grassTipColor.x);
+                worldChanged |= ImGui::ColorEdit3("Dry Patches", &wc.grassDryColor.x);
+            }
+            if (ImGui::CollapsingHeader("Streetlights (night)")) {
+                worldChanged |= ImGui::DragFloat("Strength (0 = off)", &wc.streetlightStrength, 0.01f, 0.0f, 2.0f);
+                worldChanged |= ImGui::DragFloat("Pooled Light Intensity", &wc.streetlightIntensity, 0.05f, 0.0f, 50.0f);
+                worldChanged |= ImGui::DragFloat("Pooled Light Range (m)", &wc.streetlightRange, 0.5f, 3.0f, 100.0f);
+                ImGui::TextDisabled("The 16 nearest lamps use the scene's 'Streetlight Pool NN' point lights; no shadows.");
+            }
+            if (ImGui::CollapsingHeader("Mall Reservation Override")) {
+                worldChanged |= ImGui::Checkbox("Override Definition", &wc.overrideMall);
+                ImGui::BeginDisabled(!wc.overrideMall);
+                worldChanged |= ImGui::DragFloat2("Center (X, Z)", &wc.mallCenter.x, 1.0f);
+                worldChanged |= ImGui::DragFloat2("Half Size (X, Z)", &wc.mallHalfSize.x, 1.0f, 10.0f, 5000.0f);
+                worldChanged |= ImGui::DragFloat("Rotation (deg)", &wc.mallRotationDegrees, 0.5f, -180.0f, 180.0f);
+                ImGui::EndDisabled();
+            }
+            if (ImGui::CollapsingHeader("Ocean", ImGuiTreeNodeFlags_DefaultOpen)) {
+                worldChanged |= ImGui::Checkbox("Ocean Enabled", &wc.oceanEnabled);
+                worldChanged |= ImGui::DragFloat("Wave Amplitude", &wc.oceanWaveAmplitude, 0.01f, 0.0f, 5.0f);
+                worldChanged |= ImGui::DragFloat("Wave Length", &wc.oceanWaveLength, 0.01f, 0.2f, 4.0f);
+                worldChanged |= ImGui::DragFloat("Wave Speed", &wc.oceanWaveSpeed, 0.01f, 0.0f, 4.0f);
+                worldChanged |= ImGui::DragFloat("Wind Direction (deg)", &wc.oceanWindDegrees, 0.5f, -180.0f, 360.0f);
+                worldChanged |= ImGui::DragFloat("Choppiness", &wc.oceanChoppiness, 0.01f, 0.0f, 2.0f);
+                worldChanged |= ImGui::DragFloat("Clarity (m)", &wc.oceanClarity, 0.1f, 0.5f, 100.0f);
+                worldChanged |= ImGui::DragFloat("Foam", &wc.oceanFoam, 0.01f, 0.0f, 2.0f);
+                worldChanged |= ImGui::DragFloat("Reflection", &wc.oceanReflection, 0.01f, 0.0f, 2.0f);
+                worldChanged |= ImGui::SliderInt("Quality (0 Quest .. 2 PC)", &wc.oceanQuality, 0, 2);
+                worldChanged |= ImGui::ColorEdit3("Shallow Colour", &wc.oceanShallowColor.x);
+                worldChanged |= ImGui::ColorEdit3("Deep Colour", &wc.oceanDeepColor.x);
+            }
+            if (ImGui::CollapsingHeader("Ground Layers (R grass, G forest floor, B sand, A rock)")) {
+                static const char* const kLayerNames[4] = {"Grass", "Forest Floor", "Sand", "Rock"};
+                for (int li = 0; li < 4; ++li) {
+                    ImGui::PushID(li);
+                    TerrainLayer& layer = wc.layers[li];
+                    ImGui::TextUnformatted(kLayerNames[li]);
+                    char a[512], n[512];
+                    std::snprintf(a, sizeof(a), "%s", layer.albedoPath.c_str());
+                    std::snprintf(n, sizeof(n), "%s", layer.normalPath.c_str());
+                    if (ImGui::InputText("Albedo", a, sizeof(a))) { layer.albedoPath = a; worldChanged = true; }
+                    if (ImGui::InputText("Normal", n, sizeof(n))) { layer.normalPath = n; worldChanged = true; }
+                    worldChanged |= ImGui::DragFloat("Tiling (m)", &layer.tiling, 0.05f, 0.1f, 100.0f);
+                    worldChanged |= ImGui::DragFloat("Normal Strength", &layer.normalStrength, 0.01f, 0.0f, 3.0f);
+                    worldChanged |= ImGui::ColorEdit3("Tint", &layer.tint.x);
+                    ImGui::PopID();
+                }
+                ImGui::TextDisabled("Only ambientCG / Poly Haven / approved project textures (see CHIMPVILLE_ASSET_MANIFEST.md).");
+            }
+            ImGui::PopID();
+        }
+        if (removeWorld) {
+            obj.hasWorld = false;
+            obj.world = WorldComponent{};
+            worldChanged = true;
+        }
+        if (worldChanged) {
+            projectManager.currentProject.hasUnsavedChanges = true;
+        }
+    }
+
     if (inspectorComponentKey == "renderer" && obj.hasRenderer && sharedRenderer) {
         ImGui::Dummy(ImVec2(0.0f, 1.0f));
         bool rendererChanged = false;
@@ -12617,6 +13088,12 @@ void Engine::renderInspectorPanel() {
                 }
                 if (boolRow(Loc::T("COMPONENT_LIGHT_CAST_SHADOWS", "Cast Shadows"), &obj.light.castShadows)) { changed = true; }
                 if (obj.light.castShadows) {
+                    if (boolRow(Loc::T("COMPONENT_LIGHT_VOLUMETRIC", "Volumetric"), &obj.light.volumetric)) { changed = true; }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Show this light's shafts when Volumetric Lighting is on in the Environment.\n"
+                                          "Turn it off for lights that do not need them: each one costs GPU time,\n"
+                                          "and the whole pass is skipped once no active light uses it.");
+                    }
                     bool useGlobalShadowResolution = (obj.light.shadowResolution <= 0);
                     if (boolRow(Loc::T("COMPONENT_LIGHT_USE_GLOBAL_RESOLUTION", "Use Global Resolution"), &useGlobalShadowResolution)) {
                         obj.light.shadowResolution = useGlobalShadowResolution ? 0 : renderer.getShadowMapResolution();
@@ -14012,9 +14489,21 @@ void Engine::renderInspectorPanel() {
             UpdateLegacyTypeFromComponents(obj);
             componentChanged = true;
         });
+        addEntry("Rendering/Bake Config", !obj.hasBakeConfig, [&]() {
+            obj.hasBakeConfig = true;
+            obj.bakeConfig = BakeConfigComponent{};
+            obj.bakeConfig.tag = obj.name;
+            componentChanged = true;
+        });
         addEntry("Rendering/Instancer", !obj.hasInstancer, [&]() {
             obj.hasInstancer = true;
             obj.instancer = InstancerComponent{};
+            componentChanged = true;
+        });
+        addEntry("Rendering/World (Streamed Open World)", !obj.hasWorld, [&]() {
+            obj.hasWorld = true;
+            obj.world = WorldComponent{};
+            obj.world.definitionPath = "Assets/World/World.moduworld";
             componentChanged = true;
         });
         addEntry("Rendering/Terrain", !obj.hasTerrain, [&]() {
@@ -15812,6 +16301,7 @@ void Engine::renderInspectorPanel() {
             APPLY_CHANGED_COMPONENT_FIELD(light, shadowOpacityMaxDistance);
             APPLY_CHANGED_COMPONENT_FIELD(light, shadowOpacityFadeIn);
             APPLY_CHANGED_COMPONENT_FIELD(light, shadowOpacityFadeOut);
+            APPLY_CHANGED_COMPONENT_FIELD(light, volumetric);
             APPLY_CHANGED_COMPONENT_FIELD(light, enabled);
         }
 
@@ -16101,6 +16591,7 @@ void Engine::renderInspectorPanel() {
         }
     }
 
+#if !MODULARITY_RUNTIME_ONLY
     const bool inspectorChanged =
         objectNameChanged || objectEnabledChanged || objectInvariableChanged || objectIconChanged ||
         objectLayerChanged || objectTagChanged || objectTransformChanged || uiSectionChanged || colliderSectionChanged ||
@@ -16113,15 +16604,16 @@ void Engine::renderInspectorPanel() {
         light2DSectionChanged || shadowCaster2DSectionChanged || scriptsChanged ||
         inspectorOrderChanged || componentChanged;
 
-    if (inspectorChanged && !inspectorHistoryPending && inspectorFrameBeforeValid) {
-        inspectorHistoryBefore = std::move(inspectorFrameBefore);
-        inspectorHistoryPending = true;
+    // Some tools (terrain, instancing) already recorded their own action.
+    if (inspectorChanged && inspectorFrameBeforeValid && pushesBeforeInspector == undoPushCounter) {
+        pushUndoSnapshot(std::move(inspectorFrameBefore), "inspectorEdit");
+        editWidget = ImGui::GetActiveID();
+        editObject = obj.id;
+        editPush = undoPushCounter;
+        editRestore = sceneRestoreCounter;
     }
-    if (inspectorHistoryPending && !ImGui::IsAnyItemActive()) {
-        pushUndoSnapshot(std::move(inspectorHistoryBefore), "inspectorEdit");
-        inspectorHistoryBefore = {};
-        inspectorHistoryPending = false;
-    }
+    if (editWidget != ImGui::GetActiveID()) editWidget = 0;
+#endif
 
     if (browserHasAudio) {
         ImGui::Spacing();

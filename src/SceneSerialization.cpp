@@ -416,7 +416,7 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
             "hasRenderer",
             "",
             {"renderType", "faceCamera", "meshPath", "meshSourceIndex"},
-            {},
+            {"mirror"},
             {},
             {
                 {"renderType", "type"},
@@ -1098,11 +1098,31 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
             {}
         },
         {
+            "BakeConfig",
+            "hasBakeConfig",
+            "bakeConfigEnabled",
+            {},
+            {"bakeConfig"},
+            {},
+            {},
+            {}
+        },
+        {
             "Terrain",
             "hasTerrain",
             "terrainEnabled",
             {},
             {"terrain"},
+            {},
+            {},
+            {}
+        },
+        {
+            "World",
+            "hasWorld",
+            "worldEnabled",
+            {},
+            {"world"},
             {},
             {},
             {}

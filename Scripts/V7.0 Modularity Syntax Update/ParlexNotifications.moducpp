@@ -1,0 +1,122 @@
+add ModuCPP;
+add Parlex;
+
+// ParlexNotifications - the popup notification system.
+//
+// Drives the "Notification Popout" object: shows a queued notification, holds it,
+// hides it, then shows the next one. Anything can queue a popup with
+//     ParlexNotify.Push("Title", "Body", "info", 5.0f);
+// and this script queues the built-in ones itself:
+//   - sign-in success (and "new player"),
+//   - friends coming online,
+//   - the console's announcement / "the game was updated" after an update,
+//   - "Moderator tools unlocked" when the player owns a moderator item.
+//
+// Assign Popup Root (the whole popout), Popup Text (the Notification Text object) and
+// optionally Popup Icon (tinted per kind). Needs ParlexBootstrap in the scene.
+public class ParlexNotifications : ModuNode {
+    [Header("Popup objects")]
+    public SceneObj popupRoot, popupText, popupIcon;
+
+    [Header("Timing")]
+    [Slider(1, 15)] public float defaultSeconds = 5;
+    [Slider(0, 2)]  public float gapSeconds = 0.4f;
+
+    [Header("Built-in notifications")]
+    public bool notifyLogin = true, notifyFriendsOnline = true, notifyAnnouncements = true, notifyUpdates = true;
+    [Slider(5, 120)] public float friendPollSeconds = 15;
+
+    [Header("Moderator")]
+    public string moderatorItemIds = "moderator";
+
+    private float showTimer, gapTimer;
+    private bool showing, welcomed, friendsPrimed, wasModerator;
+    private string knownOnline = "|";
+    private int gateRevision = -1, modRevision = -1;
+    private Dictionary(string, Vec4) tints = new Dictionary(string, Vec4) {
+        { "success",      Vec4(0.55f, 1, 0.65f, 1) },
+        { "friend",       Vec4(0.6f, 0.8f, 1, 1) },
+        { "announcement", Vec4(1, 0.85f, 0.4f, 1) },
+        { "update",       Vec4(1, 0.85f, 0.4f, 1) },
+        { "warning",      Vec4(1, 0.5f, 0.45f, 1) }
+    };
+
+    void Begin() popupRoot.State(false);
+
+    void TickUpdate() {
+        if (Parlex.LoggedIn()) WatchSession();
+        Present();
+    }
+
+    void WatchSession() {
+        if (!welcomed) {
+            welcomed = true;
+            ParlexModerator.SetItemIds(moderatorItemIds);
+            ParlexModerator.Refresh();
+            if (notifyLogin) ParlexNotify.Push("Signed in", "Welcome back! (" + Parlex.PlayerId() + ")", "success", defaultSeconds);
+            string before = ParlexAnnouncements.CheckUpdated();
+            if (notifyUpdates && !before.IsEmpty())
+                ParlexNotify.Push("Game updated", "Updated from " + before + " to " + Parlex.ClientVersion(), "update", defaultSeconds + 2);
+            ParlexFriends.Refresh();
+        }
+
+        // Announcement (the latest one the console schedule has put out), once per id.
+        if ((int)ParlexServerGate.Revision() != gateRevision) {
+            gateRevision = (int)ParlexServerGate.Revision();
+            if (notifyAnnouncements && ParlexAnnouncements.Active() && ParlexAnnouncements.IsNew()) {
+                string from = ParlexAnnouncements.From();
+                ParlexNotify.Push(from.IsEmpty() ? "Announcement" : "Announcement from " + from, ParlexAnnouncements.Text(), "announcement", defaultSeconds + 4);
+                ParlexAnnouncements.MarkSeen();
+            }
+        }
+
+        // Moderator item.
+        if ((int)ParlexModerator.Revision() != modRevision) {
+            modRevision = (int)ParlexModerator.Revision();
+            bool isMod = ParlexModerator.IsModerator();
+            if (isMod && !wasModerator) ParlexNotify.Push("Moderator tools unlocked", "You have a moderator item.", "success", defaultSeconds);
+            wasModerator = isMod;
+        }
+
+        // Friends coming online.
+        if (notifyFriendsOnline) {
+            if (ParlexFriends.Due(friendPollSeconds)) ParlexFriends.Refresh();
+            if (ParlexFriends.Loaded()) CheckFriends();
+        }
+    }
+
+    void CheckFriends() {
+        string now = "|";
+        for (const string& id : ParlexFriends.Online()) now += id + "|";
+        if (now == knownOnline) return;
+        for (const string& id : ParlexFriends.Online()) {
+            if (!friendsPrimed || knownOnline.Contains("|" + id + "|")) continue;
+            string name = ParlexFriends.NameOf(id);
+            ParlexNotify.Push(name.IsEmpty() ? "A friend" : name, "is online now", "friend", defaultSeconds);
+        }
+        friendsPrimed = true;
+        knownOnline = now;
+    }
+
+    void Present() {
+        if (showing) {
+            showTimer -= dt;
+            if (showTimer > 0) return;
+            showing = false;
+            gapTimer = gapSeconds;
+            popupRoot.State(false);
+            return;
+        }
+        if (gapTimer > 0) { gapTimer -= dt; return; }
+
+        Json item;
+        if (!ParlexNotify.Pop(item)) return;
+        string title = item["Title"].AsString(), body = item["Body"].AsString();
+        if (popupText != null) popupText->ui.label = title + (title.IsEmpty() || body.IsEmpty() ? "" : "\n") + body;
+        if (popupIcon != null) popupIcon->ui.color = tints.GetOrDefault(item["Kind"].AsString(), Vec4.One);
+        popupRoot.State(true);
+        showing = true;
+        showTimer = item["Seconds"].AsFloat(defaultSeconds);
+        if (showTimer <= 0.5f) showTimer = defaultSeconds;
+    }
+}

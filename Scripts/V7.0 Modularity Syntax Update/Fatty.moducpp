@@ -1,0 +1,79 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. [ObjectRef] is automatically inferred for supported engine-reference
+//    fields (automatic inference is already implemented per developer).
+//    SceneObj and AudioSource need no explicit [ObjectRef].
+//    Sprite/Image, ModuAnimate and Scene should follow the same rule as their
+//    Inspector assignment support is implemented.
+//
+// 2. Timer is a typed runtime value, not a magic float named 'timer'.
+//    Any identifier works. Start(seconds) resets the countdown; Ready stays
+//    true after completion until the timer is restarted or stopped.
+//    Timer fields are not exposed to the Inspector by default.
+//
+// 3. When(condition) fires once for each false-to-true transition. Conditions
+//    are checked after TickUpdate(), once per active node tick. An initially
+//    true condition also fires on the first check.
+//
+// 4. AudioSource fields expose Play() and Stop() directly. Only a SceneObj
+//    would require the extra .AudioSource component accessor.
+//
+// 5. [ReadOnly] exposes live runtime values without allowing Inspector edits.
+//    Keep '=' for assignment and '==' for comparison; use <= and >= at
+//    thresholds to avoid exact floating-point equality.
+//
+// 6. Example behavior: sprinting drains stamina; idle/non-sprinting restores
+//    it. Exhaustion locks movement, waits interval seconds before recovery,
+//    and unlocks at full stamina. Canvas is treated as an exhaustion overlay.
+//    Locked/Unlocked use the original proposed Rigidbody API; verify that
+//    the eventual backend restores the previous movement state correctly.
+
+add ModuCPP;
+add ModuEngine;
+add ModuInput;
+public class Fatfuck : ModuNode {
+    [Header("Player Stuff")]
+    public SceneObj Player;
+    public SceneObj Canvas;
+    public AudioSource HeavyBreathingSound;
+
+    [Header("Player Configuration")]
+    [Min(0)] public float interval = 1.0f;
+    [Min(1)] public float stamina = 20;
+    [Min(0)] public float staminaDecreaseAmount = 4;
+    [Min(0)] public float staminaIdleIncreaseAmount = 2;
+    [ReadOnly] public float currentStamina;
+    private Timer recoveryDelay;
+    private bool exhausted = false;
+
+    void Begin() to {
+        currentStamina = stamina;
+        if (Canvas) then Canvas.state(false);
+    }
+
+    void TickUpdate() {
+        if (!Player) then return;
+        if (exhausted && !recoveryDelay.Ready) then return;
+        if (!exhausted && Input.ButtonHeld("Sprint")) then currentStamina -= staminaDecreaseAmount * dt;
+        else currentStamina += staminaIdleIncreaseAmount * dt;
+        if (currentStamina < 0) then currentStamina = 0;
+        if (currentStamina > stamina) then currentStamina = stamina;
+    }
+
+    When(Player && !exhausted && currentStamina <= 0) {
+        exhausted = true;
+        Player.Rigidbody.Speed = Locked;
+        if (HeavyBreathingSound) then HeavyBreathingSound.Play();
+        if (Canvas) then Canvas.state(true);
+        recoveryDelay.Start(interval);
+    }
+
+    When(Player && exhausted && currentStamina >= stamina) {
+        exhausted = false;
+        Player.Rigidbody.Speed = Unlocked;
+        if (HeavyBreathingSound) then HeavyBreathingSound.Stop();
+        if (Canvas) then Canvas.state(false);
+        recoveryDelay.Stop();
+    }
+}

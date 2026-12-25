@@ -97,7 +97,9 @@ void main()
     vec4 surface = texture(sceneSurface, TexCoord);
     float roughness = surface.b;
     float metallic = surface.a;
-    if (roughness > maxRoughness) {
+    // At the limit roughnessFade below is exactly 0, so the trace could only return black.
+    // >= rather than >: scenes commonly set every material and the limit to the same 0.5.
+    if (roughness >= max(maxRoughness, 0.0001)) {
         FragColor = vec4(0.0);
         return;
     }
@@ -162,8 +164,9 @@ void main()
     vec2 hitUv = vec2(0.0);
     float hitT = 0.0;
     float tPrev = 0.0;
-    float previousDelta = linearize(startNdc.z * 0.5 + 0.5) -
-                          linearize(texture(sceneDepth, startUv).r);
+    // Which side of the surface the ray is on does not need linear depth: linearize is
+    // monotonic, so only the thickness test pays for it.
+    float previousDelta = (startNdc.z * 0.5 + 0.5) - texture(sceneDepth, startUv).r;
 
     for (int i = 1; i <= 256; ++i) {
         if (i > stepCount) break;
@@ -171,9 +174,7 @@ void main()
         vec3 ndc = mix(startNdc, endNdc, t);
         vec2 uv = ndc.xy * 0.5 + 0.5;
         float sampledDepth = texture(sceneDepth, uv).r;
-        float sceneD = linearize(sampledDepth);
-        float rayD = linearize(ndc.z * 0.5 + 0.5);
-        float delta = rayD - sceneD;
+        float delta = (ndc.z * 0.5 + 0.5) - sampledDepth;
 
         // Refine front-to-back crossings even if the coarse step overshot the
         // thickness slab. Rejecting those before refinement cuts holes in the
@@ -186,9 +187,7 @@ void main()
                 float mid = (lo + hi) * 0.5;
                 vec3 midNdc = mix(startNdc, endNdc, mid);
                 vec2 midUv = midNdc.xy * 0.5 + 0.5;
-                float midScene = linearize(texture(sceneDepth, midUv).r);
-                float midRay = linearize(midNdc.z * 0.5 + 0.5);
-                if (midRay > midScene) hi = mid;
+                if (midNdc.z * 0.5 + 0.5 > texture(sceneDepth, midUv).r) hi = mid;
                 else lo = mid;
             }
             vec3 hitNdc = mix(startNdc, endNdc, hi);

@@ -1,0 +1,100 @@
+add ModuCPP;
+add ModuEngine;
+add ModuInput;
+enum class MenuOrientation {Vertical, Horizontal}
+SubScript MenuAction {public SceneObj[] enable, disable;}
+public class MainMenuController : ModuNode {
+    public MenuOrientation orientation = MenuOrientation.Vertical;
+    public SceneObj heart, moveSound, selectSound;
+    public SceneObj[] menuItems;
+    public float moveSpeed = 0.3f, offset = 20, inputDelay = 0.2f, initialDelay = 0.2f;
+    public MenuAction[] actions;
+    private int currentIndex;
+    private float nextInputTime, startupDelayRemaining, elapsed, lerpT = 1;
+    private Vec2 lerpStart, lerpEnd;
+    private bool initialized;
+    inspector {
+        Tabs {
+            Tab("Layout") {
+                Enum("Menu Orientation", orientation);
+                AutoFields(heart, menuItems);
+                Slider("Offset", offset, -500, 500);
+            }
+            Tab("Timing")  {AutoFields(moveSpeed, inputDelay, initialDelay);}
+            Tab("Audio")   {AutoFields(moveSound, selectSound);}
+            Tab("Actions") {AutoFields(actions);}
+            Tab("Runtime") {Run(DrawRuntimeStatus());}
+        }
+    }
+    void Begin() {
+        SyncActionsToMenuItems();
+        startupDelayRemaining = initialDelay;
+        UpdateHeartPosition(1);
+        initialized = true;
+    }
+    void TickUpdate() {
+        SyncActionsToMenuItems();
+        if (menuItems.size() > 0) ReadInput(menuItems.size());
+        UpdateHeartPosition(dt);
+    }
+    void ReadInput(int itemCount) {
+        currentIndex = Math.Clamp(currentIndex, 0, itemCount - 1);
+        elapsed += dt;
+        startupDelayRemaining = Math.Max(0, startupDelayRemaining - dt);
+        if (startupDelayRemaining > 0 || elapsed < nextInputTime) return;
+        int direction = ReadDirection();
+        bool submit = Input.IsKeyDown(Key.Enter);
+        if (direction != 0) {
+            currentIndex = (currentIndex + direction + itemCount) % itemCount;
+            if (moveSound) Audio.PlayOneShot(moveSound);
+        }
+        if (submit) {
+            ExecuteAction(currentIndex);
+            if (selectSound) Audio.PlayOneShot(selectSound);
+        }
+        if (submit || direction != 0) nextInputTime = elapsed + Math.Max(0, inputDelay);
+    }
+    int ReadDirection() {
+        bool vertical = orientation == MenuOrientation.Vertical;
+        if (vertical ? Input.IsKeyDown(Key.S, Key.Down) : Input.IsKeyDown(Key.D, Key.Right)) return 1;
+        if (vertical ? Input.IsKeyDown(Key.W, Key.Up)   : Input.IsKeyDown(Key.A, Key.Left))  return -1;
+        return 0;
+    }
+    float Half(float size) return Math.Max(0, size * 0.5f);
+    void UpdateHeartPosition(float step) {// Heart cursor
+        if (!heart.UI.Exists || currentIndex < 0 || currentIndex >= menuItems.size()) return;
+        string item = menuItems[currentIndex];
+        if (!UIExists(item)) return;
+        Vec2 target = UIPosition(item);
+        if (orientation == MenuOrientation.Vertical) target.x -= Half(UISize(item).x) + Half(heart.UI.Size.x) + offset;
+        else target.y -= Half(UISize(item).y) + Half(heart.UI.Size.y) + offset;
+        if (!initialized || Math.Distance(lerpEnd, target) > 0.001f) {
+            lerpStart = heart.UI.Position;
+            lerpEnd = target;
+            lerpT = initialized ? 0 : 1;
+        }
+        lerpT = moveSpeed <= 0.0001f ? 1 : Math.Min(1, lerpT + step / moveSpeed);
+        float left = 1 - lerpT;
+        Vec2 next = Math.Mix(lerpStart, lerpEnd, 1 - left * left * left);
+        if (Math.Distance(next, heart.UI.Position) > 0.001f) heart.UI.Position = next;
+    }
+    void SyncActionsToMenuItems() if (actions.size() != menuItems.size()) actions.resize(menuItems.size());
+    void ExecuteAction(int index) {
+        // Lists are read back from the inspector in every method, so the resize above does not reach this one.
+        if (index >= actions.size()) return AddLog("MainMenuController: no action assigned for current menu item.", Type.Warning);
+        MenuAction action = actions[index];
+        each action.disable.state(false);
+        each action.enable.state(true);
+    }
+    void DrawRuntimeStatus() {
+        UI.Separator();
+        UI.TextDisabled("Menu Items: " + IntR(menuItems.size()));
+        UI.TextDisabled("Actions: "    + IntR(actions.size()));
+        if (!initialized) return UI.TextDisabled("State: idle");
+        UI.TextDisabled("Current Index: "           + IntR(currentIndex + 1));
+        UI.TextDisabled("Initialized: Yes");
+        UI.TextDisabled("Startup Delay Remaining: " + FloatR(startupDelayRemaining, 2));
+        UI.TextDisabled("Next Input Time: "         + FloatR(nextInputTime, 2));
+        UI.TextDisabled("Elapsed: "                 + FloatR(elapsed, 2));
+    }
+}

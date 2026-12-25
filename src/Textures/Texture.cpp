@@ -10,12 +10,13 @@
 #include "../../include/ThirdParty/stb_image.h"
 
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <vector>
 
 namespace {
 
-int g_maxTextureDimension = 2048;
+std::atomic<int> g_maxTextureDimension{2048};   // read by the decode threads
 
 void HalveImage(const unsigned char* src, int width, int height, int channels,
                 std::vector<unsigned char>& out) {
@@ -49,53 +50,45 @@ void Texture::SetMaxDimension(int maxDimension) {
 
 int Texture::GetMaxDimension() { return g_maxTextureDimension; }
 
-Texture::Texture(const std::string& path,
-                 GLenum wrapS,
-                 GLenum wrapT,
-                 GLenum minFilter,
-                 GLenum magFilter,
-                 TextureFormatPolicy formatPolicy)
-    : m_FormatPolicy(formatPolicy)
-{
+void DecodedTexture::StbFree::operator()(unsigned char* pixels) const { stbi_image_free(pixels); }
+
+bool Texture::Decode(const std::string& path, DecodedTexture& out) {
+    out = DecodedTexture{};
+    const int maxDimension = g_maxTextureDimension;
+    out.maxDimension = maxDimension;
     // Scene textures are stored bottom-up to match GL's texture origin.
     const StbFlipScope flipForScene(true);
     std::vector<uint8_t> fileBytes =
         Modularity::Platform::GetAssetSource().ReadAll(path);
     if (fileBytes.empty()) {
-        m_LoadError = "file is empty or could not be read";
-        std::cerr << "Failed to load texture: " << path << "\n";
-        return;
+        out.error = "file is empty or could not be read";
+        return false;
     }
-    std::vector<uint8_t> exrPixels;
-    unsigned char* data = nullptr;
-    bool dataOwnedByStb = true;
     if (Modularity::IsExrData(fileBytes.data(), fileBytes.size())) {
         std::string exrError;
         if (!Modularity::LoadExrToRgba8(fileBytes.data(), fileBytes.size(),
-                                        m_Width, m_Height, exrPixels, exrError)) {
-            m_LoadError = exrError;
-            std::cerr << "Failed to decode EXR texture: " << path << " (" << exrError << ")\n";
-            return;
+                                        out.width, out.height, out.ownPixels, exrError)) {
+            out.error = exrError.empty() ? "unsupported or corrupt EXR data" : exrError;
+            return false;
         }
-        data = exrPixels.data();
-        dataOwnedByStb = false;
-        m_Channels = 4;
+        out.channels = 4;
     } else {
-        data = stbi_load_from_memory(fileBytes.data(),
-                                     static_cast<int>(fileBytes.size()),
-                                     &m_Width, &m_Height, &m_Channels, 0);
+        out.stbPixels.reset(stbi_load_from_memory(fileBytes.data(),
+                                                  static_cast<int>(fileBytes.size()),
+                                                  &out.width, &out.height, &out.channels, 0));
+        if (!out.stbPixels) {
+            const char* stbReason = stbi_failure_reason();
+            out.error = stbReason ? stbReason : "unsupported or corrupt image data";
+            return false;
+        }
     }
-    if (!data) {
-        const char* stbReason = stbi_failure_reason();
-        m_LoadError = stbReason ? stbReason : "unsupported or corrupt image data";
-        std::cerr << "Failed to decode texture: " << path << " (" << m_LoadError << ")\n";
-        return;
-    }
+    std::vector<uint8_t>().swap(fileBytes);
 
     // Grey + alpha has no upload format below: it fell through to GL_RGBA and the driver read
     // twice as many bytes as stb allocated. Expand it to RGBA (grey, grey, grey, alpha).
-    if (m_Channels == 2) {
-        const size_t pixelCount = static_cast<size_t>(m_Width) * static_cast<size_t>(m_Height);
+    if (out.channels == 2) {
+        const unsigned char* data = out.data();
+        const size_t pixelCount = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
         std::vector<uint8_t> expanded(pixelCount * 4u);
         for (size_t i = 0; i < pixelCount; ++i) {
             const uint8_t grey = data[i * 2u];
@@ -104,60 +97,79 @@ Texture::Texture(const std::string& path,
             expanded[i * 4u + 2u] = grey;
             expanded[i * 4u + 3u] = data[i * 2u + 1u];
         }
-        if (dataOwnedByStb) {
-            stbi_image_free(data);
-            dataOwnedByStb = false;
-        }
-        exrPixels.swap(expanded);
-        data = exrPixels.data();
-        m_Channels = 4;
+        out.stbPixels.reset();
+        out.ownPixels.swap(expanded);
+        out.channels = 4;
     }
 
-    m_SourceWidth = m_Width;
-    m_SourceHeight = m_Height;
+    out.sourceWidth = out.width;
+    out.sourceHeight = out.height;
 
-    if (g_maxTextureDimension > 0 && m_Channels > 0 &&
-        (m_Width > g_maxTextureDimension || m_Height > g_maxTextureDimension)) {
-        std::vector<unsigned char> scaled;
-        std::vector<unsigned char> scratch;
-        const unsigned char* srcPixels = data;
-        int srcWidth = m_Width;
-        int srcHeight = m_Height;
-        while ((srcWidth > g_maxTextureDimension || srcHeight > g_maxTextureDimension) &&
-               (srcWidth > 1 || srcHeight > 1)) {
-            HalveImage(srcPixels, srcWidth, srcHeight, m_Channels, scratch);
-            srcWidth = std::max(1, srcWidth / 2);
-            srcHeight = std::max(1, srcHeight / 2);
-            scaled.swap(scratch);
-            srcPixels = scaled.data();
-        }
-        if (!scaled.empty()) {
-            if (dataOwnedByStb) {
-                stbi_image_free(data);
-                dataOwnedByStb = false;
-            }
-            exrPixels.swap(scaled);
-            data = exrPixels.data();
-            m_Width = srcWidth;
-            m_Height = srcHeight;
-        }
+    while (maxDimension > 0 && (out.width > maxDimension || out.height > maxDimension) &&
+           (out.width > 1 || out.height > 1)) {
+        std::vector<uint8_t> halved;
+        HalveImage(out.data(), out.width, out.height, out.channels, halved);
+        out.stbPixels.reset();
+        out.ownPixels.swap(halved);
+        out.width = std::max(1, out.width / 2);
+        out.height = std::max(1, out.height / 2);
     }
 
-    if (m_Channels == 4) {
-        const size_t pixelCount = static_cast<size_t>(m_Width) * static_cast<size_t>(m_Height);
+    if (out.channels == 4) {
+        const unsigned char* data = out.data();
+        const size_t pixelCount = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
         for (size_t i = 0; i < pixelCount; ++i) {
             const unsigned char alpha = data[i * 4 + 3];
-            if (alpha == 0 || alpha == 255) {
-                if (alpha == 0) {
-                    m_HasBinaryAlpha = true;
-                }
+            if (alpha == 255) continue;
+            if (alpha == 0) {
+                out.hasBinaryAlpha = true;
                 continue;
             }
-
-            m_UsesAlphaBlending = true;
+            out.usesAlphaBlending = true;
             break;
         }
     }
+    return true;
+}
+
+Texture::Texture(const std::string& path,
+                 GLenum wrapS,
+                 GLenum wrapT,
+                 GLenum minFilter,
+                 GLenum magFilter,
+                 TextureFormatPolicy formatPolicy)
+    : m_FormatPolicy(formatPolicy)
+{
+    DecodedTexture decoded;
+    if (!Decode(path, decoded)) {
+        m_LoadError = decoded.error;
+        std::cerr << "Failed to load texture: " << path << " (" << m_LoadError << ")\n";
+        return;
+    }
+    Upload(decoded, wrapS, wrapT, minFilter, magFilter);
+}
+
+Texture::Texture(const DecodedTexture& decoded,
+                 GLenum wrapS,
+                 GLenum wrapT,
+                 GLenum minFilter,
+                 GLenum magFilter,
+                 TextureFormatPolicy formatPolicy)
+    : m_FormatPolicy(formatPolicy)
+{
+    m_LoadError = decoded.error;
+    if (m_LoadError.empty()) Upload(decoded, wrapS, wrapT, minFilter, magFilter);
+}
+
+void Texture::Upload(const DecodedTexture& decoded, GLenum wrapS, GLenum wrapT, GLenum minFilter, GLenum magFilter) {
+    m_Width = decoded.width;
+    m_Height = decoded.height;
+    m_SourceWidth = decoded.sourceWidth;
+    m_SourceHeight = decoded.sourceHeight;
+    m_Channels = decoded.channels;
+    m_HasBinaryAlpha = decoded.hasBinaryAlpha;
+    m_UsesAlphaBlending = decoded.usesAlphaBlending;
+    const unsigned char* data = decoded.data();
 
     if (m_Channels == 1) {
         m_DataFormat = GL_RED;
@@ -226,10 +238,6 @@ Texture::Texture(const std::string& path,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
 
     glBindTexture(GL_TEXTURE_2D, 0);
-
-    if (dataOwnedByStb) {
-        stbi_image_free(data);
-    }
 }
 
 Texture::~Texture()

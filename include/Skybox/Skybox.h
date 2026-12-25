@@ -336,7 +336,7 @@ struct SkyboxSettings {
     bool giBakedEnabled = false;
     std::string giBakePath;            // project-relative path of the .modugi file
     float giBakeProbeSpacing = 0.5f;   // metres, 0.1..4
-    int giBakeResolution = 256;        // voxel resolution used while baking, 64..512 (multiple of 32)
+    int giBakeResolution = 256;        // voxel resolution used while baking, 64..4096 (multiple of 32)
     float giBakeNormalOffset = 0.35f;  // runtime sample offset along N, fraction of spacing
     float giBakedIntensity = 1.0f;
     float giBakedAoStrength = 1.0f;

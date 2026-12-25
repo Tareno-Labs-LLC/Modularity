@@ -92,7 +92,7 @@ public:
         if (n <= 0) return {};
         f.seekg(0, std::ios::beg);
         std::vector<uint8_t> buf(static_cast<size_t>(n));
-        if (!f.read(reinterpret_cast<char*>(buf.data()), n)) {
+        if (!ReadInTurn(f, buf.data(), n)) {
             std::cerr << "[AssetSource] ReadAll short read: " << resolved.string() << "\n";
             buf.clear();
         }
@@ -112,6 +112,21 @@ public:
     }
 
 private:
+    // Scene loading reads textures and bakes from several threads. A hard disk that has to jump
+    // between them delivers a fraction of its speed, so big files take turns, a slice at a time:
+    // whoever holds the disk usually keeps it, and nobody waits for a whole bake to finish.
+    static bool ReadInTurn(std::ifstream& f, uint8_t* to, std::streamsize size) {
+        constexpr std::streamsize kSlice = std::streamsize(8) << 20;
+        constexpr std::streamsize kSmall = std::streamsize(256) << 10;
+        static std::mutex disk;
+        for (std::streamsize at = 0; at < size; at += kSlice) {
+            std::unique_lock<std::mutex> turn(disk, std::defer_lock);
+            if (size > kSmall) turn.lock();
+            if (!f.read(reinterpret_cast<char*>(to + at), std::min(kSlice, size - at))) return false;
+        }
+        return true;
+    }
+
     fs::path Resolve(const std::string& path) const {
         fs::path p(path);
         const fs::path direct = p.is_absolute() ? p : (mRoot / p);

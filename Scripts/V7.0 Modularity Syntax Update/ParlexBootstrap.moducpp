@@ -1,0 +1,88 @@
+add ModuCPP;
+add ModuNetwork;
+add Parlex;
+
+// ParlexBootstrap - signs the player in to Parlex and keeps the session healthy.
+//
+// Port of ParlexBootstrap + ParlexServerGate from Parlex for Unity 1.13.0. Put it on
+// one object in your first scene and fill in the Title ID (Settings page of your
+// game in the Parlex console). The Title secret is never needed in a game build.
+//
+// Every other script can then use the API directly once Parlex.LoggedIn() is true:
+//
+//     add Parlex;
+//     Parlex.GetBalances(OnBalances); // void OnBalances(const ParlexResult& r)
+public class ParlexBootstrap : ModuNode {
+    [Header("Title")]
+    public string host = "https://parlex.csvrstudios.com", titleId, clientVersion = "1.0";
+
+    [Header("Session")]
+    public bool autoLogin;   // leave off when ParlexLogin handles sign-in
+    public bool reportIntegrity = true, reportErrors = true;
+    [Slider(3, 120)] public float statusPollSeconds = 10;
+
+    [Header("When banned or kicked")]
+    public SceneObj bannedScreen;
+    public bool leaveNetworkOnBan = true, leaveNetworkOnKick = true;
+
+    [Header("Debug")]
+    public bool logStatusBanner = true;
+
+    private float integrityTimer = 5;
+    private string lastBanner;
+    private bool configured;
+
+    void Begin() {
+        if (titleId.IsEmpty()) {
+            AddLog("[Parlex] Set the Title ID on ParlexBootstrap (Settings page of your game in the Parlex console).", Type.Warning);
+            return;
+        }
+        if (!Http.Available()) {
+            AddLog("[Parlex] HTTP is unavailable: " + Http.UnavailableReason(), Type.Error);
+            return;
+        }
+        Parlex.Configure(host, titleId);
+        Parlex.SetClientVersion(clientVersion);
+        configured = true;
+
+        // Callbacks run on a later frame with this object's context restored: pass named
+        // methods, which re-read this object's fields, rather than using locals of Begin.
+        ParlexBan.OnBanned((const string& reason, bool hasExpiry, double expiresUnix) => { HandleBan(reason); });
+        ParlexServerGate.OnKicked(HandleKick);
+        if (autoLogin && !Parlex.LoggedIn()) Parlex.LoginWithDevice(HandleLogin);
+    }
+
+    void TickUpdate() {
+        if (!configured) return;
+        ParlexServerGate.Poll(dt, statusPollSeconds);
+
+        if (logStatusBanner && ParlexServerGate.BannerText() != lastBanner) {
+            lastBanner = ParlexServerGate.BannerText();
+            if (!lastBanner.IsEmpty()) AddLog("[Parlex] " + lastBanner, Type.Warning);
+        }
+        if (reportIntegrity && Parlex.LoggedIn()) {
+            integrityTimer -= dt;
+            if (integrityTimer <= 0) {
+                integrityTimer = 1200;
+                ParlexIntegrity.Report();
+            }
+        }
+        if (reportErrors) ParlexErrorReporter.Flush();
+    }
+
+    void HandleLogin(const ParlexResult& r) {
+        if (r.Ok) AddLog("[Parlex] signed in as " + Parlex.PlayerId() + (r.GetBool("NewlyCreated") ? " (new player)" : ""), Type.Success);
+        else if (r.ErrorName != "AccountBanned") AddLog("[Parlex] sign-in failed: " + r.Error, Type.Warning);
+    }
+
+    void HandleKick(const string& reason) {
+        AddLog("[Parlex] " + reason, Type.Warning);
+        if (leaveNetworkOnKick) Net.Disconnect();
+    }
+
+    void HandleBan(const string& reason) {
+        AddLog("[Parlex] " + ParlexBan.LengthText() + " (" + reason + "). " + ParlexBan.Describe(), Type.Warning);
+        if (leaveNetworkOnBan) Net.Disconnect();
+        bannedScreen.State(true);
+    }
+}

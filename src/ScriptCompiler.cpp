@@ -16,6 +16,7 @@
 #include <optional>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -30,6 +31,9 @@
 #elif defined(__linux__)
     #include <sys/resource.h>
     #include <cerrno>
+#endif
+#if !defined(_WIN32)
+    #include <unistd.h>
 #endif
 
 namespace {
@@ -417,6 +421,71 @@ namespace {
         }
         return true;
     }
+    unsigned long long fnv1a64(const std::string& text) {
+        unsigned long long hash = 1469598103934665603ull;
+        for (unsigned char c : text) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+
+    // <base>.transpile.cache: the key of the transpile that produced the current
+    // <base>.moducpp.gen.c(pp), which backend it chose, and the filesystem answers it saw.
+    constexpr const char* kTranspileCacheHeader = "modu-transpile-cache-v1";
+
+    bool loadCachedTranspile(const fs::path& cachePath, const std::string& key, const fs::path& genDir,
+                             const std::string& baseName, ModuCPPTranspileResult& out) {
+        std::ifstream in(cachePath, std::ios::binary);
+        if (!in.is_open()) return false;
+        std::string line;
+        if (!std::getline(in, line) || line != kTranspileCacheHeader) return false;
+        if (!std::getline(in, line) || line != "key=" + key) return false;
+        if (!std::getline(in, line) || line.rfind("generatedC=", 0) != 0) return false;
+        const bool generatedC = line == "generatedC=1";
+        std::string genHashLine;
+        if (!std::getline(in, genHashLine) || genHashLine.rfind("gen=", 0) != 0) return false;
+        while (std::getline(in, line)) {
+            if (line.size() < 3 || line[1] != '\t') return false;
+            const bool existed = line[0] == '1';
+            std::error_code ec;
+            const bool exists = fs::exists(fs::path(line.substr(2)), ec) && !ec;
+            if (exists != existed) return false;
+        }
+        const fs::path genPath = genDir / (baseName + (generatedC ? ".moducpp.gen.c" : ".moducpp.gen.cpp"));
+        std::ifstream gen(genPath, std::ios::binary);
+        if (!gen.is_open()) return false;
+        std::ostringstream ss;
+        ss << gen.rdbuf();
+        out = ModuCPPTranspileResult{};
+        out.generatedSource = ss.str();
+        out.generatedC = generatedC;
+        // The generated file must still be the one this transpile wrote, not a hand edit.
+        return !out.generatedSource.empty() &&
+               genHashLine == "gen=" + std::to_string(fnv1a64(out.generatedSource));
+    }
+
+    void storeCachedTranspile(const fs::path& cachePath, const std::string& key, const ModuCPPTranspileResult& result) {
+        std::ostringstream text;
+        text << kTranspileCacheHeader << "\n" << "key=" << key << "\n"
+             << "generatedC=" << (result.generatedC ? "1" : "0") << "\n"
+             << "gen=" << fnv1a64(result.generatedSource) << "\n";
+        if (result.readsProjectHeaders) { // depends on header contents this file cannot record
+            std::error_code ec;
+            fs::remove(cachePath, ec);
+            return;
+        }
+        for (const auto& probe : result.probedPaths) {
+            if (probe.first.find('\n') != std::string::npos) return; // unrepresentable: do not cache
+            text << (probe.second ? '1' : '0') << '\t' << probe.first << "\n";
+        }
+        std::string error;
+        if (!writeTextFileIfChanged(cachePath, text.str(), error)) {
+            std::error_code ec;
+            fs::remove(cachePath, ec);
+        }
+    }
+
     std::optional<fs::file_time_type> getFileWriteTime(const fs::path& path) {
         if (path.empty()) return std::nullopt;
         std::error_code ec;
@@ -544,32 +613,16 @@ namespace {
         std::optional<fs::file_time_type> newestInput;
     };
 
-    DependencyInfo readDependencyInfo(const fs::path& depFilePath) {
-        DependencyInfo info;
-        if (depFilePath.empty()) {
-            return info;
-        }
-
-        info.hasDepFile = true;
-        std::error_code ec;
-        if (!fs::exists(depFilePath, ec) || ec) {
-            info.missingDependency = true;
-            return info;
-        }
-
+    // Prerequisites of a Make-style .d file (-MMD output), unescaped, in file order.
+    // nullopt when the file is missing, empty or malformed.
+    std::optional<std::vector<std::string>> readDependencyTokens(const fs::path& depFilePath) {
         std::ifstream depFile(depFilePath, std::ios::binary);
-        if (!depFile.is_open()) {
-            info.missingDependency = true;
-            return info;
-        }
+        if (!depFile.is_open()) return std::nullopt;
 
         std::ostringstream depStream;
         depStream << depFile.rdbuf();
-        std::string content = depStream.str();
-        if (content.empty()) {
-            info.missingDependency = true;
-            return info;
-        }
+        const std::string content = depStream.str();
+        if (content.empty()) return std::nullopt;
 
         // Flatten line continuations used by Make-style dep files.
         std::string flattened;
@@ -589,16 +642,13 @@ namespace {
         }
 
         const size_t colonPos = flattened.find(':');
-        if (colonPos == std::string::npos || colonPos + 1 >= flattened.size()) {
-            info.missingDependency = true;
-            return info;
-        }
+        if (colonPos == std::string::npos || colonPos + 1 >= flattened.size()) return std::nullopt;
 
-        std::string depList = flattened.substr(colonPos + 1);
         std::vector<std::string> tokens;
         std::string current;
         bool escaped = false;
-        for (char c : depList) {
+        for (size_t i = colonPos + 1; i < flattened.size(); ++i) {
+            const char c = flattened[i];
             if (escaped) {
                 current.push_back(c);
                 escaped = false;
@@ -623,14 +673,26 @@ namespace {
         if (!current.empty()) {
             tokens.push_back(current);
         }
+        if (tokens.empty()) return std::nullopt;
+        return tokens;
+    }
 
-        if (tokens.empty()) {
+    DependencyInfo readDependencyInfo(const fs::path& depFilePath) {
+        DependencyInfo info;
+        if (depFilePath.empty()) {
+            return info;
+        }
+
+        info.hasDepFile = true;
+        const std::optional<std::vector<std::string>> tokens = readDependencyTokens(depFilePath);
+        if (!tokens) {
             info.missingDependency = true;
             return info;
         }
 
+        std::error_code ec;
         std::unordered_set<std::string> seen;
-        for (const std::string& rawToken : tokens) {
+        for (const std::string& rawToken : *tokens) {
             if (rawToken.empty() || !seen.insert(rawToken).second) continue;
 
             fs::path depPath = fs::path(rawToken);
@@ -639,12 +701,7 @@ namespace {
                 ec.clear();
             }
 
-            if (!fs::exists(depPath, ec) || ec) {
-                info.missingDependency = true;
-                ec.clear();
-                continue;
-            }
-
+            // One stat answers both "exists" and "when".
             auto depTime = fs::last_write_time(depPath, ec);
             if (ec) {
                 info.missingDependency = true;
@@ -744,11 +801,284 @@ namespace {
                    : " -O0";
     }
 
+    // MODULARITY_SCRIPT_<name>=0 switches one build accelerator off, for telling a toolchain
+    // problem apart from a script problem. Anything else (or unset) leaves it on.
+    bool scriptBuildFeatureEnabled(const char* envName) {
+        const char* value = std::getenv(envName);
+        return !(value && value[0] == '0' && value[1] == '\0');
+    }
+
+#if !defined(_WIN32)
+    std::string runCaptureTrimmed(const std::string& command, int* exitCode = nullptr) {
+        std::string output;
+        FILE* pipe = popen(command.c_str(), "r");
+        if (!pipe) {
+            if (exitCode) *exitCode = -1;
+            return output;
+        }
+        std::array<char, 256> buffer{};
+        while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
+            output += buffer.data();
+        }
+        const int status = pclose(pipe);
+        if (exitCode) *exitCode = status;
+        return trimCopy(output);
+    }
+
+    // Version and target of the compiler behind `driver`, run once per driver. It is part of
+    // every compile signature: -MMD leaves system headers out of the .d files, so a compiler
+    // or libstdc++ upgrade is otherwise invisible to the up-to-date check.
+    std::string posixCompilerIdentity(const std::string& driver) {
+        static std::mutex identityMutex;
+        static auto* cache = new std::unordered_map<std::string, std::string>();
+        std::lock_guard<std::mutex> lock(identityMutex);
+        if (auto it = cache->find(driver); it != cache->end()) return it->second;
+        std::string identity = runCaptureTrimmed(driver + " -dumpfullversion -dumpmachine 2>/dev/null");
+        for (char& c : identity) {
+            if (c == '\n' || c == '\r') c = ' ';
+        }
+        cache->emplace(driver, identity);
+        return identity;
+    }
+
+    // mold, then lld: either links a script module in about half the time GNU ld takes and
+    // produces an equivalent shared object. Probed once by linking a throwaway module.
+    const char* posixFastLinkerFlag() {
+#if defined(__APPLE__)
+        return "";
+#else
+        static std::once_flag probeOnce;
+        static const char* flag = "";
+        std::call_once(probeOnce, []() {
+            if (!scriptBuildFeatureEnabled("MODULARITY_SCRIPT_FAST_LINKER")) return;
+            std::error_code ec;
+            const fs::path tempDir = fs::temp_directory_path(ec);
+            if (ec) return;
+            const fs::path probe = tempDir / ("modu-ld-probe-" + std::to_string(static_cast<long>(getpid())) + ".so");
+            for (const char* candidate : {" -fuse-ld=mold", " -fuse-ld=lld"}) {
+                const std::string command =
+                    std::string("printf 'int modu_ld_probe(void){return 0;}\\n' | g++ -x c - -shared -fPIC") +
+                    candidate + " -o " + quoteShellArgument(probe) + " >/dev/null 2>&1";
+                const bool linked = std::system(command.c_str()) == 0 && fs::exists(probe, ec);
+                fs::remove(probe, ec);
+                if (linked) {
+                    flag = candidate;
+                    return;
+                }
+            }
+        });
+        return flag;
+#endif
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Shared precompiled prefix for script translation units (GCC).
+    //
+    // Every generated wrapper opens with the same headers - ScriptRuntime.h, then for
+    // transpiled ModuCPP the gen.cpp's leading ModuCPPScriptApi.h - and those headers are
+    // ~95% of a typical script's compile time and most of its peak memory. The PCH holds
+    // exactly that prefix, in that order, built with the script's own flags, so a TU
+    // compiled with `-include <prefix>` sees the same declarations it would have parsed
+    // itself. If the .gch is missing or does not match, GCC reads the header text instead.
+    // ---------------------------------------------------------------------------------
+    struct PosixPchPlan {
+        std::string variant;
+        fs::path header;
+        fs::path gch;
+        fs::path depFile;
+        fs::path sigFile;
+        std::string headerText;
+        std::string signature;
+        std::string buildCommand;
+    };
+
+    PosixPchPlan makePosixPchPlan(const fs::path& outDir, const std::string& variant,
+                                  const std::vector<const char*>& headers,
+                                  const std::string& plainDriver, const std::string& sharedFlags) {
+        PosixPchPlan plan;
+        plan.variant = variant;
+        const fs::path dir = outDir / ".pch" / variant;
+        plan.header = dir / "ModuScriptPCH.h";
+        plan.gch = dir / "ModuScriptPCH.h.gch";
+        plan.depFile = dir / "ModuScriptPCH.d";
+        plan.sigFile = dir / "ModuScriptPCH.sig";
+        std::ostringstream text;
+        text << "// Generated by Modularity - do not edit. Precompiled prefix shared by script\n"
+             << "// translation units: the exact headers their wrappers open with, in order.\n";
+        for (const char* header : headers) text << "#include \"" << header << "\"\n";
+        plan.headerText = text.str();
+        plan.signature = "modu-pch-v1\n" + posixCompilerIdentity(plainDriver) + "\n" + sharedFlags + "\n" + plan.headerText;
+        plan.buildCommand = plainDriver + " -pipe" + sharedFlags + " -x c++-header";
+        return plan;
+    }
+
+    struct PosixPchState {
+        std::mutex mutex;
+        std::unordered_set<std::string> building;               // gch paths being built
+        std::unordered_map<std::string, std::string> failedFor; // gch path -> signature that failed
+    };
+    PosixPchState& posixPchState() {
+        // Never destroyed: a background prewarm may still be running at exit.
+        static auto* state = new PosixPchState();
+        return *state;
+    }
+
+    std::string readWholeFile(const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in.is_open()) return std::string();
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return ss.str();
+    }
+
+    bool posixPchFresh(const PosixPchPlan& plan) {
+        const auto gchTime = getFileWriteTime(plan.gch);
+        if (!gchTime) return false;
+        if (readWholeFile(plan.sigFile) != plan.signature) return false;
+        const DependencyInfo deps = readDependencyInfo(plan.depFile);
+        if (!deps.hasDepFile || deps.missingDependency || !deps.newestInput) return false;
+        return *deps.newestInput <= *gchTime;
+    }
+
+    // True when plan.gch is current on return. Builds it when it is stale and no other thread
+    // is already doing so. While another worker is building it this reports false straight
+    // away, so the caller compiles without it instead of idling for the whole PCH build.
+    bool ensurePosixPch(const PosixPchPlan& plan) {
+        PosixPchState& state = posixPchState();
+        const std::string key = plan.gch.lexically_normal().string();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (state.building.count(key) != 0) return false;
+            if (posixPchFresh(plan)) return true;
+            if (auto failed = state.failedFor.find(key);
+                failed != state.failedFor.end() && failed->second == plan.signature) {
+                return false;
+            }
+            state.building.insert(key);
+        }
+
+        std::error_code ec;
+        fs::create_directories(plan.header.parent_path(), ec);
+        std::string writeError;
+        bool ok = !ec && writeTextFileIfChanged(plan.header, plan.headerText, writeError);
+        const std::string suffix = ".tmp" + std::to_string(static_cast<long>(getpid())) + "." +
+            std::to_string(static_cast<unsigned long long>(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+        const fs::path tmpGch = plan.gch.string() + suffix;
+        const fs::path tmpDep = plan.depFile.string() + suffix;
+        std::string output;
+        if (ok) {
+            const std::string command = plan.buildCommand + " " + quoteShellArgument(plan.header) +
+                " -o " + quoteShellArgument(tmpGch) + " -MMD -MF " + quoteShellArgument(tmpDep) +
+                " -MT " + quoteShellArgument(plan.gch) + " 2>&1";
+            int status = 0;
+            output = runCaptureTrimmed(command, &status);
+            ok = status == 0 && fs::exists(tmpGch, ec);
+        }
+        if (ok) {
+            // Dependencies first: a reader that sees the new .gch must also see its .d.
+            fs::rename(tmpDep, plan.depFile, ec);
+            if (!ec) fs::rename(tmpGch, plan.gch, ec);
+            ok = !ec && writeTextFileIfChanged(plan.sigFile, plan.signature, writeError);
+        }
+        fs::remove(tmpGch, ec);
+        fs::remove(tmpDep, ec);
+        if (!ok) {
+            // A half-written signature must not vouch for whatever .gch is left behind.
+            fs::remove(plan.sigFile, ec);
+            // stderr, not the script's log: the script still builds (from the headers), and
+            // the diagnostics parser would report these lines against it.
+            std::fprintf(stderr, "[ScriptCompiler] Precompiled header (%s) unavailable; scripts compile without it.\n%s\n",
+                         plan.variant.c_str(), output.c_str());
+        }
+
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.building.erase(key);
+        if (ok) state.failedFor.erase(key);
+        else state.failedFor[key] = plan.signature;
+        return ok;
+    }
+
+    // A TU built against the PCH has a .d that stops at its own files; the headers it got
+    // through the PCH are listed in the PCH's .d. Appending them keeps the TU's .d the
+    // complete input list the up-to-date check (and the editor's dependency scan) reads.
+    void mergePchDependencies(const fs::path& tuDepFile, const fs::path& pchDepFile) {
+        const std::string pchDeps = readWholeFile(pchDepFile);
+        std::string tuDeps = readWholeFile(tuDepFile);
+        if (pchDeps.empty() || tuDeps.empty()) return;
+        // The PCH target can be a path with an escaped space before the ':'.
+        size_t colon = std::string::npos;
+        for (size_t i = 0; i < pchDeps.size(); ++i) {
+            if (pchDeps[i] == '\\') { ++i; continue; }
+            if (pchDeps[i] == ':' && (i + 1 >= pchDeps.size() || std::isspace(static_cast<unsigned char>(pchDeps[i + 1])))) {
+                colon = i;
+                break;
+            }
+        }
+        if (colon == std::string::npos) return;
+        std::string list = pchDeps.substr(colon + 1);
+        while (!list.empty() && std::isspace(static_cast<unsigned char>(list.back()))) list.pop_back();
+        while (!tuDeps.empty() && std::isspace(static_cast<unsigned char>(tuDeps.back()))) tuDeps.pop_back();
+        if (list.empty()) return;
+        std::string merged = tuDeps + " \\\n" + list + "\n";
+        std::ofstream out(tuDepFile, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) out << merged;
+    }
+
+    // The leading #include of transpiled source, skipping comments and blank lines.
+    bool transpiledSourceOpensWithModuCppApi(const std::string& source) {
+        size_t pos = 0;
+        while (pos < source.size()) {
+            size_t lineEnd = source.find('\n', pos);
+            if (lineEnd == std::string::npos) lineEnd = source.size();
+            const std::string line = trimCopy(source.substr(pos, lineEnd - pos));
+            pos = lineEnd + 1;
+            if (line.empty() || line.rfind("//", 0) == 0) continue;
+            return line == "#include \"ModuCPPScriptApi.h\"";
+        }
+        return false;
+    }
+#endif
+
     void appendExtraCompileFlags(std::ostringstream& cmd, const ScriptBuildConfig& config) {
         for (const std::string& flag : config.extraCompileFlags) cmd << " " << flag;
     }
     void appendExtraLinkFlags(std::ostringstream& cmd, const ScriptBuildConfig& config) {
         for (const std::string& flag : config.extraLinkFlags) cmd << " " << flag;
+    }
+
+    // loadConfig's discovery reaches the same engine roots from several starting points
+    // (config dir, cwd, exe dir), so a project's list repeats most of them. Only the first
+    // occurrence changes the search order; the repeats cost a stat per #include per entry.
+    std::vector<fs::path> uniqueIncludeDirsOf(const ScriptBuildConfig& config) {
+        std::vector<fs::path> unique;
+        std::unordered_set<std::string> seen;
+        unique.reserve(config.includeDirs.size());
+        for (const auto& inc : config.includeDirs) {
+            if (seen.insert(inc.lexically_normal().string()).second) unique.push_back(inc);
+        }
+        return unique;
+    }
+
+    // Everything a posix compile line carries between the driver and its file arguments.
+    std::string posixSharedCompileFlags(const ScriptBuildConfig& config, const std::string& cppStandardFlag) {
+        std::ostringstream flags;
+        flags << " -std=" << cppStandardFlag << " -fPIC -g" << posixOptFlags(config);
+        appendPerModuleStoreFlags(flags, config);
+        appendExtraCompileFlags(flags, config);
+        for (const auto& inc : uniqueIncludeDirsOf(config)) {
+            flags << " -I\"" << inc.string() << "\"";
+        }
+        for (const auto& def : config.defines) {
+            std::string escaped = def;
+            for (size_t pos = 0; pos < escaped.size(); ++pos) {
+                if (escaped[pos] == '"') {
+                    escaped.insert(pos, "\\");
+                    ++pos;
+                }
+            }
+            flags << " -D\"" << escaped << "\"";
+        }
+        return flags.str();
     }
     // why does windows need all of this :sob:
 #if defined(_WIN32)
@@ -1214,10 +1544,66 @@ namespace {
 #endif
 }
 
+std::vector<fs::path> ScriptCompiler::readDependencyList(const fs::path& depFile) {
+    std::vector<fs::path> paths;
+    if (const auto tokens = readDependencyTokens(depFile)) {
+        paths.reserve(tokens->size());
+        for (const std::string& token : *tokens) paths.emplace_back(token);
+    }
+    return paths;
+}
+
 void ScriptCompiler::prewarmToolchainEnvironment() {
 #if defined(_WIN32)
     importVsDevEnvironmentOnce();
     (void)msvcEnvironmentReady();
+#endif
+}
+
+void ScriptCompiler::prewarmProjectBuild(const ScriptBuildConfig& config, std::string* log) const {
+    // The transpiler's regexes are function statics compiled on first use - a few hundred
+    // milliseconds on a fast desktop, seconds on a low-end laptop - which otherwise lands
+    // on the first script compile of every session.
+    static std::once_flag transpilerWarm;
+    std::call_once(transpilerWarm, []() {
+        static const char* kSample =
+            "add ModuCPP;\n"
+            "add ModuEngine;\n"
+            "add ModuInput;\n"
+            "public class ModuPrewarm : ModuNode {\n"
+            "    [Header(\"Prewarm\")]\n"
+            "    [Range(0.0f, 10.0f)] public float speed = 1.0f;\n"
+            "    public SceneObj target;\n"
+            "    public SceneObj[] items;\n"
+            "    public string label = \"x\";\n"
+            "    private int counter = 0;\n"
+            "    void Begin() { counter = 0; }\n"
+            "    void TickUpdate() {\n"
+            "        if (target) { counter += 1; }\n"
+            "        each items.state(true);\n"
+            "        AddLog($\"{counter}\");\n"
+            "    }\n"
+            "    OnCollideEnter(Col other) { counter = 2; }\n"
+            "}\n";
+        try {
+            ModuCPPTranspileResult result;
+            std::string error;
+            ModuCPPTranspiler().transpile("ModuPrewarm.moducpp", kSample, result, error);
+        } catch (...) {
+        }
+    });
+
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__ANDROID__)
+    if (config.embeddedCompiler || !config.crossCompilerDriver.empty() || config.outDir.empty()) return;
+    if (!scriptBuildFeatureEnabled("MODULARITY_SCRIPT_PCH")) return;
+    const std::string sharedFlags = posixSharedCompileFlags(config, compilerCppStandardFlag(config.cppStandard));
+    const PosixPchPlan plan = makePosixPchPlan(config.outDir, "moducpp", {"ScriptRuntime.h", "ModuCPPScriptApi.h"},
+                                               "g++", sharedFlags);
+    const bool ready = ensurePosixPch(plan);
+    if (log) *log += std::string("Script PCH (moducpp) ") + (ready ? "ready" : "unavailable") + "\n";
+#else
+    (void)config;
+    (void)log;
 #endif
 }
 
@@ -1663,28 +2049,49 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
     bool transpiledModuCpp = false;
     if (ModuCPPTranspiler::shouldTranspile(authoringSourcePath, scriptSource)) {
         ModuCPPTranspileResult transpiled;
-        ModuCPPTranspiler transpiler;
-        bool transpileOk = false;
-        try {
-            transpileOk = transpiler.transpile(authoringSourcePath, scriptSource, transpiled, error);
-        } catch (const std::regex_error& e) {
-            error = std::string("ModuCPP transpile failed in regex processing: ") + e.what();
-            return false;
+        // An unchanged script reuses its last transpile: same source, same transpiler build
+        // and language packs, and every filesystem lookup the output depended on still
+        // answering the same. That is the whole of what the output is a function of.
+        const fs::path transpileCachePath = config.outDir / relativeParent / (baseName + ".transpile.cache");
+        const std::string transpileIdentity = scriptBuildFeatureEnabled("MODULARITY_SCRIPT_TRANSPILE_CACHE")
+            ? ModuCPPTranspiler::cacheIdentity() : std::string();
+        std::string transpileKey;
+        bool transpileCacheHit = false;
+        if (!transpileIdentity.empty()) {
+            const std::string keyMaterial = transpileIdentity + "\n" +
+                authoringSourcePath.lexically_normal().string() + "\n" + scriptSource;
+            transpileKey = std::to_string(std::hash<std::string>{}(keyMaterial)) + "-" +
+                           std::to_string(fnv1a64(keyMaterial)) + "-" + std::to_string(scriptSource.size());
+            transpileCacheHit = loadCachedTranspile(transpileCachePath, transpileKey,
+                                                    config.outDir / relativeParent, baseName, transpiled);
         }
-        if (!transpileOk) {
-            error = "ModuCPP transpile failed: " + error;
-            return false;
+        if (!transpileCacheHit) {
+            ModuCPPTranspiler transpiler;
+            bool transpileOk = false;
+            try {
+                transpileOk = transpiler.transpile(authoringSourcePath, scriptSource, transpiled, error);
+            } catch (const std::regex_error& e) {
+                error = std::string("ModuCPP transpile failed in regex processing: ") + e.what();
+                return false;
+            }
+            if (!transpileOk) {
+                error = "ModuCPP transpile failed: " + error;
+                return false;
+            }
         }
 
         const char* genExt = transpiled.generatedC ? ".moducpp.gen.c" : ".moducpp.gen.cpp";
         const char* staleExt = transpiled.generatedC ? ".moducpp.gen.cpp" : ".moducpp.gen.c";
         transpiledPath = config.outDir / relativeParent / (baseName + genExt);
-        if (!writeTextFileIfChanged(transpiledPath, transpiled.generatedSource, error)) {
-            return false;
-        }
-        {
-            std::error_code staleEc;
-            fs::remove(config.outDir / relativeParent / (baseName + staleExt), staleEc);
+        if (!transpileCacheHit) {
+            if (!writeTextFileIfChanged(transpiledPath, transpiled.generatedSource, error)) {
+                return false;
+            }
+            {
+                std::error_code staleEc;
+                fs::remove(config.outDir / relativeParent / (baseName + staleExt), staleEc);
+            }
+            if (!transpileKey.empty()) storeCachedTranspile(transpileCachePath, transpileKey, transpiled);
         }
         if (transpiled.generatedC) {
             isCSource = true;
@@ -1695,9 +2102,11 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
         transpiledModuCpp = true;
     }
 
+    const std::vector<fs::path> uniqueIncludeDirs = uniqueIncludeDirsOf(config);
+
 #ifdef _WIN32
         auto appendWindowsIncludesAndDefines = [&](std::ostringstream& cmd) {
-            for (const auto& inc : config.includeDirs) {
+            for (const auto& inc : uniqueIncludeDirs) {
                 cmd << " /I\"" << inc.string() << "\"";
         }
         cmd << " /DMODULARITY_SCRIPT_IMPORTS";
@@ -1707,24 +2116,18 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
     };
 #endif
 
-    auto appendPosixIncludesAndDefines = [&](std::ostringstream& cmd) {
-        for (const auto& inc : config.includeDirs) {
-            cmd << " -I\"" << inc.string() << "\"";
-        }
-        auto formatDefine = [&](const std::string& def) {
-            std::string escaped = def;
-            for (size_t pos = 0; pos < escaped.size(); ++pos) {
-                if (escaped[pos] == '"') {
-                    escaped.insert(pos, "\\");
-                    ++pos;
-                }
-            }
-            return std::string(" -D\"") + escaped + "\"";
-        };
-        for (const auto& def : config.defines) {
-            cmd << formatDefine(def);
-        }
-    };
+    // Everything a posix compile line carries between the driver and its file arguments;
+    // the PCH for this config is built with exactly this string.
+    const std::string posixSharedFlags = posixSharedCompileFlags(config, cppStandardFlag);
+    // -pipe hands the assembler its input through a pipe instead of a temp file.
+    const char* posixPipeFlag = config.embeddedCompiler ? "" : " -pipe";
+    const bool nativePosixToolchain = !msvcTarget && !config.embeddedCompiler && config.crossCompilerDriver.empty();
+#if defined(_WIN32)
+    const char* posixLinkerFlag = "";
+    (void)nativePosixToolchain;
+#else
+    const char* posixLinkerFlag = nativePosixToolchain ? posixFastLinkerFlag() : "";
+#endif
 
 #ifdef _WIN32
     const std::optional<fs::path> hostImportLib = msvcTarget ? findHostImportLibrary() : std::nullopt;
@@ -1743,6 +2146,7 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
     std::ostringstream compileCmd;
     std::ostringstream linkCmd;
     std::string buildSignaturePayload;
+    std::string linkSignaturePayload;
 
     if (isCSource && !config.embeddedCompiler) {
         // C scripts compile on their own now. The Modu_* API is implemented once in the engine
@@ -1864,18 +2268,16 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
 
         compileCmd << "cl @\"" << bridgeRspPath.string() << "\"";
         linkCmd << "link @\"" << linkRspPath.string() << "\"";
-        buildSignaturePayload = bridgeRsp.str() + "\n---rsp---\n" + linkRsp.str();
+        buildSignaturePayload = bridgeRsp.str();
+        linkSignaturePayload = linkRsp.str();
         } else
 #endif
         {
-        compileCmd << posixScriptCompileDriver(config) << " -std=" << cppStandardFlag << " -fPIC -g" << posixOptFlags(config);
-        appendPerModuleStoreFlags(compileCmd, config);
-        appendExtraCompileFlags(compileCmd, config);
-        appendPosixIncludesAndDefines(compileCmd);
+        compileCmd << posixScriptCompileDriver(config) << posixPipeFlag << posixSharedFlags;
         compileCmd << " -MMD -MF \"" << dependencyPath.string() << "\"";
         compileCmd << " -c \"" << wrapperPath.string() << "\" -o \"" << objectPath.string() << "\"";
         const fs::path producedBinaryPath = outCommands.linkBinaryPath.empty() ? binaryPath : outCommands.linkBinaryPath;
-        linkCmd << posixScriptLinkDriver(config) << posixScriptModuleLinkFlags(config) << " \"" << objectPath.string()
+        linkCmd << posixScriptLinkDriver(config) << posixScriptModuleLinkFlags(config) << posixLinkerFlag << " \"" << objectPath.string()
                 << "\" -o \"" << producedBinaryPath.string() << "\"";
         for (const auto& lib : config.linuxLinkLibs) {
             linkCmd << " " << formatLinkFlag(lib);
@@ -2431,25 +2833,20 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
         compileCmd << " && ";
         compileCmd << "cl @\"" << wrapperRspPath.string() << "\"";
         linkCmd << "link @\"" << linkRspPath.string() << "\"";
-        buildSignaturePayload = scriptRsp.str() + "\n---rsp---\n" + wrapperRsp.str() + "\n---rsp---\n" + linkRsp.str();
+        buildSignaturePayload = scriptRsp.str() + "\n---rsp---\n" + wrapperRsp.str();
+        linkSignaturePayload = linkRsp.str();
         } else
 #endif
         {
-        compileCmd << posixScriptCompileDriver(config) << " -std=" << cppStandardFlag << " -fPIC -g" << posixOptFlags(config);
-        appendPerModuleStoreFlags(compileCmd, config);
-        appendExtraCompileFlags(compileCmd, config);
-        appendPosixIncludesAndDefines(compileCmd);
+        compileCmd << posixScriptCompileDriver(config) << posixPipeFlag << posixSharedFlags;
         compileCmd << " -MMD -MF \"" << dependencyPath.string() << "\"";
         compileCmd << " -c \"" << compileSourcePath.string() << "\" -o \"" << objectPath.string() << "\"";
         compileCmd << " && ";
-        compileCmd << posixScriptCompileDriver(config) << " -std=" << cppStandardFlag << " -fPIC -g" << posixOptFlags(config);
-        appendPerModuleStoreFlags(compileCmd, config);
-        appendExtraCompileFlags(compileCmd, config);
-        appendPosixIncludesAndDefines(compileCmd);
+        compileCmd << posixScriptCompileDriver(config) << posixPipeFlag << posixSharedFlags;
         compileCmd << " -MMD -MF \"" << secondaryDependencyPath.string() << "\"";
         compileCmd << " -c \"" << wrapperPath.string() << "\" -o \"" << secondaryObjectPath.string() << "\"";
         const fs::path producedBinaryPath = outCommands.linkBinaryPath.empty() ? binaryPath : outCommands.linkBinaryPath;
-        linkCmd << posixScriptLinkDriver(config) << posixScriptModuleLinkFlags(config) << " \"" << objectPath.string() << "\" \"" << secondaryObjectPath.string()
+        linkCmd << posixScriptLinkDriver(config) << posixScriptModuleLinkFlags(config) << posixLinkerFlag << " \"" << objectPath.string() << "\" \"" << secondaryObjectPath.string()
                 << "\" -o \"" << producedBinaryPath.string() << "\"";
         for (const auto& lib : config.linuxLinkLibs) {
             linkCmd << " " << formatLinkFlag(lib);
@@ -2621,18 +3018,50 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
 
         compileCmd << "cl @\"" << compileRspPath.string() << "\"";
         linkCmd << "link @\"" << linkRspPath.string() << "\"";
-        buildSignaturePayload = compileRsp.str() + "\n---rsp---\n" + linkRsp.str();
+        buildSignaturePayload = compileRsp.str();
+        linkSignaturePayload = linkRsp.str();
         } else
 #endif
         {
-        compileCmd << posixScriptCompileDriver(config) << " -std=" << cppStandardFlag << " -fPIC -g" << posixOptFlags(config);
-        appendPerModuleStoreFlags(compileCmd, config);
-        appendExtraCompileFlags(compileCmd, config);
-        appendPosixIncludesAndDefines(compileCmd);
-        compileCmd << " -MMD -MF \"" << dependencyPath.string() << "\"";
-        compileCmd << " -c \"" << sourceToCompile.string() << "\" -o \"" << objectPath.string() << "\"";
+        const std::string compileDriver = posixScriptCompileDriver(config);
+        std::ostringstream fileArgs;
+        fileArgs << " -MMD -MF \"" << dependencyPath.string() << "\"";
+        fileArgs << " -c \"" << sourceToCompile.string() << "\" -o \"" << objectPath.string() << "\"";
+        compileCmd << compileDriver << posixPipeFlag << posixSharedFlags << fileArgs.str();
+#if !defined(_WIN32) && !defined(__APPLE__)
+        // The wrapper opens with ScriptRuntime.h and transpiled source continues with
+        // ModuCPPScriptApi.h, so that prefix (or ScriptRuntime.h alone for native C++) can
+        // come from the shared PCH. Its rename #defines precede ScriptRuntime.h in the
+        // wrapper but never appear in these headers, so the order change is unobservable.
+        if (useWrapper && nativePosixToolchain && scriptBuildFeatureEnabled("MODULARITY_SCRIPT_PCH")) {
+            const bool moduCppPrefix = transpiledModuCpp && transpiledSourceOpensWithModuCppApi(scriptSource);
+            const PosixPchPlan pch = moduCppPrefix
+                ? makePosixPchPlan(config.outDir, "moducpp", {"ScriptRuntime.h", "ModuCPPScriptApi.h"}, "g++", posixSharedFlags)
+                : makePosixPchPlan(config.outDir, "native", {"ScriptRuntime.h"}, "g++", posixSharedFlags);
+            std::string envPrefix;
+            if (compileDriver.rfind("ccache ", 0) == 0) {
+                // ccache only caches PCH users with these; otherwise it runs every one uncached.
+                const char* existing = std::getenv("CCACHE_SLOPPINESS");
+                envPrefix = "CCACHE_SLOPPINESS=" +
+                    ((existing && *existing) ? std::string(existing) + "," : std::string()) +
+                    "pch_defines,time_macros ";
+            }
+            outCommands.compileWithoutPch = compileCmd.str();
+            compileCmd.str(std::string());
+            compileCmd << envPrefix << compileDriver << posixPipeFlag << posixSharedFlags
+                       << " -include \"" << pch.header.string() << "\"" << fileArgs.str();
+            outCommands.pchVariant = pch.variant;
+            outCommands.pchHeaderPath = pch.header;
+            outCommands.pchPath = pch.gch;
+            outCommands.pchDependencyPath = pch.depFile;
+            outCommands.pchSignaturePath = pch.sigFile;
+            outCommands.pchSignature = pch.signature;
+            outCommands.pchHeaderText = pch.headerText;
+            outCommands.pchBuildCommand = pch.buildCommand;
+        }
+#endif
         const fs::path producedBinaryPath = outCommands.linkBinaryPath.empty() ? binaryPath : outCommands.linkBinaryPath;
-        linkCmd << posixScriptLinkDriver(config) << posixScriptModuleLinkFlags(config) << " \"" << objectPath.string() << "\" -o \"" << producedBinaryPath.string() << "\"";
+        linkCmd << posixScriptLinkDriver(config) << posixScriptModuleLinkFlags(config) << posixLinkerFlag << " \"" << objectPath.string() << "\" -o \"" << producedBinaryPath.string() << "\"";
         for (const auto& lib : config.linuxLinkLibs) {
             linkCmd << " " << formatLinkFlag(lib);
         }
@@ -2674,9 +3103,22 @@ bool ScriptCompiler::makeCommands(const ScriptBuildConfig& config, const fs::pat
     }
     outCommands.wrapperPath = wrapperPath.empty() ? transpiledPath : wrapperPath;
     outCommands.sourcePath = compileSourcePath;
+    outCommands.authoringSourcePath = scriptAbs;
     outCommands.signaturePath = config.outDir / relativeParent / (baseName + ".buildsig");
-    outCommands.buildSignature = compileStr + "\n---link---\n" + linkStr +
+    // The compiler's identity joins the signature because -MMD leaves system headers out
+    // of the .d files: a compiler or standard library upgrade must still rebuild.
+    std::string compilerIdentity;
+#if !defined(_WIN32)
+    if (!config.embeddedCompiler) {
+        std::string identityDriver = posixScriptCompileDriver(config);
+        if (identityDriver.rfind("ccache ", 0) == 0) identityDriver.erase(0, 7);
+        compilerIdentity = posixCompilerIdentity(identityDriver);
+    }
+#endif
+    const std::string& signatureCompile = outCommands.compileWithoutPch.empty() ? compileStr : outCommands.compileWithoutPch;
+    outCommands.buildSignature = "modu-buildsig-v2\n" + signatureCompile + "\n---compiler---\n" + compilerIdentity +
                                  "\n---payload---\n" + buildSignaturePayload;
+    outCommands.linkSignature = linkStr + "\n---payload---\n" + linkSignaturePayload;
     outCommands.usedWrapper = useWrapper;
     if (config.embeddedCompiler) {
         outCommands.embeddedCompiler = true;
@@ -2720,6 +3162,18 @@ bool ScriptCompiler::runCommand(const std::string& command, std::string& output)
 #endif
 }
 
+namespace {
+    // The .buildsig file holds the compile signature, this separator, then the link one.
+    constexpr const char* kLinkSignatureSeparator = "\n---modu-link-signature---\n";
+
+    // GCC reports a .gch it cannot use (another compiler's, a truncated file) through these;
+    // a script's own errors never mention them.
+    bool compileLogBlamesPch(const std::string& log) {
+        return log.find(".gch") != std::string::npos || log.find("PCH") != std::string::npos ||
+               log.find("precompiled header") != std::string::npos;
+    }
+}
+
 bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileOutput& output,
                              std::string& error) const {
     if (commands.embeddedCompiler) {
@@ -2728,29 +3182,12 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
         output.producedBinaryPath = artifact;
         return true;
     }
-    if (!commands.objectPath.empty()) {
+    for (const fs::path* path : {&commands.objectPath, &commands.secondaryObjectPath, &commands.binaryPath,
+                                 &commands.linkBinaryPath, &commands.signaturePath}) {
+        if (path->empty()) continue;
         std::error_code ec;
-        fs::create_directories(commands.objectPath.parent_path(), ec);
+        fs::create_directories(path->parent_path(), ec);
     }
-    if (!commands.secondaryObjectPath.empty()) {
-        std::error_code ec;
-        fs::create_directories(commands.secondaryObjectPath.parent_path(), ec);
-    }
-    if (!commands.binaryPath.empty()) {
-        std::error_code ec;
-        fs::create_directories(commands.binaryPath.parent_path(), ec);
-    }
-    if (!commands.linkBinaryPath.empty()) {
-        std::error_code ec;
-        fs::create_directories(commands.linkBinaryPath.parent_path(), ec);
-    }
-    if (!commands.signaturePath.empty()) {
-        std::error_code ec;
-        fs::create_directories(commands.signaturePath.parent_path(), ec);
-    }
-
-    bool needsCompile = true;
-    bool needsLink = true;
 
     const auto sourceTime = getFileWriteTime(commands.sourcePath);
     const auto wrapperTime = getFileWriteTime(commands.wrapperPath);
@@ -2760,13 +3197,22 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
                                          ? getFileWriteTime(commands.secondaryObjectPath)
                                          : std::optional<fs::file_time_type>{};
     const auto binaryTime = getFileWriteTime(commands.binaryPath);
-    std::optional<std::string> previousSignature;
+
+    std::optional<std::string> previousCompileSignature;
+    std::optional<std::string> previousLinkSignature;
     if (!commands.signaturePath.empty()) {
         std::ifstream signatureIn(commands.signaturePath, std::ios::binary);
         if (signatureIn.is_open()) {
             std::ostringstream ss;
             ss << signatureIn.rdbuf();
-            previousSignature = ss.str();
+            const std::string stored = ss.str();
+            const size_t split = stored.find(kLinkSignatureSeparator);
+            if (split != std::string::npos) {
+                previousCompileSignature = stored.substr(0, split);
+                previousLinkSignature = stored.substr(split + std::strlen(kLinkSignatureSeparator));
+            } else {
+                previousCompileSignature = stored; // pre-v2 file: never matches, rebuilds once
+            }
         }
     }
 
@@ -2779,27 +3225,25 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
 
     auto objectNeedsCompile = [&](const std::optional<fs::file_time_type>& builtTime,
                                   const fs::path& depPath) {
-        if (!builtTime) return true;
-
         std::optional<fs::file_time_type> newestInput = fallbackNewestInput;
+        bool depsUsable = true;
         if (!depPath.empty()) {
             DependencyInfo depInfo = readDependencyInfo(depPath);
             if (!depInfo.hasDepFile || depInfo.missingDependency || !depInfo.newestInput) {
-                return true;
+                depsUsable = false;
+            } else {
+                newestInput = depInfo.newestInput;
             }
-            newestInput = depInfo.newestInput;
         }
-
-        if (!newestInput) return true;
+        if (!builtTime || !depsUsable || !newestInput) return true;
         return *builtTime < *newestInput;
     };
 
-    needsCompile = objectNeedsCompile(objectTime, commands.dependencyPath);
+    bool needsCompile = objectNeedsCompile(objectTime, commands.dependencyPath);
     if (hasSecondaryObject) {
-        needsCompile = needsCompile ||
-                       objectNeedsCompile(secondaryObjectTime, commands.secondaryDependencyPath);
+        needsCompile = objectNeedsCompile(secondaryObjectTime, commands.secondaryDependencyPath) || needsCompile;
     }
-    if (!previousSignature || *previousSignature != commands.buildSignature) {
+    if (!previousCompileSignature || *previousCompileSignature != commands.buildSignature) {
         needsCompile = true;
     }
 
@@ -2807,6 +3251,7 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
         output.compileLog += "Skipped compile (up-to-date)\n";
     }
 
+    bool needsLink = true;
     if (binaryTime && objectTime) {
         fs::file_time_type newestObject = *objectTime;
         if (hasSecondaryObject) {
@@ -2819,52 +3264,74 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
         } else {
             needsLink = (*binaryTime < newestObject);
         }
-    } else {
+    }
+    if (!previousLinkSignature || *previousLinkSignature != commands.linkSignature) {
         needsLink = true;
     }
 
+    // The last failed build's log, for inspection. It is never consulted to skip a build:
+    // a failure can be fixed outside this TU's known inputs (an engine header the script
+    // never compiled far enough to record, a rebuilt engine import library).
     const fs::path failureMarkerPath =
         commands.signaturePath.empty() ? fs::path() : fs::path(commands.signaturePath.string() + ".fail");
-
     auto clearFailureMarker = [&]() {
         if (failureMarkerPath.empty()) return;
         std::error_code ec;
         fs::remove(failureMarkerPath, ec);
     };
-
-    if (needsCompile && !failureMarkerPath.empty()) {
-        std::ifstream cached(failureMarkerPath, std::ios::binary);
-        if (cached.is_open()) {
-            std::string gPchSignature;
-            std::getline(cached, gPchSignature);
-            if (gPchSignature == commands.buildSignature) {
-                std::ostringstream rest;
-                rest << cached.rdbuf();
-                output.compileLog = rest.str();
-                error = "Compile failed";
-                return false;
-            }
+    auto writeFailureMarker = [&](const std::string& log) {
+        if (failureMarkerPath.empty()) return;
+        std::error_code ec;
+        fs::create_directories(failureMarkerPath.parent_path(), ec);
+        std::ofstream marker(failureMarkerPath, std::ios::binary | std::ios::trunc);
+        if (marker.is_open()) {
+            marker << commands.buildSignature << "\n" << log;
         }
-    }
+    };
 
     if (needsCompile) {
 #if defined(_WIN32)
-        const std::string compileCommand = commands.compile;
+        const std::string redirect;
 #else
-        const std::string compileCommand = commands.compile + " 2>&1";
+        const std::string redirect = " 2>&1";
 #endif
-        if (!runCommand(compileCommand, output.compileLog)) {
+        bool usedPch = false;
+        std::string compileCommand = commands.compile;
+#if !defined(_WIN32)
+        if (!commands.pchPath.empty()) {
+            PosixPchPlan plan;
+            plan.variant = commands.pchVariant;
+            plan.header = commands.pchHeaderPath;
+            plan.gch = commands.pchPath;
+            plan.depFile = commands.pchDependencyPath;
+            plan.sigFile = commands.pchSignaturePath;
+            plan.headerText = commands.pchHeaderText;
+            plan.signature = commands.pchSignature;
+            plan.buildCommand = commands.pchBuildCommand;
+            usedPch = ensurePosixPch(plan);
+            if (!usedPch) compileCommand = commands.compileWithoutPch;
+        }
+#endif
+        std::string compileLog;
+        bool compiled = runCommand(compileCommand + redirect, compileLog);
+        if (!compiled && usedPch && compileLogBlamesPch(compileLog)) {
+            // A .gch GCC cannot read is an error rather than a silent fallback. Retire it
+            // (the next compile rebuilds it) and build this TU from the headers instead.
+            std::error_code ec;
+            fs::remove(commands.pchSignaturePath, ec);
+            usedPch = false;
+            compileLog.clear();
+            compiled = runCommand(commands.compileWithoutPch + redirect, compileLog);
+        }
+        output.compileLog += compileLog;
+        if (!compiled) {
             error = "Compile failed";
-            if (!failureMarkerPath.empty()) {
-                std::error_code ec;
-                fs::create_directories(failureMarkerPath.parent_path(), ec);
-                std::ofstream marker(failureMarkerPath, std::ios::binary | std::ios::trunc);
-                if (marker.is_open()) {
-                    marker << commands.buildSignature << "\n" << output.compileLog;
-                }
-            }
+            writeFailureMarker(output.compileLog);
             return false;
         }
+#if !defined(_WIN32)
+        if (usedPch) mergePchDependencies(commands.dependencyPath, commands.pchDependencyPath);
+#endif
         needsLink = true;
     }
 
@@ -2876,14 +3343,7 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
 #endif
         if (!runCommand(linkCommand, output.linkLog)) {
             error = explainUnresolvedSymbols(output.linkLog);
-            if (!failureMarkerPath.empty()) {
-                std::error_code ec;
-                fs::create_directories(failureMarkerPath.parent_path(), ec);
-                std::ofstream marker(failureMarkerPath, std::ios::binary | std::ios::trunc);
-                if (marker.is_open()) {
-                    marker << commands.buildSignature << "\n" << output.compileLog << output.linkLog;
-                }
-            }
+            writeFailureMarker(output.compileLog + output.linkLog);
             return false;
         }
     } else {
@@ -2892,11 +3352,25 @@ bool ScriptCompiler::compile(const ScriptBuildCommands& commands, ScriptCompileO
 
     output.producedBinaryPath = needsLink ? commands.linkBinaryPath : commands.binaryPath;
 
+    if (!needsLink && binaryTime) {
+        // Nothing needed rebuilding, yet the edited file is newer than the binary: a save
+        // without changes, or an edit the transpiler drops (comments). Mark the binary as
+        // checked against it, as `touch` would in a Makefile, so the editor's change scans
+        // (which compare those two times) stop offering the same no-op build again.
+        const auto authoringTime = getFileWriteTime(commands.authoringSourcePath);
+        if (authoringTime && *binaryTime < *authoringTime) {
+            std::error_code touchEc;
+            fs::last_write_time(commands.binaryPath, fs::file_time_type::clock::now(), touchEc);
+        }
+    }
+
     clearFailureMarker();
 
     if (!commands.signaturePath.empty()) {
         std::string writeError;
-        if (!writeTextFileIfChanged(commands.signaturePath, commands.buildSignature, writeError)) {
+        if (!writeTextFileIfChanged(commands.signaturePath,
+                                    commands.buildSignature + kLinkSignatureSeparator + commands.linkSignature,
+                                    writeError)) {
             error = writeError;
             return false;
         }

@@ -1,0 +1,197 @@
+// Runs inside tools/moducpp-v7-selftest: every Check() must pass. Written the way a gameplay
+// script would be, so it also has to stay readable ModuCPP.
+#include <cmath>
+add ModuCPP;
+add ModuEngine;
+add ModuInput.XR;
+
+public enum Mode { Idle, Run, Swim }
+
+SubScript Loadout {
+    int ammo = 3, clips = 2;
+    string label = "none";
+}
+
+public class Features : ModuNode {
+    [Tab("Numbers")]
+    [Range(0, 2)] public float HapticGain = 0.85f, secondGain = 1.5f;
+    public int lives = 3, coins, bonus = Math.Max(4, 7);
+    public Vec3 offset = Vec3.Up, scale = (1, 2, 3);
+    [Tab("Sounds")]
+    [Label("Stone / Concrete")] public SoundSet[4] stone;
+    public SoundSet[2] grass, metal;
+    public AudioClip jump, land = "land.wav";
+    public AudioSource speaker;
+    public SceneObj door;
+    public List<SceneObj*> crates;
+
+    private Dictionary(string, SoundSet[]) surfaces;
+    private Dictionary(int, float) weights = new Dictionary(int, float) { { 1, 0.5f }, { 2, 1.5f } };
+    private Dictionary(string, SceneObj) named;
+    private Dictionary(Mode, string) modeNames;
+    private SceneObj remembered;
+    private ContactSet contacts = new ContactSet(4);
+    private Timer cooldown;
+    private Loadout loadout = new Loadout();
+    private float[3] samples;
+    private Vec3 lastPose = Vec3.Zero;
+    private int step, enters, exits, whens;
+
+    When(step == 2) whens += 1;
+
+    void Check(string name, bool passed) AddLog((passed ? "ok " : "FAILED ") + name);
+
+    int Double(int value) return value * 2;
+    float Half(float value) value * 0.5f;
+    string Fill(string text) return text.Replace("{a}", "1").Replace("{b}", "2").Trim();
+    bool FindWeight(int key, out float weight) return weights.TryGetValue(key, out weight);
+    void Split(string text, out string head, out string tail) {
+        int at = text.IndexOf(":");
+        head = at < 0 ? text : text.substr(0, at);
+        tail = at < 0 ? "" : text.substr(at + 1).Trim();
+    }
+    AudioClip Pick(string tag) {
+        SoundSet[] sounds = surfaces.GetOrDefault(tag, stone);
+        if (sounds.SameReference(metal) && !sounds.HasAnyClip()) sounds = grass;
+        return sounds.RandomNonEmpty();
+    }
+
+    void NameModes() modeNames = new Dictionary(Mode, string)() { { Mode.Run, "run" } };
+    Dictionary(string, int) Prices() return new Dictionary(string, int) { { "apple", 2 }, { "pear", 3 } };
+
+    void Begin() {
+        surfaces = new Dictionary(string, SoundSet[]) {
+            { "Stone", stone },
+            { "Concrete", stone },
+            { "Grass", grass },
+            { "Metal", metal }
+        };
+        NameModes();
+        contacts.Clear();
+    }
+
+    void TickUpdate() {
+        step += 1;
+        if (step == 1) Values();
+        if (step == 1) Collections();
+        if (step == 1) Objects();
+        if (step == 1) Sounds();
+        if (step == 3) then Later();
+    }
+
+    void Values() {
+        Check("grouped defaults", lives == 3 && coins == 0 && bonus == 7);
+        Check("grouped floats", HapticGain == 0.85f && secondGain == 1.5f);
+        Check("vector constants", offset == Vec3(0, 1, 0) && scale.z == 3 && Vec2.One.x == 1);
+        Check("expression body with return", Double(21) == 42);
+        Check("expression body", Half(3) == 1.5f);
+        Check("struct value from new", loadout.ammo == 3 && loadout.clips == 2 && loadout.label == "none");
+
+        float[3] local = new float[3];
+        local[1] = 2;
+        samples = local;
+        Check("fixed array from new", samples[1] == 2 && samples[2] == 0);
+
+        string tag = "Metal Floor", head, tail;
+        Check("Contains", tag.Contains("Floor") && !tag.Contains("Grass"));
+        Check("StartsWith/EndsWith", tag.StartsWith("Metal") && tag.EndsWith("Floor"));
+        Check("chained text", tag.ToUpper().Replace(" ", "_") == "METAL_FLOOR" && "a,b".Contains(","));
+        Check("chained text after return", Fill(" {a}{b}{a} ") == "121");
+        Split("key:  value ", out head, out tail);
+        Check("out parameters", head == "key" && tail == "value");
+
+        Vec3 pose = Physics.Pose.Position;
+        Check("Physics.Pose", pose.x == 4 && Physics.Pose.Rotation.y == 90);
+        Vec3 normal;
+        Check("contact normal", Physics.GetContactNormal(out normal) && Math.Dot(normal, Vec3.Up) == 1);
+        Check("Math", Math.Max(0, -1.5f) == 0);
+    }
+
+    void Collections() {
+        Check("initializer list", surfaces.Count == 4 && weights.Count == 2);
+        Check("indexed access", weights[2] == 1.5f);
+        Check("one-line initializer", Prices().Count == 2 && Prices().GetOrDefault("pear", 0) == 3);
+        Check("GetOrDefault", weights.GetOrDefault(9, 7) == 7 && !weights.ContainsKey(9));
+        weights[9] = 4;
+        Check("insert by index", weights.Count == 3 && weights[9] == 4);
+        float weight;
+        Check("TryGetValue", FindWeight(1, out weight) && weight == 0.5f && !FindWeight(77, out weight));
+        Check("Remove", weights.Remove(9) && weights.Count == 2 && !weights.Remove(9));
+        Check("enum keys", modeNames[Mode.Run] == "run" && !modeNames.Contains(Mode.Swim));
+        for (int i = 0; i < 40; i++) weights[100 + i] = i;
+        weights.Remove(101);
+        Check("past the linear limit", weights[139] == 39 && weights.Count == 41 && !weights.ContainsKey(101));
+        float sum = 0;
+        for (auto& pair : weights) sum += pair.Value;
+        Check("iteration", sum == 0.5f + 1.5f + 780 - 1);
+    }
+
+    void Objects() {
+        Check("Object", Object.Id == 1 && Object.Name == "Hand" && Object.Tag == "Player" && Object.Transform.Position.x == 1);
+        Object.Position += Vec3(0, 2, 0);
+        Check("Object.Position", Object.position.y == 2);
+        Check("joined properties", Object.Name + Object.Tag == "HandPlayer");
+        Check("typed reference", door != null && door.Transform.Position.z == 5 && door.Name == "Door");
+        remembered = door;
+        named = new Dictionary(string, SceneObj) { { "door", door }, { "self", Object } };
+        Check("object dictionary", named["door"] == door && named.GetOrDefault("nope") == null);
+        each crate in crates crate.Position.y = 9;
+        each crate in crates then { crate.Enabled = false; }
+        each (crate in crates where crate.Position.y == 9) coins += 1;
+        Check("each without then", coins == 2);
+        coins = 0;
+    }
+
+    void Sounds() {
+        SoundSet[] a = stone;
+        SoundSet[] b = surfaces["Concrete"];
+        Check("shared collection", a.SameReference(b) && !a.SameReference(grass) && b == surfaces["Stone"]);
+        stone[2] = "edited.wav";
+        Check("references see edits", surfaces["Stone"][2] == "edited.wav");
+        Check("HasAnyClip", stone.HasAnyClip() && !metal.HasAnyClip());
+        AudioClip clip = Pick("Metal");
+        Check("empty set falls back", clip == "grass0.wav");
+        clip = Pick("Unknown Tag");
+        Check("default set", clip != null && clip.AssetPath.EndsWith(".wav"));
+        clip = metal.RandomNonEmpty();
+        Check("null clip", clip == null && jump == null && land != null && land.AssetPath == "land.wav");
+        if (speaker != null) speaker.PlayOneShot(land, 0.5f);
+        Object.PlayOneShot(land);
+
+        Check("platform", Modu.Platform.Id == Modu.PCVR && Modu.Platform.Controller.Contains("Index"));
+        Check("adjust on Index", Math.Abs(adjust(Modu.Platform, secondGain) - 1.5f) < 0.0001f);
+        XRController controller = InputXR.Controller(true);
+        Check("controller reference", controller != null && controller.Tracked);
+        SCLHaptics.Pattern pattern = new SCLHaptics.Pattern();
+        pattern.impact(SCLHaptics.surface("Metal"), 4, 4, "");
+        SCLHaptics.Pulse pulse = pattern.tick(dt, true, 1, 1, 0.1f, 0, controller, adjust(Modu.Platform, HapticGain));
+        Check("native haptics", pattern.active && pulse.amplitude > 0);
+        pulse = pattern.tick(dt, true, 1, 1, 0.1f, 0, InputXR.Controller(false), 1);
+        Check("untracked controller resets the pattern", !pattern.active && pulse.amplitude == 0);
+    }
+
+    // The host destroys the door between ticks 1 and 3 and swaps the Index for Touch controllers.
+    void Later() {
+        Check("destroyed references read as null", remembered == null && door == null && named["door"] == null);
+        Check("surviving reference", named["self"] == Object);
+        Check("calibration follows the controller", Math.Abs(adjust(Modu.Platform, secondGain) - 1.5f / 0.85f) < 0.0001f);
+        Check("migrated gain", Math.Abs(adjust(Modu.Platform, HapticGain) - 0.6f) < 0.0001f);
+        Check("event without to", whens == 1);
+        Check("collision alias", enters == 1 && exits == 1 && contacts.Contains(3));
+        Check("done", true);
+    }
+
+    void OnCollisionEnter(Col other) {
+        if (other == null || other.Tag.Contains("Player")) return;
+        enters += 1;
+        contacts.TryAdd(other.Id, other.Tag);
+    }
+    void OnCollisionExit(Col other) if (other != null) exits += 1;
+
+    inspector {
+        AutoFields(HapticGain, secondGain, lives, offset);
+        SoundSet("Stone / Concrete", stone);
+        Button("Reset") ResetCoins();
+    }
+    void ResetCoins() { coins = 0; }
+}

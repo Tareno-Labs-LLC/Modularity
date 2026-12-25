@@ -1,0 +1,48 @@
+add ModuCPP;
+add ModuEngine;
+public class EditorWindowSample : ModuNode {
+    [Hide] public bool clampFps;
+    [Hide] public float moveStep = 0.25f, rotateStep = 15, scaleStep = 0.1f;
+    [Hide] public string note = "Hello from ModuCPP";
+
+    void RenderEditorWindow() {
+        ImGui::TextUnformatted("Editor Window Sample");
+        ImGui::Separator();
+
+        bool changed = ImGui::Checkbox("Clamp FPS To 120", &clampFps);
+        changed |= ImGui::DragFloat("Move Step", &moveStep, 0.01f, 0.01f, 10, "%.2f");
+        changed |= ImGui::DragFloat("Rotate Step", &rotateStep, 1, 1, 180, "%.1f");
+        changed |= ImGui::DragFloat("Scale Step", &scaleStep, 0.01f, 0.01f, 2, "%.2f");
+        changed |= EditString("Log Message", note, 128, "note");
+        if (changed) {
+            moveStep = Math.Clamp(moveStep, 0.01f, 10);
+            rotateStep = Math.Clamp(rotateStep, 1, 180);
+            scaleStep = Math.Clamp(scaleStep, 0.01f, 2);
+            ctx.SaveAutoSettings();
+        }
+        if (clampFps) ctx.SetFPSCap(true, 120);
+        if (ImGui::Button("Log To Console")) AddLog("EditorWindowSample: " + note);
+
+        ImGui::Separator();
+        if (!obj) return ImGui::TextDisabled("Select an object to use the transform tools.");
+        ImGui::TextDisabled("Selected object: %s (id=%d)", obj->name.c_str(), obj->id);
+
+        Vec3 position = obj->position, rotation = obj->rotation, scale = obj->scale;
+        if (ImGui::DragFloat3("Position", &position.x, moveStep, -10000, 10000, "%.2f")) ctx.SetPosition(position);
+        if (ImGui::DragFloat3("Rotation", &rotation.x, rotateStep, -3600, 3600, "%.1f")) ctx.SetRotation(rotation);
+        if (ImGui::DragFloat3("Scale", &scale.x, scaleStep, 0.01f, 1000, "%.2f")) ApplyScale(scale);
+
+        if (ImGui::Button("Nudge +Y")) ctx.SetPosition(obj->position + Vec3(0, moveStep, 0));
+        ImGui::SameLine();
+        if (ImGui::Button("Rotate +Y")) ctx.SetRotation(obj->rotation + Vec3(0, rotateStep, 0));
+        ImGui::SameLine();
+        if (ImGui::Button("Grow Uniform")) ApplyScale(obj->scale + scaleStep);
+        if (ImGui::Button("Reset Local Transform")) {
+            ctx.SetPosition(Vec3.Zero);
+            ctx.SetRotation(Vec3.Zero);
+            ctx.SetScale(Vec3.One);
+        }
+    }
+    void ApplyScale(Vec3 scale) ctx.SetScale(Vec3(Math.Max(scale.x, 0.01f), Math.Max(scale.y, 0.01f), Math.Max(scale.z, 0.01f)));
+    void ExitRenderEditorWindow() {}
+}

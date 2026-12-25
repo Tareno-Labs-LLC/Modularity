@@ -100,8 +100,8 @@ Hooks are compile-time recognized method names. Name them exactly.
 | Hook | When it runs | Use it for |
 |------|-------------|------------|
 | `void Begin()` | Once on script start | One-time setup, timer start, state reset |
-| `void TickUpdate()` | Every frame during gameplay | Input, movement, UI updates, timer checks |
-| `void Update()` | Every frame (older style) | Same as TickUpdate — prefer TickUpdate for new work |
+| `void TickUpdate()` | Fixed tick during gameplay (`dt` = 1 / Tick Rate; Tick Rate 0 = every frame) | Movement, timer checks, state machines |
+| `void Update()` | Every rendered frame (`dt` = frame time) | One-frame input edges, camera follow, display-rate UI |
 | `void Spec()` | Spec-mode frame | Behavior that must also run in spec mode |
 | `void Script_OnInspector()` | While inspector is open | Manual inspector UI with buttons/widgets |
 | `void RenderEditorWindow()` | While editor window is open | Tool windows, not gameplay |
@@ -249,6 +249,45 @@ void TickUpdate()
 }
 ```
 
+## V7 syntax (prefer it in new scripts)
+
+```cpp
+add ModuCPP;
+add ModuEngine;
+
+public class HitSounds : ModuNode
+{
+    public float cooldown = 0.1f, volume = 1;            // several fields, one line
+    [Label("Stone / Concrete")] public SoundSet[4] stone; // four clip slots
+    public SoundSet[4] grass;
+    public AudioSource speaker;
+
+    private Dictionary(string, SoundSet[]) surfaces;
+    private Timer wait;
+
+    void Begin()
+    {
+        surfaces = new Dictionary(string, SoundSet[]) { { "Stone", stone }, { "Concrete", stone }, { "Grass", grass } };
+    }
+
+    void OnCollisionEnter(Col other)
+    {
+        if (other == null || wait.Running) return;
+        AudioClip clip = surfaces.GetOrDefault(other.Tag, stone).RandomNonEmpty();
+        if (speaker != null && clip != null) speaker.PlayOneShot(clip, volume);
+        wait.Start(cooldown);
+    }
+}
+```
+
+- `then` and `to` are optional. Compare references with `null`, never `nullptr`, and use `.`, never `->`.
+- `Dictionary(K, V)`: `GetOrDefault`, `TryGetValue(key, out value)`, `ContainsKey`, `Remove`, `Count`. Fill it in `Begin()`; it is not serialized.
+- `new` on value types (`ContactSet`, `SubScript`s, `float[3]`) does not allocate.
+- `TickUpdate()` never runs with `dt <= 0`; do not add a guard for it. Do not reset private fields in `Begin()` to the default they already have.
+- Edits to a public list inside a helper do not reach the next method unless saved. Check indices where you use them.
+- Join numbers into text with `IntR`, `FloatR(value, decimals)` or `TextR`; `"text" + 4` is wrong.
+- VR haptics: `adjust(Modu.Platform, HapticGain)` instead of comparing controller names.
+
 ## Object enable/disable
 
 ```cpp
@@ -339,7 +378,8 @@ Use the MCP filesystem tool to read the full reference. These are starting point
 
 **Engine helpers (from `add ModuEngine;`):**
 - `TryMoveRigidbody2D(ctx, velocity, accel, drag, dt)` — 2D physics movement
-- `IntR(value)` — int to string
+- `IntR(value)` — int to string, `FloatR(value, decimals)` — float to string
+- `Math.Dot(a, b)`, `Physics.Pose.Position`, `Physics.GetContactNormal(out normal)`
 - `Math.Clamp(v, min, max)`, `Math.Abs(v)`, `Math.Max(a, b)`
 
 **Experimental helpers (from `add ModuCPP.Experimental;`):**

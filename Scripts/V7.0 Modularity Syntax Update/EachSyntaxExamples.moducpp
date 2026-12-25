@@ -1,0 +1,64 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. Single-line each: 'each collection.Method(args);' invokes Method on
+//    each item in order. Arguments are evaluated for each item.
+// 2. Implicit block: 'each collection { ... }' binds unqualified member
+//    names to the current item. Use a named item if a name is ambiguous.
+// 3. Named block: 'each (item in collection) { ... }' declares an item
+//    with the collection's element type, scoped to that block.
+// 4. Filter: 'each (item in collection where condition) to statement;'
+//    executes only for matching items. Implicit element filtering is
+//    also supported using 'each (collection where condition)'.
+// 5. All forms skip missing/destroyed engine references before filtering.
+//    Empty lists do nothing. Iteration is in collection order. Structural
+//    changes to the iterated collection should be disallowed during iteration.
+// 6. Examples are separate callable functions, not an automatic sequence.
+//    They can be called from other scripts or bound to gameplay events.
+
+add ModuCPP;
+add ModuEngine;
+public class EachSyntaxExamples : ModuNode {
+    [Header("Object Collections")]
+    public SceneObj[] objects;
+    public SceneObj[] lights;
+    public AudioSource[] sounds;
+    public vec3 offset = (0.0f, 1.0f, 0.0f);
+
+    // One action per element.
+    public void EnableEverything() to each objects.state(true);
+    public void StopAllSounds() to each sounds.Stop();
+
+    // Multiple actions with implicit element members.
+    public void ResetAndShowObjects() {
+        each objects {
+            position = (0.0f, 0.0f, 0.0f);
+            state(true);
+        }
+    }
+
+    // Explicit names help humans, AI and the LSP resolve scope.
+    public void MoveObjects() {
+        each (item in objects) {
+            item.position += offset;
+            item.state(true);
+        }
+    }
+
+    // Filter first, then perform the action.
+    public void HideObjectsAboveGround() {
+        each (item in objects where item.position.y > 0) to item.state(false);
+    }
+
+    // Same filtering idea with implicit element scope.
+    public void HideLowLights() {
+        each (lights where position.y < 2) to state(false);
+    }
+
+    // 'to' blocks run ordinary sequential statements, not logical AND.
+    public void ResetScene() to {
+        each objects.state(false);
+        each lights.state(false);
+        each sounds.Stop();
+    }
+}

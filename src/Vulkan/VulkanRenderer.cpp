@@ -417,6 +417,20 @@ void VulkanRenderer::setSkyboxSettings(const SkyboxSettings& settings) {
 #endif
 }
 
+void VulkanRenderer::releaseProjectResources() {
+#if MODULARITY_HAS_VULKAN
+    if (device == VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(device);
+    clearViewportSceneData();
+    clearGameSceneData();
+    clearUiImageCache();
+    destroySkyboxDescriptorSet();
+    clearSceneMaterialSetCache();
+    for (auto& entry : sceneTextureCache) destroySceneTexture(entry.second);
+    sceneTextureCache.clear();
+#endif
+}
+
 void VulkanRenderer::clearViewportSceneData() {
 #if MODULARITY_HAS_VULKAN
     viewportCameraData.valid = false;

@@ -1,0 +1,87 @@
+add ModuCPP;
+add ModuNetwork;
+
+// NetworkVRManager - session lifecycle and rig ownership for a networked VR scene.
+//
+// Put this on any object in the scene alongside a Network Manager component (which
+// is where the Photon App ID, region and nickname live). It joins a room, spawns one
+// NetworkedVRRig for the local player, and lets it go on the way out.
+//
+// It deliberately does NOT spawn rigs for other players: Net.Spawn replicates, so
+// every client spawning its own rig is exactly enough for everyone to see everyone.
+// Spawning one per remote player as well would give each player N copies of
+// themselves - the single most common way a first networked scene goes wrong.
+public class NetworkVRManager : ModuNode {
+    [Header("Room")]
+    public string roomName = "vr-thingy";
+    [Slider(2, 32)] public float maxPlayers = 16;
+    public bool autoJoin = true;
+    public string playerName = "Player";
+
+    [Header("Rig")]
+    public string rigAssetId;
+    public Vec3 spawnPosition = Vec3.Zero, spawnRotation = Vec3.Zero;
+    [Slider(0, 6)] public float spawnSpread = 1.5f;
+
+    [Header("Debug")]
+    public bool logStateChanges = true;
+
+    private bool joinRequested, rigSpawned;
+    private NetworkId rigId;
+    private int lastLoggedState = -1, lastPlayerCount = -1;
+
+    void Begin() {
+        if (!Net.Active) AddLog("[VRNet] No network session. Add a Network Manager component with a Photon App ID, or run offline.", Type.Warning);
+        else if (!playerName.IsEmpty()) Net.SetNickname(playerName);
+    }
+
+    void TickUpdate() {
+        if (logStateChanges) ReportStateChanges();
+        if (!Net.Active) return;
+
+        // One join attempt, not one per frame: JoinOrCreateRoom is an operation sent
+        // to the server, and re-sending it every frame while the reply is in flight
+        // is how a client ends up rate-limited by Photon rather than connected.
+        NetState phase = Net.State;
+        if (!joinRequested && autoJoin && !Net.InRoom && (phase == NetState.ConnectedToMaster || phase == NetState.InLobby)) {
+            joinRequested = Net.JoinOrCreateRoom(roomName, (int)maxPlayers);
+            if (!joinRequested) AddLog("[VRNet] Room join was rejected; will retry.", Type.Warning);
+        }
+
+        if (Net.InRoom && !rigSpawned) SpawnLocalRig();
+
+        // Leaving the room takes every spawned object with it, so the handle we hold
+        // is stale rather than something to despawn.
+        if (!Net.InRoom && rigSpawned) {
+            rigSpawned = joinRequested = false;
+            rigId = 0;
+        }
+    }
+
+    void SpawnLocalRig() {
+        rigSpawned = true;
+        if (rigAssetId.IsEmpty()) {
+            AddLog("[VRNet] No rig asset id set; nothing to spawn.", Type.Warning);
+            return;
+        }
+        // Fan players out from the spawn point by player id so two rigs do not open
+        // inside one another. Crude on purpose - a real scene uses spawn markers.
+        int slot = Net.LocalPlayer;
+        float angle = slot * 2.399963f;
+        rigId = Net.Spawn(rigAssetId, spawnPosition + Vec3(Math.Sin(angle), 0, Math.Cos(angle)) * spawnSpread, spawnRotation, Vec3.One);
+        if (rigId == 0) AddLog("[VRNet] Rig spawn failed. Check the asset id is a packaged object in this project.", Type.Error);
+        else AddLog("[VRNet] Spawned local rig as player " + TextR(slot) + ".", Type.Success);
+    }
+
+    void ReportStateChanges() {
+        NetState phase = Net.State;
+        if ((int)phase != lastLoggedState) {
+            lastLoggedState = (int)phase;
+            AddLog("[VRNet] " + string(ToString(phase)) + " (" + string(Net.Backend.Value()) + ")", Type.Info);
+        }
+        if (Net.PlayerCount != lastPlayerCount) {
+            lastPlayerCount = Net.PlayerCount;
+            AddLog("[VRNet] Players in room: " + TextR(lastPlayerCount), Type.Info);
+        }
+    }
+}

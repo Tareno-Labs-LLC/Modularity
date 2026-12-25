@@ -1,0 +1,124 @@
+add ModuCPP;
+add Parlex;
+
+// ParlexProfile - account customization screen.
+//
+// Wire up the UI objects you have (every one is optional):
+//   Username / Description / Picture Url fields  - input fields, filled from the account
+//   Save Button                                  - saves whatever changed
+//   Language Buttons + Language Codes            - one button per code, codes comma separated ("en,fr,de")
+//   Online / Offline / Do Not Disturb Buttons    - appearance
+//   Status Text                                  - progress and errors
+//   Name / Standing / Tags / Wallet / Language Labels - read-only info
+// Needs ParlexManager (or ParlexBootstrap) in the scene.
+public class ParlexProfile : ModuNode {
+    [Header("Edit")]
+    public SceneObj usernameField, descriptionField, pictureUrlField, saveButton, statusText;
+
+    [Header("Language")]
+    public SceneObj[] languageButtons;
+    public string languageCodes = "en";
+
+    [Header("Appearance")]
+    public SceneObj onlineButton, offlineButton, doNotDisturbButton;
+
+    [Header("Info")]
+    public SceneObj nameLabel, standingLabel, tagsLabel, walletLabel, languageLabel;
+
+    private bool filled, busy;
+    private int accountRevision = -1, walletRevision = -1, standingRevision = -1, pending;
+    private string savedName, savedDescription, savedPicture;
+
+    void TickUpdate() {
+        if (!Parlex.LoggedIn()) return SetStatus("Not signed in.");
+        if (!ParlexAccount.Loaded()) return;
+        if (!filled) Fill();
+        RefreshInfo();
+        if (busy) return;
+
+        if (Pressed(saveButton)) Save();
+        if (Pressed(onlineButton)) SetLook(ParlexAppearance.Online);
+        else if (Pressed(offlineButton)) SetLook(ParlexAppearance.Offline);
+        else if (Pressed(doNotDisturbButton)) SetLook(ParlexAppearance.DoNotDisturb);
+
+        auto codes = parlex_detail::SplitCsv(languageCodes);
+        for (int i = 0; i < languageButtons.size() && i < codes.size(); ++i) {
+            if (Pressed(FindObject(languageButtons[i]))) return ChooseLanguage(codes[i]);
+        }
+    }
+
+    void Fill() {
+        filled = true;
+        SetInput(usernameField, savedName = ParlexAccount.Name());
+        SetInput(descriptionField, savedDescription = ParlexAccount.Description());
+        SetInput(pictureUrlField, savedPicture = ParlexAccount.Picture());
+        SetStatus("");
+    }
+
+    void RefreshInfo() {
+        int a = (int)ParlexAccount.Revision(), w = (int)ParlexWallet.Revision(), s = (int)ParlexStanding.Revision();
+        if (a == accountRevision && w == walletRevision && s == standingRevision) return;
+        accountRevision = a;
+        walletRevision = w;
+        standingRevision = s;
+
+        string tags, money;
+        for (const string& t : ParlexAccount.Tags()) tags += (tags.IsEmpty() ? "" : ", ") + t;
+        for (const auto& b : ParlexWallet.Balances()) money += (money.IsEmpty() ? "" : "  ") + TextR(b.second) + " " + b.first;
+        SetLabel(nameLabel, ParlexAccount.ShownName());
+        SetLabel(standingLabel, ParlexStanding.Name());
+        SetLabel(tagsLabel, tags);
+        SetLabel(walletLabel, money);
+        SetLabel(languageLabel, ParlexAccount.Language() + " - " + ParlexAccount.AppearanceName(ParlexAccount.Appearance()));
+    }
+
+    void Save() {
+        string name = InputOf(usernameField, savedName);
+        string description = InputOf(descriptionField, savedDescription);
+        string picture = InputOf(pictureUrlField, savedPicture);
+
+        string problem = name != savedName ? ParlexAccount.CheckUsername(name) : "";
+        if (problem.IsEmpty()) problem = ParlexAccount.CheckDescription(description);
+        if (!problem.IsEmpty()) return SetStatus(problem);
+
+        pending = 0;
+        if (name != savedName) { ++pending; ParlexAccount.SetUsername(name, Saved); }
+        if (description != savedDescription) { ++pending; ParlexAccount.SetDescription(description, Saved); }
+        if (picture != savedPicture && !picture.IsEmpty()) { ++pending; ParlexAccount.SetPicture(picture, Saved); }
+        busy = pending > 0;
+        SetStatus(busy ? "Saving..." : "Nothing changed.");
+    }
+
+    void Saved(const ParlexResult& r) {
+        --pending;
+        if (r.Ok && pending > 0) return;
+        busy = false;
+        filled = false;  // show what the account really has
+        if (r.Ok) return SetStatus("Saved.");
+        pending = 0;
+        SetStatus(r.Error.IsEmpty() ? "Could not save." : r.Error);
+    }
+
+    void SetLook(ParlexAppearance look) {
+        ParlexAccount.SetAppearance(look, LookSet);
+        SetStatus(ParlexAccount.AppearanceName(look));
+    }
+    void LookSet(const ParlexResult& r) if (!r.Ok) SetStatus(r.Error);
+
+    void ChooseLanguage(string code) {
+        if (ParlexAccount.Languages().size() > 0 && !ParlexAccount.Supports(code)) return SetStatus("This game has no " + code + " texts yet.");
+        busy = true;
+        SetStatus("Changing language...");
+        ParlexAccount.SetLanguage(code, LanguageSet);
+    }
+    void LanguageSet(const ParlexResult& r) {
+        busy = false;
+        SetStatus(r.Ok ? "Language: " + ParlexAccount.Language() : r.Error);
+    }
+
+    bool Pressed(SceneObj button) return button && button->ui.buttonPressed;
+    string InputOf(SceneObj field, string fallback) return field ? field->ui.inputText : fallback;
+    void SetInput(SceneObj field, string text) if (field) field->ui.inputText = text;
+    void SetLabel(SceneObj label, string text) if (label && label->ui.label != text) label->ui.label = text;
+    void SetStatus(string message) SetLabel(statusText, message);
+}

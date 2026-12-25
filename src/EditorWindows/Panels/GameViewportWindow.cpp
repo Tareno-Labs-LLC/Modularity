@@ -162,8 +162,9 @@ void Engine::renderGameViewportWindow() {
     bool useWindow;
     bool custom;
   };
-  static const std::array<GameResolutionOption, 6> kGameResolutions = {
-      {{"Default (1280x720)", 0, 0, false, false},
+  const std::array<GameResolutionOption, 6> kGameResolutions = {
+      {{projectManager.currentProject.playerSettings.nativeDisplayResolution
+            ? "Default (Display Size)" : "Default (1280x720)", 0, 0, false, false},
        {"1920x1080 (1080p)", 1920, 1080, false, false},
        {"1280x720 (720p)", 1280, 720, false, false},
        {"2560x1440 (1440p)", 2560, 1440, false, false},
@@ -337,7 +338,7 @@ void Engine::renderGameViewportWindow() {
       }
       ImGui::EndCombo();
     }
-    toolbarTooltip("Internal render resolution");
+    toolbarTooltip("Internal render resolution, before the project's Render Scale");
 
     toolbarSeparator();
     if (toolbarIconSwitch(
@@ -613,12 +614,25 @@ void Engine::renderGameViewportWindow() {
                              playerCam->camera.farClip, &tex, &tmStats,
                              &tmError, kGameViewportPreviewSlot);
       } else if (!pure2DViewport) {
-        tex = renderer.renderScenePreview(
-            makeCameraFromObject(*playerCam), sceneObjects, renderWidth,
-            renderHeight, gameViewFov, playerCam->camera.nearClip,
-            playerCam->camera.farClip,
-            false,
-            kGameViewportPreviewSlot);
+        // While editing, this is a second full render of the scene beside the Scene view. It
+        // only has to keep up with the edits, so it refreshes at a lower rate until it is
+        // focused or the game runs.
+        constexpr double kEditRefreshInterval = 1.0 / 30.0;
+        const double now = glfwGetTime();
+        const bool live = playerMode || isPlaying || specMode || testMode ||
+                          gameViewportFocused || xrSystem.isRunning();
+        if (!live && now < gameViewNextRefreshTime) {
+          tex = renderer.reusePreview(kGameViewportPreviewSlot, renderWidth, renderHeight);
+        }
+        if (tex == 0) {
+          tex = renderer.renderScenePreview(
+              makeCameraFromObject(*playerCam), sceneObjects, renderWidth,
+              renderHeight, gameViewFov, playerCam->camera.nearClip,
+              playerCam->camera.farClip,
+              false,
+              kGameViewportPreviewSlot);
+          gameViewNextRefreshTime = now + kEditRefreshInterval;
+        }
       }
       if (ownsGpuQuery) {
         Profiler::instance().endOpenGlGpuFrame();
@@ -753,8 +767,10 @@ void Engine::renderGameViewportWindow() {
       }
       std::snprintf(line3, sizeof(line3), "Batches: %d", stats.drawCalls);
       std::snprintf(line4, sizeof(line4), "Meshes: %d", stats.meshDraws);
-      std::snprintf(line5, sizeof(line5), "Render: %dx%d @ %d%%", renderWidth,
-                    renderHeight, zoomPercent);
+      std::snprintf(line5, sizeof(line5), "Render: %dx%d (scale %.2fx) | Zoom: %d%%", renderWidth,
+                    renderHeight,
+                    std::clamp(projectManager.currentProject.graphicsSettings.renderResolutionScale, 0.25f, 2.0f),
+                    zoomPercent);
       if (postStats.gpuTotalMs >= 0.0f) {
         std::snprintf(line6, sizeof(line6),
                       "PostFX GPU: %.2f ms | Bloom: %.2f (%d mips) | CPU: %.2f",

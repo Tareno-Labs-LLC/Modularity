@@ -32,8 +32,14 @@ Single-pass stereo reduces scene setup and geometry submissions. Both eyes
 still require rasterization and shading; this does not promise double the
 frame rate or a particular headset refresh rate.
 
-Unsupported drivers, rejected array swapchains, incompatible material variants,
-CPU-facing sprite models, and planar mirror objects use the existing multipass path. The VR editor
+Planar mirrors stay in the shared pass. Each eye's reflections are rendered first
+as ordinary mono captures, from that eye's position and projection; the shared
+pass then draws the mirror once and samples the matching reflection per eye. The
+reflections themselves are not shared, so a visible mirror still costs one scene
+render per eye and recursion level.
+
+Unsupported drivers, rejected array swapchains, incompatible material variants and
+CPU-facing sprite models use the existing multipass path. The VR editor
 workspace also retains multipass for its overlays. A material fallback is
 identified separately in Runtime Diagnostics. Array swapchain images are
 acquired once, presented through separate array layers, and released once.

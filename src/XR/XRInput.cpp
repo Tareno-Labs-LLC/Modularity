@@ -13,6 +13,41 @@ namespace {
 
 XRInputState g_inputState;
 
+XRDeviceDescriptor MakeDeviceDescriptor() {
+    XRDeviceDescriptor device;
+    device.platform = ActivePlatformTarget() == XRPlatformTarget::PC ? XRPlatformId::PCVR
+                                                                     : XRPlatformId::AndroidStandalone;
+    return device;
+}
+XRDeviceDescriptor& deviceDescriptor() {
+    static XRDeviceDescriptor device = MakeDeviceDescriptor();
+    return device;
+}
+
+struct ControllerRow {
+    const char* profileMatch; // substring of the interaction profile path
+    XRControllerFamily family;
+    const char* name;
+    float hapticScale;
+    bool haptics;
+    bool hapticFrequency;
+};
+// First match wins, so a specific path precedes the general one it contains.
+constexpr ControllerRow kControllerRows[] = {
+    { "/valve/index_controller", XRControllerFamily::ValveIndex, "Valve Index", kIndexHapticScale, true, true },
+    { "touch_plus_controller", XRControllerFamily::MetaTouch, "Meta Quest Touch Plus", kTouchHapticScale, true, true },
+    { "touch_controller_plus", XRControllerFamily::MetaTouch, "Meta Quest Touch Plus", kTouchHapticScale, true, true },
+    { "touch_pro_controller", XRControllerFamily::MetaTouch, "Meta Quest Touch Pro", kTouchHapticScale, true, true },
+    { "touch_controller_pro", XRControllerFamily::MetaTouch, "Meta Quest Touch Pro", kTouchHapticScale, true, true },
+    { "touch_controller", XRControllerFamily::MetaTouch, "Meta Quest Touch", kTouchHapticScale, true, true },
+    { "/htc/vive_", XRControllerFamily::HtcVive, "HTC Vive", kTouchHapticScale, true, true },
+    { "/microsoft/motion_controller", XRControllerFamily::WindowsMixedReality, "Windows Mixed Reality", kTouchHapticScale, true, false },
+    { "/samsung/odyssey_controller", XRControllerFamily::WindowsMixedReality, "Samsung Odyssey", kTouchHapticScale, true, false },
+    { "/hp/mixed_reality_controller", XRControllerFamily::WindowsMixedReality, "HP Reverb G2", kTouchHapticScale, true, false },
+    { "/bytedance/pico", XRControllerFamily::Pico, "Pico", kTouchHapticScale, true, true },
+    { "/khr/simple_controller", XRControllerFamily::KhronosSimple, "Khronos Simple Controller", kTouchHapticScale, true, false },
+};
+
 constexpr size_t kMaxQueuedHaptics = 16;
 std::vector<XRHapticRequest>& hapticQueue() {
     static std::vector<XRHapticRequest> queue;
@@ -27,6 +62,48 @@ const XRInputState& InputState() { return g_inputState; }
 void ResetInputState() {
     g_inputState = XRInputState{};
     hapticQueue().clear();
+    SetDeviceController(XRDevice::Left, {});
+    SetDeviceController(XRDevice::Right, {});
+}
+
+const XRDeviceDescriptor& DeviceDescriptor() { return deviceDescriptor(); }
+
+XRControllerDescriptor DescribeController(const std::string& interactionProfile) {
+    XRControllerDescriptor controller;
+    if (interactionProfile.empty()) return controller;
+    controller.interactionProfile = interactionProfile;
+    // Not in the table: a controller newer than this build. It gets the generic calibration
+    // and is assumed to vibrate, which a runtime without the hardware ignores.
+    controller.family = XRControllerFamily::Unknown;
+    controller.name = "Unknown Controller";
+    controller.hapticScale = kTouchHapticScale;
+    controller.supportsHaptics = true;
+    for (const ControllerRow& row : kControllerRows) {
+        if (interactionProfile.find(row.profileMatch) == std::string::npos) continue;
+        controller.family = row.family;
+        controller.name = row.name;
+        controller.hapticScale = row.hapticScale;
+        controller.supportsHaptics = row.haptics;
+        controller.supportsHapticFrequency = row.hapticFrequency;
+        break;
+    }
+    return controller;
+}
+
+void SetDeviceController(XRDevice device, const std::string& interactionProfile) {
+    if (device != XRDevice::Left && device != XRDevice::Right) return;
+    XRDeviceDescriptor& descriptor = deviceDescriptor();
+    XRControllerDescriptor& controller = descriptor.controllers[device == XRDevice::Right ? 1 : 0];
+    if (controller.interactionProfile == interactionProfile) return;
+    controller = DescribeController(interactionProfile);
+    ++descriptor.revision;
+}
+
+void SetDeviceHeadset(const std::string& systemName) {
+    XRDeviceDescriptor& descriptor = deviceDescriptor();
+    if (descriptor.headset == systemName) return;
+    descriptor.headset = systemName;
+    ++descriptor.revision;
 }
 
 void InvalidateTrackedPoses() {
@@ -348,6 +425,7 @@ void XRInput::refreshInteractionProfiles(const XRSession& session) {
         if (XR_FAILED(result) || profileState.interactionProfile == XR_NULL_PATH) {
             controller.interactionProfile.clear();
             controller.buttonBound.fill(false);
+            SetDeviceController(hand == 1 ? XRDevice::Right : XRDevice::Left, {});
             continue;
         }
 
@@ -358,6 +436,7 @@ void XRInput::refreshInteractionProfiles(const XRSession& session) {
             controller.interactionProfile.assign(buffer,
                                                  written > 0 ? written - 1 : std::strlen(buffer));
         }
+        SetDeviceController(hand == 1 ? XRDevice::Right : XRDevice::Left, controller.interactionProfile);
 
         controller.buttonBound.fill(false);
         for (int i = 0; i < static_cast<int>(XRButton::Count); ++i) {

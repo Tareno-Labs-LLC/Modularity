@@ -60,10 +60,26 @@ bool RemapObjectRefIds(std::string& value,
     return true;
 }
 
+} // namespace
+
 void RemapScriptObjectRefs(SceneObject& obj,
                            const std::unordered_map<int, int>& idMap,
                            std::vector<std::string>* outExternalRefs) {
     std::vector<int> unmapped;
+    if (obj.hasBakeConfig) {
+        for (BakeConfigVariant& variant : obj.bakeConfig.variants) {
+            variant.bakePath.clear();   // that bake belongs to the original's place in the world
+            auto it = idMap.find(variant.conditionObjectId);
+            if (it != idMap.end()) {
+                variant.conditionObjectId = it->second;
+            } else if (outExternalRefs && variant.conditionObjectId >= 0) {
+                outExternalRefs->push_back("Object \"" + obj.name + "\" bake variant \"" + variant.name +
+                                           "\" references object id " +
+                                           std::to_string(variant.conditionObjectId) +
+                                           " outside the selection.");
+            }
+        }
+    }
     for (ScriptComponent& script : obj.scripts) {
         for (ScriptSetting& setting : script.settings) {
             unmapped.clear();
@@ -78,6 +94,8 @@ void RemapScriptObjectRefs(SceneObject& obj,
         }
     }
 }
+
+namespace {
 
 std::string Trim(const std::string& value) {
     size_t start = 0;

@@ -53,6 +53,65 @@ uniform uint batchCount;
 uniform bool bakeDirect = false;
 uniform uint bakedMask = 0u;
 
+#ifdef MODU_BAKE_DETAIL
+// Detail bake (RenderGIBake.cpp): this volume is a small high-resolution tile inside a finished
+// coarser one. A ray that leaves the tile carries on through the coarse volume.
+uniform usampler3D outerAlbedo;         // unit 17
+uniform usampler3D outerCoarse;         // unit 18
+uniform vec3 outerMin;
+uniform float outerExtent;
+uniform int outerResolution;
+
+float outerVisibility(vec3 tilePos, vec3 dir, float tileDist)
+{
+    float tileVoxel = giVolumeExtent / float(volumeResolution);
+    float outerVoxel = outerExtent / float(outerResolution);
+    vec3 start = (giVolumeMin + tilePos * tileVoxel - outerMin) / outerVoxel;
+    float maxDist = tileDist * tileVoxel / outerVoxel;
+    vec3 safeDir = vec3(abs(dir.x) < 1e-6 ? 1e-6 : dir.x,
+                        abs(dir.y) < 1e-6 ? 1e-6 : dir.y,
+                        abs(dir.z) < 1e-6 ? 1e-6 : dir.z);
+    vec3 invDir = 1.0 / safeDir;
+    vec3 stepSide = step(vec3(0.0), safeDir);
+    float t = 1.0;
+    for (int s = 0; s < 768; ++s) {
+        if (t >= maxDist) break;
+        vec3 pos = start + dir * t;
+        ivec3 c = ivec3(floor(pos));
+        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(outerResolution)))) break;
+        ivec3 cell = c >> 2;
+        if (texelFetch(outerCoarse, cell, 0).r == 0u) {
+            vec3 exitPlane = vec3(cell * 4) + stepSide * 4.0;
+            vec3 tAxis = (exitPlane - pos) * invDir;
+            t += max(min(tAxis.x, min(tAxis.y, tAxis.z)), 0.0) + 0.01;
+            continue;
+        }
+        if (texelFetch(outerAlbedo, c, 0).r != 0u) return 0.0;
+        t += 0.5;
+    }
+    return 1.0;
+}
+#endif
+
+#ifdef MODU_BAKE_DETAIL
+uniform sampler3D outerAniso;           // unit 19, the coarse volume's directional mips
+uniform float outerAnisoMaxLevel;
+uniform float coneReach;                // metres a cone covers, the same as in the coarse volume
+
+vec4 sampleOuter(vec3 uvw, vec3 dir, vec3 weight, float level)
+{
+    level = clamp(level, 0.0, outerAnisoMaxLevel);
+    float dim = max(float(outerResolution) * 0.5 / exp2(ceil(level)), 1.0);
+    vec3 c = clamp(uvw, vec3(0.5 / dim), vec3(1.0 - 0.5 / dim));
+    int faces[3] = int[3](dir.x < 0.0 ? 0 : 1, dir.y < 0.0 ? 2 : 3, dir.z < 0.0 ? 4 : 5);
+    vec4 s = vec4(0.0);
+    for (int i = 0; i < 3; ++i) {
+        s += weight[i] * textureLod(outerAniso, vec3((c.x + float(faces[i])) / 6.0, c.yz), level);
+    }
+    return s;
+}
+#endif
+
 vec4 sampleGiAnisoFace(int face, vec3 uvw, float level)
 {
     level = min(level, giAnisoMaxLevel);
@@ -97,12 +156,19 @@ vec4 traceGiCone(vec3 origin, vec3 dir, float aperture, int maxSteps, out float 
     float invExtent = 1.0 / max(giVolumeExtent, 1e-6);
     vec3 weight = dir * dir;
     float aoFalloff = 362.5 * invExtent;    // VCTRenderer: 0.5 * 725 * voxelScale
+#ifdef MODU_BAKE_DETAIL
+    aoFalloff = 362.5 / max(outerExtent, 1e-6);   // the coarse volume's, so AO keeps its strength
+    maxSteps = 128;                               // bounded by coneReach instead
+#endif
     float dist = voxelSize;
     vec4 accum = vec4(0.0);
     occlusion = 0.0;
 
     for (int i = 0; i < 128; ++i) {
         if (i >= maxSteps || accum.a >= 0.98) break;
+#ifdef MODU_BAKE_DETAIL
+        if (dist >= coneReach) break;
+#endif
 
         float diameter = max(voxelSize, 2.0 * aperture * dist);
         float lod = log2(diameter / voxelSize);
@@ -111,9 +177,28 @@ vec4 traceGiCone(vec3 origin, vec3 dir, float aperture, int maxSteps, out float 
         // Outside the volume there is nothing recorded. Stopping rather than
         // clamping matters: clamping smears the border voxels across everything
         // beyond it.
+#ifdef MODU_BAKE_DETAIL
+        vec4 samp;
+        if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) {
+            // Left the tile: carry on in the coarse volume, at least one of its voxels at a time.
+            float outerVoxel = outerExtent / float(outerResolution);
+            uvw = (origin + dir * dist - outerMin) / outerExtent;
+            if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) break;
+            diameter = max(diameter, outerVoxel);
+            samp = sampleOuter(uvw, dir, weight, log2(diameter / outerVoxel) - 1.0);
+        } else {
+            samp = sampleGiVolume(uvw, dir, weight, lod);
+        }
+#else
         if (any(lessThan(uvw, vec3(0.0))) || any(greaterThan(uvw, vec3(1.0)))) break;
 
         vec4 samp = sampleGiVolume(uvw, dir, weight, lod);
+#endif
+#ifdef MODU_BAKE_DETAIL
+        // The last step counts only as far as the reach, so voxel size does not change how far
+        // light is gathered from.
+        samp *= clamp((coneReach - dist) / (diameter * 0.5), 0.0, 1.0);
+#endif
         accum += (1.0 - accum.a) * samp;
         occlusion += ((1.0 - occlusion) * samp.a) / (1.0 + aoFalloff * diameter);
 
@@ -195,7 +280,13 @@ float voxelVisibility(vec3 start, vec3 dir, float maxDist)
         if (s >= steps || t >= maxDist) break;
         vec3 pos = start + dir * t;
         ivec3 c = ivec3(floor(pos));
-        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(volumeResolution)))) break;
+        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(volumeResolution)))) {
+#ifdef MODU_BAKE_DETAIL
+            return outerVisibility(pos, dir, maxDist - t);
+#else
+            break;
+#endif
+        }
         ivec3 cell = c >> 2;
         if (imageLoad(coarseOccupancy, cell).r == 0u) {
             vec3 exitPlane = vec3(cell * 4) + stepSide * 4.0;
@@ -231,6 +322,14 @@ void main()
     // A probe buried in geometry sees only the inside of a wall; the CPU replaces it with
     // its valid neighbours.
     bool solid = inside && imageLoad(voxelAlbedo, vc).r != 0u;
+#ifdef MODU_BAKE_DETAIL
+    // Fine voxels leave thick walls hollow, and a probe in there is dark without being solid.
+    // Whatever the coarse volume calls solid stays buried.
+    ivec3 oc = ivec3(floor((P - outerMin) / outerExtent * float(outerResolution)));
+    if (all(greaterThanEqual(oc, ivec3(0))) && all(lessThan(oc, ivec3(outerResolution)))) {
+        solid = solid || texelFetch(outerAlbedo, oc, 0).r != 0u;
+    }
+#endif
 
     float maxVisibility = 0.0;
     for (int f = 0; f < 6; ++f) {

@@ -3,6 +3,7 @@
 #include "Common.h"
 #include <array>
 #include <deque>
+#include <thread>
 
 enum class ProfilerSampleCategory : uint8_t {
     Frame = 0,
@@ -135,7 +136,28 @@ private:
         int sampleIndex = -1;
         std::chrono::steady_clock::time_point startTime{};
         uint64_t startAllocCount = 0;
+        int gpuStampIndex = -1;
     };
+
+    // Per-scope GPU timing (MODULARITY_PROFILE_GPU_SCOPES=1): a GL_TIMESTAMP pair around every
+    // main-thread scope, read back a few frames later without stalling and attached to the
+    // sample's gpuMs. Timestamps (unlike GL_TIME_ELAPSED) nest freely inside the whole-frame query.
+    struct GpuScopeStamp {
+        GLuint begin = 0;
+        GLuint end = 0;
+        int sampleIndex = -1;
+    };
+    struct GpuScopeFrame {
+        uint64_t frameId = 0;
+        std::vector<GpuScopeStamp> stamps;
+    };
+    bool gpuScopesEnabled() const;
+    void resolveGpuScopeFrames(bool force);
+    // Timestamp queries get their own pool: a query object takes the target of its first use, so
+    // handing a GL_TIMESTAMP object to glBeginQuery(GL_TIME_ELAPSED) would fail.
+    GLuint acquireTimestampQuery();
+    void releaseTimestampQuery(GLuint query);
+    std::vector<GLuint> timestampQueryPool;
 
     struct PendingGpuQuery {
         GLuint query = 0;
@@ -167,6 +189,12 @@ private:
     GLuint activeGpuQuery = 0;
     uint64_t activeGpuQueryFrameId = 0;
     bool activeGpuQueryPartial = false;
+
+    std::vector<GpuScopeStamp> currentGpuStamps;
+    std::deque<GpuScopeFrame> pendingGpuScopeFrames;
+    std::vector<GpuScopeFrame> spareGpuScopeFrames;
+    std::thread::id gpuScopeThread{};
+    bool gpuScopeThreadKnown = false;
 };
 
 class ProfilerScope {

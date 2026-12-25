@@ -131,9 +131,20 @@ float dither(vec2 pixel)
     return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
+// Perspective depth is wildly non-linear, so the denoise pass compares this instead.
+float linearizeDepth(float d)
+{
+    float z = d * 2.0 - 1.0;
+    return (2.0 * nearPlane * farPlane) /
+           (farPlane + nearPlane - z * (farPlane - nearPlane));
+}
+
 void main()
 {
     float depth = texture(sceneDepth, TexCoord).r;
+    // Handed to the denoise pass in alpha, so each of its taps is one fetch rather than a
+    // colour fetch plus a full-resolution depth fetch. Kept inside half-float range.
+    float viewDepth = min(linearizeDepth(depth), 60000.0);
 
     // Reconstruct the world position this pixel's surface sits at. At depth 1.0
     // nothing was drawn, so the ray runs to the far plane and the sky still
@@ -141,7 +152,7 @@ void main()
     vec4 ndc = vec4(TexCoord * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
     vec4 world = invViewProj * ndc;
     if (abs(world.w) < 1e-6) {
-        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        FragColor = vec4(0.0, 0.0, 0.0, viewDepth);
         return;
     }
     vec3 surfacePos = world.xyz / world.w;
@@ -149,7 +160,7 @@ void main()
     vec3 toSurface = surfacePos - viewPos;
     float rayLength = min(length(toSurface), max(maxDistance, 0.01));
     if (rayLength <= 0.001) {
-        FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        FragColor = vec4(0.0, 0.0, 0.0, viewDepth);
         return;
     }
     vec3 rayDir = normalize(toSurface);
@@ -290,5 +301,5 @@ void main()
         result = maxIntensity * (vec3(1.0) - exp(-result / maxIntensity));
     }
 
-    FragColor = vec4(result, 1.0);
+    FragColor = vec4(result, viewDepth);
 }

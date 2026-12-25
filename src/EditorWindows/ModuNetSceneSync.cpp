@@ -645,10 +645,7 @@ struct ModuNetSceneSyncAccess {
 
     template <typename Fn>
     static void ForEachUndoScene(Engine& e, Fn fn) {
-        for (auto& snap : e.undoStack) {
-            if (snap.kind == Engine::SceneSnapshot::Kind::Scene) fn(snap.objects);
-        }
-        for (auto& snap : e.redoStack) {
+        for (auto& snap : e.sceneHistory) {
             if (snap.kind == Engine::SceneSnapshot::Kind::Scene) fn(snap.objects);
         }
     }
@@ -985,10 +982,9 @@ struct ModuNetSceneSyncAccess {
         }
 
         e.sceneObjects.clear();
-        e.clearSelection();
+        e.resetSelection();
         e.nextObjectId = 0;
-        e.undoStack.clear();
-        e.redoStack.clear();
+        e.clearSceneHistory();
 
         e.sceneLoadInProgress = true;
         e.sceneLoadProgress = 0.0f;

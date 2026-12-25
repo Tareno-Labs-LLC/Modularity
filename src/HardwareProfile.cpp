@@ -23,6 +23,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -510,6 +511,40 @@ unsigned long long SystemMemoryMB()
 {
     static const unsigned long long memMB = QuerySystemMemoryMB();
     return memMB;
+}
+
+unsigned long long AvailableMemoryMB()
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return static_cast<unsigned long long>(status.ullAvailPhys / (1024ull * 1024ull));
+    }
+    return 0;
+#elif defined(__linux__) || defined(__ANDROID__)
+    // MemAvailable counts reclaimable page cache, which is what a new process can really get.
+    FILE* meminfo = std::fopen("/proc/meminfo", "r");
+    if (!meminfo) return 0;
+    char line[256];
+    unsigned long long availableKB = 0;
+    while (std::fgets(line, sizeof(line), meminfo)) {
+        if (std::sscanf(line, "MemAvailable: %llu kB", &availableKB) == 1) break;
+    }
+    std::fclose(meminfo);
+    return availableKB / 1024ull;
+#else
+    return 0;
+#endif
+}
+
+double SystemLoadAverage()
+{
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
+    double load = 0.0;
+    if (getloadavg(&load, 1) == 1) return load;
+#endif
+    return -1.0;
 }
 
 double TimingBudgetScale()

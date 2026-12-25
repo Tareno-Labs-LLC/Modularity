@@ -1,0 +1,44 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. [Expose] shows private serializable fields without making them public.
+//    [Hide] hides public fields without making them private.
+//    [ReadOnly] makes an Inspector field non-editable, not a language const.
+//    [Range] and [Min] constrain Inspector input, not arbitrary runtime writes.
+// 2. [Tooltip] adds useful context to fields. vec3 means XYZ, not a slider.
+// 3. Direct [Button] attributes bind functions, eliminating duplicate label
+//    strings and manual Script_OnInspector() checks.
+// 4. Editor Inspector() is an alternative explicit layout syntax for custom
+//    ordering. Do not register the same button with both syntaxes.
+//    Button("Label") to Function(); binds an action, not an immediate call.
+
+#if MODU_EDITOR
+add ModuCPP;
+add ModuEngine;
+public class InspectorFieldExamples : ModuEditor {
+    [Header("Movement")]
+    [Tooltip("Distance to move when the Inspector button is pressed.")]
+    [Range(0, 10)] public float moveDistance = 1;
+
+    [Expose] private vec3 direction = (1.0f, 0.0f, 0.0f);
+    [ReadOnly] public int moveCount = 0;
+    [Hide] public bool hasMoved = false;
+
+    Editor Inspector() {
+        Button("Move Object") to MoveObject();
+        Button("Reset Counter") to ResetCounter();
+    }
+
+    void MoveObject() {
+        if (!obj) return;
+        obj.position += direction * moveDistance;
+        moveCount += 1;
+        hasMoved = true;
+    }
+
+    void ResetCounter() to {
+        moveCount = 0;
+        hasMoved = false;
+    }
+}
+#endif

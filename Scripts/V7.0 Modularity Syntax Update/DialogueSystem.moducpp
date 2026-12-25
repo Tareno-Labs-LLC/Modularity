@@ -1,0 +1,237 @@
+add ModuCPP;
+add ModuCPP.Experimental;
+#include "DialoguePortShared.h"
+using namespace DialoguePort;
+
+public enum MouthState {TalkingOpen, TalkingClosed, NotTalking}
+public class DialogueSystem : ModuNode {
+    [Header("Bindings")]
+    public SceneObj characterNameTextRef, dialogueTextRef, playerRef;
+    public Language currentLanguage = Language.English;
+
+    [Header("Timing")]
+    [Slider(0, 2)]     public float pitchVariation = 0.1f;
+    [Slider(0, 10)]    public float openAnimationDelay = 0.3f, closeAnimationDelay = 0.3f;
+    [Slider(0, 2)]     public float spacingFactor = 0.1f;
+    [Slider(0.1f, 10)] public float sizeMultiplier = 2;
+
+    [Header("Audio")]
+    public AudioClip characterSoundClip, triggerSoundClip, enterSoundClip, exitSoundClip, skipSoundClip;
+
+    [Header("Flags")]
+    public bool rigidSimulated = true, disableSelfOnEnd = true, autoOpenOnBegin;
+    public SceneObj[] itemsToEnable, itemsToDisable;
+
+    [Header("Dialogue")]
+    public DialoguePort.DialogueLine[] dialogueLines;
+
+    private bool running, isTyping, autoOpened, pendingClose, prevSubmitDown;
+    private int index, lastInteractionRequestSerial;
+    private size_t revealedCharacters;
+    private float typeAccumulator, holdDelay, soundCooldown, openDelayRemaining, closeDelayRemaining;
+    private string currentCleanSentence, currentPlayerRef;
+    private DialoguePort.DialogueLine[] activeLines;
+    private string[] endItemsToEnable, endItemsToDisable;
+
+    inspector {
+        Tabs {
+            Tab("Bindings") {
+                AutoFields(characterNameTextRef, dialogueTextRef, playerRef);
+                Run(DrawLanguageCombo("Language", currentLanguage));
+            }
+            Tab("Timing")   { AutoFields(pitchVariation, openAnimationDelay, closeAnimationDelay, spacingFactor, sizeMultiplier); }
+            Tab("Audio")    { AutoFields(characterSoundClip, triggerSoundClip, enterSoundClip, exitSoundClip, skipSoundClip); }
+            Tab("Flags")    { AutoFields(rigidSimulated, disableSelfOnEnd, autoOpenOnBegin, itemsToEnable, itemsToDisable); }
+            Tab("Dialogue") { AutoFields(dialogueLines); }
+            Tab("Runtime") {
+                Run(ImGui::TextDisabled("Running: %s", running ? "Yes" : "No"));
+                Run(ImGui::TextDisabled("Typing: %s", isTyping ? "Yes" : "No"));
+                Run(ImGui::TextDisabled("Line: %d", index + 1));
+                Run(ImGui::TextDisabled("Chars: %zu / %zu", revealedCharacters, currentCleanSentence.size()));
+            }
+        }
+    }
+
+    void Begin() {
+        lastInteractionRequestSerial = RequestSerial() - (RequestPending() ? 1 : 0);
+        currentPlayerRef = playerRef;
+        ResetTextWidgets();
+        TryAutoOpenOnBegin();
+    }
+
+    void TickUpdate() {
+        ConsumeInteractionRequest();
+        TryAutoOpenOnBegin();
+        if (!running) return;
+
+        if (pendingClose) {
+            closeDelayRemaining -= dt;
+            if (closeDelayRemaining <= 0) FinishDialogue();
+            return;
+        }
+
+        bool submitDown = IsSubmitDown(), submitPressed = submitDown && !prevSubmitDown;
+        prevSubmitDown = submitDown;
+        if (openDelayRemaining > 0) {
+            openDelayRemaining -= dt;
+            if (openDelayRemaining <= 0) { PlayClip(enterSoundClip); StartLine(); }
+            return;
+        }
+        if (isTyping) TickTyping();
+        if (submitPressed) Submit();
+    }
+
+    // --- Opening and closing -------------------------------------------------
+
+    int RequestSerial() return ParseInt(ctx.GetSetting(kInteractionRequestSerial, "0"), 0);
+    bool RequestPending() return ParseBool(ctx.GetSetting(kInteractionRequestPending, "0"), false);
+
+    void TryAutoOpenOnBegin() {
+        if (running || autoOpened || !autoOpenOnBegin || dialogueLines.empty()) return;
+        OpenDialogue(dialogueLines, itemsToEnable, itemsToDisable, playerRef);
+        autoOpened = true;
+    }
+
+    // InteractableObject writes these settings to open a dialogue; what it leaves empty
+    // comes from this object.
+    void ConsumeInteractionRequest() {
+        bool pending = RequestPending();
+        if (!pending && RequestSerial() == lastInteractionRequestSerial) return;
+        lastInteractionRequestSerial = RequestSerial();
+        if (pending) ctx.SetSetting(kInteractionRequestPending, "0");
+
+        DialoguePort.DialogueLine[] lines = DeserializeDialogueLines(ctx.GetSetting(kInteractionOverrideLines, ""));
+        string[] enable = DeserializeObjectRefs(ctx.GetSetting(kInteractionEndEnable, ""));
+        string[] disable = DeserializeObjectRefs(ctx.GetSetting(kInteractionEndDisable, ""));
+        string player = ctx.GetSetting(kInteractionPlayerRef, "");
+        OpenDialogue(lines.empty() ? dialogueLines : lines, enable.empty() ? itemsToEnable : enable,
+                     disable.empty() ? itemsToDisable : disable, player.IsEmpty() ? playerRef.Ref() : player);
+    }
+
+    void OpenDialogue(ref DialoguePort.DialogueLine[] lines, ref string[] enableOnEnd, ref string[] disableOnEnd, const string& player) {
+        if (lines.empty()) {
+            AddLog("DialogueSystem: no dialogue lines configured.", Type.Warning);
+            return;
+        }
+        activeLines = lines;
+        endItemsToEnable = enableOnEnd;
+        endItemsToDisable = disableOnEnd;
+        currentPlayerRef = player;
+
+        running = true;
+        isTyping = pendingClose = false;
+        index = 0;
+        revealedCharacters = 0;
+        currentCleanSentence.clear();
+        openDelayRemaining = openAnimationDelay;
+
+        ResetTextWidgets();
+        SetRigidbody2DSimulated(ctx, currentPlayerRef, false);
+        TryPlayAnimationClipNamed(ctx, "DialogueStateOpen");
+        PlayClip(triggerSoundClip);
+        if (openDelayRemaining <= 0) StartLine();
+    }
+
+    void Submit() {
+        if (isTyping) {
+            CompleteTyping();
+            PlayClip(skipSoundClip);
+        } else if (index < (int)activeLines.size() - 1) {
+            ++index;
+            PlayClip(enterSoundClip);
+            StartLine();
+        } else {
+            PlayClip(exitSoundClip);
+            pendingClose = true;
+            closeDelayRemaining = closeAnimationDelay;
+            TryPlayAnimationClipNamed(ctx, "DialogueStateClose");
+            if (closeDelayRemaining <= 0) FinishDialogue();
+        }
+    }
+
+    void FinishDialogue() {
+        SetObjectsEnabledState(ctx, endItemsToDisable, false);
+        SetObjectsEnabledState(ctx, endItemsToEnable, true);
+        SetRigidbody2DSimulated(ctx, currentPlayerRef, rigidSimulated);
+        ResetTextWidgets();
+
+        running = pendingClose = isTyping = false;
+        revealedCharacters = 0;
+        currentCleanSentence.clear();
+        if (disableSelfOnEnd) {
+            autoOpened = false;
+            ctx.SetObjectEnabled(false);
+        }
+    }
+
+    // --- The current line ----------------------------------------------------
+
+    void StartLine() {
+        DialogueLine line = activeLines[index];
+        SetObjectsEnabledState(ctx, line.itemsToDisable, false);
+        SetObjectsEnabledState(ctx, line.itemsToEnable, true);
+        currentCleanSentence = ParseSentenceForDisplay(GetSentenceForLanguage(line, currentLanguage));
+        revealedCharacters = 0;
+        typeAccumulator = holdDelay = soundCooldown = 0;
+        isTyping = true;
+
+        SetUITextLabel(ctx, characterNameTextRef, line.characterName);
+        ShowRevealedText();
+        SetUITextEffects(ctx, dialogueTextRef, line.textEffect, line.animationSpeed, line.effectIntensity);
+        SetMouth(MouthState.TalkingClosed);
+    }
+
+    void CompleteTyping() {
+        revealedCharacters = currentCleanSentence.size();
+        isTyping = false;
+        ShowRevealedText();
+        SetMouth(MouthState.NotTalking);
+    }
+
+    void TickTyping() {
+        if (currentCleanSentence.IsEmpty()) return CompleteTyping();
+        soundCooldown = Math.Max(0, soundCooldown - dt);
+
+        // Punctuation holds the text before any time counts towards the next characters.
+        float held = Math.Min(dt, holdDelay);
+        holdDelay -= held;
+        if (held >= dt) return;
+        typeAccumulator += dt - held;
+
+        float typingSpeed = Math.Max(0.001f, activeLines[index].typingSpeed);
+        size_t shown = revealedCharacters;
+        while (typeAccumulator >= typingSpeed && revealedCharacters < currentCleanSentence.size()) {
+            typeAccumulator -= typingSpeed;
+            RevealCharacter(currentCleanSentence[revealedCharacters++], typingSpeed);
+        }
+        if (revealedCharacters != shown) ShowRevealedText();
+        if (revealedCharacters >= currentCleanSentence.size()) CompleteTyping();
+    }
+
+    void RevealCharacter(char character, float typingSpeed) {
+        AudioClip voice = activeLines[index].characterSoundClip;
+        if (voice == null) voice = characterSoundClip;
+        if (isalnum((unsigned char)character) && voice != null && soundCooldown <= 0) {
+            PlayClip(voice);
+            soundCooldown = Math.Max(0.01f, typingSpeed * 0.6f);
+        }
+        SetMouth(revealedCharacters % 2 == 1 ? MouthState.TalkingOpen : MouthState.TalkingClosed);
+        if (",;".Contains(character)) holdDelay += typingSpeed * 3;
+        else if (".!?".Contains(character)) holdDelay += typingSpeed * 5;
+    }
+
+    void SetMouth(MouthState mouth) {
+        DialogueLine line = activeLines[index];
+        ResolveObject(line.openMouthObjectRef).State(mouth == MouthState.TalkingOpen);
+        ResolveObject(line.closedMouthObjectRef).State(mouth == MouthState.TalkingClosed);
+        ResolveObject(line.notTalkingObjectRef).State(mouth == MouthState.NotTalking);
+    }
+
+    void ShowRevealedText() SetUITextLabel(ctx, dialogueTextRef, currentCleanSentence.substr(0, revealedCharacters));
+    void ResetTextWidgets() {
+        SetUITextLabel(ctx, characterNameTextRef, "");
+        SetUITextLabel(ctx, dialogueTextRef, "");
+        SetUITextEffects(ctx, dialogueTextRef, TextEffectType.None, 1, 0);
+    }
+    void PlayClip(AudioClip clip) if (clip != null) PlaySoundClip(clip);
+}

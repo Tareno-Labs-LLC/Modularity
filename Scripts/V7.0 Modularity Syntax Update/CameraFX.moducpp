@@ -1,0 +1,70 @@
+add ModuCPP;
+add ModuEngine;
+public class CameraFX : ModuNode {
+    [Header("Position / Rotation Shake")]
+    public bool shakeEnabled, smoothShake = true;
+    [Slider(0, 2)]     public float shakePositionAmount = 0.08f;
+    [Slider(0, 12)]    public float shakeRotationAmount = 0.6f;
+    [Slider(0.1f, 40)] public float shakeFrequency = 14;
+
+    [Header("Wind Sway (Rotation)")]
+    public bool windEnabled;
+    [Slider(0, 20)]    public float windRollAmount = 2.5f, windPitchAmount = 1, windYawAmount = 1.5f;
+    [Slider(0.01f, 4)] public float windFrequency = 0.6f;
+    [Slider(0, 4)]     public float windGustSpeed = 0.25f;
+
+    [Header("Idle Bob (Position)")]
+    public bool bobEnabled;
+    [Slider(0, 1)]     public float bobAmount = 0.05f;
+    [Slider(0.1f, 10)] public float bobSpeed = 1.5f;
+
+    [Header("Global")]
+    [Slider(0, 2)]     public float masterIntensity = 1;
+    [Slider(0, 30)]    public float responseSpeed = 12;
+
+    private float phase;
+    private Vec3 appliedPos, appliedRot;
+
+    void TickUpdate() {
+        phase += dt;
+        bool active = shakeEnabled || windEnabled || bobEnabled;
+        if (!active && Math.Length(appliedPos) < 0.0001f && Math.Length(appliedRot) < 0.0001f) {
+            appliedPos = appliedRot = Vec3.Zero;
+            return;
+        }
+        Vec3 posOffset = Vec3.Zero, rotOffset = Vec3.Zero;
+        if (shakeEnabled) {
+            float t = phase * shakeFrequency;
+            posOffset = Vec3(Shake(t, 1.7f), Shake(t, 5.3f), Shake(t, 9.1f)) * shakePositionAmount;
+            rotOffset = Vec3(Shake(t, 13.7f), Shake(t, 17.3f), Shake(t, 21.9f)) * shakeRotationAmount;
+        }
+        if (windEnabled) {
+            float t = phase * windFrequency;
+            float gust = 0.65f + 0.35f * Math.Sin(phase * windGustSpeed);
+            rotOffset += Vec3(SmoothNoise(t, 43) * windPitchAmount, SmoothNoise(t, 57) * windYawAmount, SmoothNoise(t, 31) * windRollAmount) * gust;
+        }
+        if (bobEnabled) posOffset.y += Math.Sin(phase * bobSpeed) * bobAmount;
+
+        // ease toward the new offset so flipping a toggle ramps instead of popping
+        float k = responseSpeed <= 0 ? 1 : Math.Clamp01(1 - Math.Exp(-responseSpeed * dt));
+        Vec3 nextPos = appliedPos + (posOffset * masterIntensity - appliedPos) * k;
+        Vec3 nextRot = appliedRot + (rotOffset * masterIntensity - appliedRot) * k;
+        obj.Transform.position = (obj.Transform.position - appliedPos) + nextPos;
+        obj.Transform.rotation = (obj.Transform.rotation - appliedRot) + nextRot;
+        appliedPos = nextPos;
+        appliedRot = nextRot;
+    }
+
+    float Shake(float t, float seed) return smoothShake ? SmoothNoise(t, seed) : Hash(Math.Floor(t) + seed);
+
+    // pseudo-random in [-1, 1]; stepped per shake tick for a hard, jittery feel
+    float Hash(float n) {
+        float s = Math.Sin(n * 127.1f) * 43758.5453f;
+        return (s - Math.Floor(s)) * 2 - 1;
+    }
+
+    // layered sines for organic, continuous wander (smooth shake + wind)
+    float SmoothNoise(float t, float seed) {
+        return Math.Sin(t + seed) * 0.55f + Math.Sin(t * 2.27f + seed * 1.7f) * 0.30f + Math.Sin(t * 4.73f + seed * 2.9f) * 0.15f;
+    }
+}

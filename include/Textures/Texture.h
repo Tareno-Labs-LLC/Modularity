@@ -3,6 +3,9 @@
 
 #include <string>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
 #include "../Graphics/OpenGL.h"
 
 // Controls the GPU-side storage format a texture is uploaded at. The compact
@@ -37,6 +40,28 @@ inline TextureFormatPolicy TextureFormatPolicyFromString(const std::string& valu
     return TextureFormatPolicy::Auto;
 }
 
+// A texture file's pixels, decoded and size-capped but not uploaded. Making one needs no GL
+// context, so it can be done on any thread.
+struct DecodedTexture {
+    struct StbFree { void operator()(unsigned char* pixels) const; };
+    std::unique_ptr<unsigned char, StbFree> stbPixels;
+    std::vector<uint8_t> ownPixels;             // used instead of stbPixels when that is empty
+    int width = 0;
+    int height = 0;
+    int sourceWidth = 0;
+    int sourceHeight = 0;
+    int channels = 0;
+    int maxDimension = 0;                       // the size cap this was decoded with
+    bool hasBinaryAlpha = false;
+    bool usesAlphaBlending = false;
+    std::string error;                          // empty on success
+
+    const unsigned char* data() const { return stbPixels ? stbPixels.get() : ownPixels.data(); }
+    size_t byteSize() const {
+        return static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+    }
+};
+
 class Texture
 {
 public:
@@ -58,7 +83,17 @@ public:
             GLenum minFilter = GL_LINEAR_MIPMAP_LINEAR,
             GLenum magFilter = GL_LINEAR,
             TextureFormatPolicy formatPolicy = TextureFormatPolicy::Auto);
+    // Uploads pixels from Decode().
+    Texture(const DecodedTexture& decoded,
+            GLenum wrapS,
+            GLenum wrapT,
+            GLenum minFilter,
+            GLenum magFilter,
+            TextureFormatPolicy formatPolicy);
     ~Texture();
+
+    // Reads and decodes a file with the current size cap. Thread-safe.
+    static bool Decode(const std::string& path, DecodedTexture& out);
 
     void Bind(GLenum unit = GL_TEXTURE0) const;
     void Unbind() const;
@@ -85,6 +120,8 @@ public:
     TextureFormatPolicy GetFormatPolicy() const { return m_FormatPolicy; }
 
 private:
+    void Upload(const DecodedTexture& decoded, GLenum wrapS, GLenum wrapT, GLenum minFilter, GLenum magFilter);
+
     GLuint m_ID = 0;
     int m_Width = 0;
     int m_Height = 0;

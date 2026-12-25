@@ -34,6 +34,7 @@ struct SectorMapViewState {
     int linkSourceObjectId = -1;
 
     bool boxSelectActive = false;
+    bool boxSelectAdditive = false;
     ImVec2 boxSelectStartScreen = ImVec2(0.0f, 0.0f);
 
     int selectedTransitionObjectId = -1;
@@ -607,7 +608,7 @@ void Engine::renderSectorMapWindow() {
             if (!isNodeSelected(hoveredNode->id) || additive) {
                 setPrimarySelection(hoveredNode->id, additive);
             } else {
-                selectedObjectId = hoveredNode->id;
+                setPrimarySelection(hoveredNode->id, true);
             }
             g_state.selectedTransitionObjectId = -1;
             g_state.draggingNodes = true;
@@ -635,9 +636,7 @@ void Engine::renderSectorMapWindow() {
             g_state.boxSelectActive = true;
             g_state.boxSelectStartScreen = mousePos;
             g_state.selectedTransitionObjectId = -1;
-            if (!ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift) {
-                clearSelection();
-            }
+            g_state.boxSelectAdditive = ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeyShift;
         }
     }
 
@@ -670,15 +669,19 @@ void Engine::renderSectorMapWindow() {
         drawList->AddRectFilled(mn, mx, ImGui::GetColorU32(ImVec4(0.35f, 0.6f, 0.9f, 0.15f)));
         drawList->AddRect(mn, mx, ImGui::GetColorU32(ImVec4(0.35f, 0.6f, 0.9f, 0.8f)));
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            auto ids = g_state.boxSelectAdditive ? selectedObjectIds : std::vector<int>{};
+            int primary = g_state.boxSelectAdditive ? selectedObjectId : -1;
             for (SceneObject* sector : sectors) {
                 ImVec2 nodeMin, nodeMax;
                 nodeRect(*sector, nodeMin, nodeMax);
                 const bool overlaps = nodeMin.x <= mx.x && nodeMax.x >= mn.x &&
                                       nodeMin.y <= mx.y && nodeMax.y >= mn.y;
                 if (overlaps) {
-                    setPrimarySelection(sector->id, true);
+                    if (!g_state.boxSelectAdditive || !isNodeSelected(sector->id)) ids.push_back(sector->id);
+                    primary = sector->id;
                 }
             }
+            commitSelection(std::move(ids), primary, primary);
             g_state.boxSelectActive = false;
         }
     }
@@ -879,14 +882,14 @@ void Engine::renderSectorMapWindow() {
         SceneObject* created = createMapTransitionObject(pendingConnectSourceSectorId,
                                                          pendingConnectDestSectorId, true);
         if (created != nullptr) {
-            setPrimarySelection(created->id, false);
+            resetSelection(created->id);
             g_state.selectedTransitionObjectId = created->id;
         }
     }
     if (pendingDeleteTransitionObjectId >= 0) {
         SceneObject* transition = findObjectById(pendingDeleteTransitionObjectId);
         if (transition != nullptr && transition->hasMapTransition) {
-            setPrimarySelection(transition->id, false);
+            resetSelection(transition->id);
             deleteSelected();
         }
         g_state.selectedTransitionObjectId = -1;
@@ -919,7 +922,7 @@ void Engine::renderSectorMapWindow() {
                               contextNode->name.c_str());
             }
             if (ImGui::MenuItem("Duplicate Sector")) {
-                setPrimarySelection(contextNode->id, false);
+                resetSelection(contextNode->id);
                 duplicateSelected();
             }
             if (ImGui::MenuItem("Set As Start Sector")) {
@@ -957,7 +960,7 @@ void Engine::renderSectorMapWindow() {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Disconnect (Delete Transition)")) {
-                setPrimarySelection(contextTransition->id, false);
+                resetSelection(contextTransition->id);
                 deleteSelected();
                 g_state.selectedTransitionObjectId = -1;
             }
@@ -1024,7 +1027,7 @@ void Engine::renderSectorMapWindow() {
         }
         if (cardModalButton("Delete", CardButtonKind::Danger, 1, 2)) {
             if (target != nullptr) {
-                setPrimarySelection(target->id, false);
+                resetSelection(target->id);
                 deleteSelected();
             }
             g_state.deletePopupOpen = false;

@@ -1,0 +1,93 @@
+add ModuCPP;
+add Parlex;
+
+// ParlexLogin - email + password sign-in through Parlex.
+//
+// Wire up the UI objects of your Login Room:
+//   Email Field / Password Field  - input fields (the password one is masked),
+//   Login Button / Register Button / Guest Button - buttons (guest = device sign-in),
+//   Status Text                   - a text object for progress and errors.
+// On success the Enable On Login objects turn on and the Disable On Login objects turn
+// off (hide the login screen, show the lobby), and the player's email is remembered.
+//
+// Set ParlexBootstrap's "Auto Login" off when using this, so it does not also sign the
+// player in as a device guest. "Email and password" must be ticked in the console's
+// sign-in methods (it is). Passwords are only sent to Parlex over HTTPS.
+public class ParlexLogin : ModuNode {
+    [Header("UI")]
+    public SceneObj emailField, passwordField, loginButton, registerButton, guestButton, statusText;
+
+    [Header("After sign-in")]
+    public SceneObj[] enableOnLogin, disableOnLogin;
+
+    [Header("Behaviour")]
+    public bool rememberEmail = true, submitWithEnter = true;
+    [Slider(6, 64)] public float minPasswordLength = 8;
+
+    private bool busy, done;
+
+    void Begin() {
+        if (passwordField != null) { passwordField->ui.password = true; passwordField->ui.inputText = ""; }
+        if (emailField != null && rememberEmail) emailField->ui.inputText = ParlexAnnouncements.RememberedEmail();
+        SetStatus("Sign in or create an account.");
+        if (Parlex.LoggedIn()) Finish();
+    }
+
+    void TickUpdate() {
+        if (done || busy) return;
+        if (Parlex.LoggedIn()) Finish();
+        else if (Pressed(loginButton) || (submitWithEnter && (Submitted(emailField) || Submitted(passwordField)))) Submit(false);
+        else if (Pressed(registerButton)) Submit(true);
+        else if (Pressed(guestButton)) SignInGuest();
+    }
+
+    void Submit(bool create) {
+        if (!Configured()) return;
+        string address = InputOf(emailField), secret = InputOf(passwordField);
+        if (!address.Contains("@") || address.length() < 5) return SetStatus("Enter a valid email address.");
+        if (secret.length() < (size_t)minPasswordLength) return SetStatus("The password needs at least " + TextR((int)minPasswordLength) + " characters.");
+
+        busy = true;
+        SetStatus(create ? "Creating your account..." : "Signing in...");
+        if (create) Parlex.RegisterWithEmail(address, secret, OnResult);
+        else Parlex.LoginWithEmail(address, secret, OnResult);
+    }
+
+    void SignInGuest() {
+        if (!Configured()) return;
+        busy = true;
+        SetStatus("Signing in as a guest...");
+        Parlex.LoginWithDevice(OnResult);
+    }
+
+    void OnResult(const ParlexResult& r) {
+        busy = false;
+        // Never keep the password around once the request has gone out.
+        if (passwordField != null) passwordField->ui.inputText = "";
+        if (r.Ok) {
+            if (rememberEmail && emailField != null) ParlexAnnouncements.RememberEmail(emailField->ui.inputText);
+            Finish();
+        }
+        else if (r.ErrorName == "AccountBanned") SetStatus("This account is banned. " + ParlexBan.Describe());
+        else if (r.ErrorName == "MaintenanceMode") SetStatus(r.Error);
+        else SetStatus(r.Error.IsEmpty() ? "Could not sign in." : r.Error);
+    }
+
+    void Finish() {
+        if (done) return;
+        done = true;
+        SetStatus("Signed in.");
+        each enableOnLogin.state(true);
+        each disableOnLogin.state(false);
+    }
+
+    bool Configured() {
+        if (Parlex.TitleId().IsEmpty()) SetStatus("Parlex is not configured yet (ParlexBootstrap needs a Title ID).");
+        return !Parlex.TitleId().IsEmpty();
+    }
+
+    bool Pressed(SceneObj button) return button && button->ui.buttonPressed;
+    bool Submitted(SceneObj field) return field && field->ui.inputSubmitted;
+    string InputOf(SceneObj field) return field ? field->ui.inputText : "";
+    void SetStatus(string message) if (statusText != null) statusText->ui.label = message;
+}

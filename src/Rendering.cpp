@@ -1121,8 +1121,11 @@ const std::vector<float>* GetObjectTriangleVertexStream(const SceneObject& obj) 
     return stream;
 }
 
+float gModuWorldFarPlane = 0.0f;
+
 glm::mat4 BuildCameraProjection(const Camera& camera, int width, int height,
                                 float fovDeg, float nearPlane, float farPlane) {
+    if (!camera.orthographic) farPlane = std::max(farPlane, gModuWorldFarPlane);
     const float safeWidth = static_cast<float>(std::max(1, width));
     const float safeHeight = static_cast<float>(std::max(1, height));
     const float aspect = safeWidth / safeHeight;
@@ -1923,6 +1926,7 @@ struct Renderer::InstancerState {
     bool shadowSignatureValid = true;
     bool warnedUnsupported = false;
 
+    const std::vector<SceneObject>* streamed = nullptr;   // World::Streamer tiles that carry vegetation instancers
     bool anyInstancer(const std::vector<SceneObject>& objects) const;
     Cache* ensureCache(Renderer& renderer, const std::vector<SceneObject>& objects,
                        const SceneObject& object);
@@ -2088,7 +2092,7 @@ struct Renderer::InstanceState {
             }
             if (!item.obj || !item.mesh || item.multiDrawBatch>=0 || !item.sortOpaque ||
                 item.isUiCanvas3D || item.mesh->isDynamic() || item.mesh->usesBones() ||
-                item.obj->hasSkeletalAnimation || item.obj->faceCamera ||
+                item.obj->hasSkeletalAnimation || item.obj->faceCamera || item.obj->spawnFx.active ||
                 item.obj->renderType==RenderType::Sprite || item.obj->renderType==RenderType::Mirror ||
                 item.obj->runtimeHasAlbedoTextureOverride || !item.projectModel) continue;
             const auto& profile=GetMaterialShaderProfile(item.projectModel);
@@ -2096,6 +2100,7 @@ struct Renderer::InstanceState {
             uint64_t batchKey=key(*item.obj,item.mesh,item.model);
             batchKey=HashCombine64(batchKey,item.reflectionCube);
             batchKey=HashCombine64(batchKey,HashFloat64(item.reflectionIntensity));
+            batchKey=HashCombine64(batchKey,static_cast<uint64_t>(item.bakeArea+1)*2u+(item.bakeDetail?1u:0u));
             item.instanceGroup=add(batchKey,item.mesh,item.model);
         }
         bool droppedLeader=false;
@@ -2350,10 +2355,28 @@ size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<Sc
     batches.clear();
     if (signature) *signature = 0;
     if (shadow) shadowSignatureValid = true;
-    for (size_t objectIndex = 0; objectIndex < objects.size(); ++objectIndex) {
-        const SceneObject& object = objects[objectIndex];
+    const size_t sceneCount = objects.size();
+    const size_t totalCount = sceneCount + (streamed ? streamed->size() : 0);
+    // Largest draw distance of any prototype of a streamed tile (tile-level early-out below).
+    for (size_t objectIndex = 0; objectIndex < totalCount; ++objectIndex) {
+        const bool isStreamed = objectIndex >= sceneCount;
+        const SceneObject& object = isStreamed ? (*streamed)[objectIndex - sceneCount] : objects[objectIndex];
         if (!object.hasInstancer || !object.instancer.enabled || object.instancer.instanceCount() == 0) continue;
         if (!IsObjectEnabledInHierarchy(object)) continue;
+        if (isStreamed) {
+            // Whole-tile rejection before any per-instance work: outside the view frustum, or farther than every
+            // prototype can be drawn.
+            float maxDraw = 0.0f;
+            for (const InstancerPrototype& proto : object.instancer.prototypes)
+                maxDraw = std::max(maxDraw, shadow ? std::max(proto.shadowDistance, 0.0f) : (proto.maxDrawDistance > 0.0f ? proto.maxDrawDistance : 1.0e9f));
+            const glm::vec3 tileCenter = object.position + glm::vec3(0.0f, 20.0f, 0.0f);
+            const float tileRadius = 256.0f * 0.7072f + 60.0f;
+            const glm::vec3 toCam = tileCenter - cameraPosition;
+            if (std::sqrt(glm::dot(toCam, toCam)) - tileRadius > maxDraw) continue;
+            if (!RenderOpt::SphereInsidePlanes(planes, tileCenter, tileRadius)) {
+                if (!(shadow && shadow->sphere)) continue;
+            }
+        }
         if (!shadow && cullingMask != 0xFFFFFFFFu &&
             (cullingMask & (1u << (static_cast<uint32_t>(object.layer) & 31u))) == 0u) continue;
         Cache* cache = ensureCache(renderer, objects, object);
@@ -2382,6 +2405,13 @@ size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<Sc
             const glm::vec3 toCamera = center - cameraPosition;
             const float distance = std::sqrt(glm::dot(toCamera, toCamera));
             if (proto.maxDrawDistance > 0.0f && distance - bound.w > proto.maxDrawDistance) continue;
+            if (isStreamed && list[i].tint != 255 && renderer.billboardParams.enabled) {
+                // Streamed mesh trees thin out by rank between the full and end distances; the impostor layer
+                // (billboard_vert.glsl) draws exactly the trees dropped here.
+                const float full = renderer.billboardParams.meshFullDistance, end = renderer.billboardParams.meshEndDistance;
+                const float keep = std::min(1.0f, std::max(0.0f, 1.0f - (distance - full) / std::max(end - full, 1.0f)));
+                if (static_cast<float>(list[i].tint) / 254.0f > keep) continue;
+            }
             if (shadow) {
                 if (proto.shadowDistance > 0.0f && distance - bound.w > proto.shadowDistance) continue;
                 if (shadow->sphere) {
@@ -2710,10 +2740,31 @@ void Renderer::uploadStereoUniforms(Shader* program) {
 
 Renderer::Renderer() = default;
 
-Renderer::~Renderer() {
-    rendererShuttingDown = true;
-    stereoState.reset();
-    instanceState.reset();
+// Called between frames, before the loaders destroy any mesh referenced by a draw batch.
+// Keep the renderer, shared programs and main viewport alive for the launcher.
+void Renderer::releaseProjectResources() {
+    if (instanceState) {
+        for (auto& group : instanceState->groups) {
+            if (group.buffer) glDeleteBuffers(1, &group.buffer);
+        }
+        instanceState->groups.clear();
+        instanceState->lookup.clear();
+        instanceState->shadowGroups.clear();
+        instanceState->failedTextures.clear();
+    }
+    instancerState.reset();
+    streamedTerrain = nullptr;
+    staticMergeBatches.clear();
+    staticMergeSourceIds.clear();
+    staticMergeSceneSignature = 0;
+    shadowCasterScratch.clear();
+    shadowCasterOptScratch.clear();
+    selectionOutlineCurrentDrawScratch.clear();
+    selectionOutlinePreviousDrawScratch.clear();
+    selectionOutlinePrevIds.clear();
+    selectionOutlineVisualIds.clear();
+    previewMotionHistory.clear();
+    clearHistory();
     if (optState) {
         optState->releaseGpuResources();
 #if !MODULARITY_OPENGL_ES
@@ -2723,70 +2774,11 @@ Renderer::~Renderer() {
         optState.reset();
     }
     releaseTexelSplat();
-    shaderCache.clear();
-    shader = nullptr;
-    defaultShader = nullptr;
-    delete texture1;
-    delete texture2;
-    delete cubeMesh;
-    delete sphereMesh;
-    delete capsuleMesh;
-    for (auto& [ratioKey, mesh] : capsuleColliderMeshes) delete mesh;
-    capsuleColliderMeshes.clear();
-    delete planeMesh;
-    delete torusMesh;
-    delete skybox;
-    delete postShader;
-    delete aoShader;
-    delete aoBlurShader;
-    delete compositeShader;
-    delete bloomDownShader;
-    delete bloomUpShader;
-    delete shadowDepthShader;
-    delete directionalShadowDepthShader;
-    if (previewTarget.fbo) glDeleteFramebuffers(1, &previewTarget.fbo);
-    if (previewTarget.texture) glDeleteTextures(1, &previewTarget.texture);
-    if (previewTarget.rbo) glDeleteRenderbuffers(1, &previewTarget.rbo);
     for (auto& entry : extraPreviewTargets) {
         releaseRenderTarget(entry.second);
     }
     extraPreviewTargets.clear();
     extraPreviewTargetLastUsed.clear();
-    if (postTarget.fbo) glDeleteFramebuffers(1, &postTarget.fbo);
-    if (postTarget.texture) glDeleteTextures(1, &postTarget.texture);
-    if (postTarget.rbo) glDeleteRenderbuffers(1, &postTarget.rbo);
-    releaseRenderTarget(volumetricTarget);
-    releaseRenderTarget(volumetricBlurTarget);
-    releaseRenderTarget(ssrTarget);
-    releaseSurfaceTarget();
-    releaseVoxelGI();
-    releaseBakedGI();
-    releaseGIScreenTargets();
-    gpuSpanRelease(giPrepassSpan);
-    gpuSpanRelease(giTraceSpan);
-    gpuSpanRelease(primaryViewSpan);
-    for (unsigned int* program : {&voxelGI.clearProgram, &voxelGI.injectProgram, &voxelGI.mipBaseProgram,
-                                  &voxelGI.mipVolumeProgram, &voxelGI.bounceProgram}) {
-        if (*program) glDeleteProgram(*program);
-        *program = 0;
-    }
-    releaseXREyePreviews();
-    releaseRenderTarget(polarizationTarget);
-    releaseRenderTarget(externalSceneTarget);
-    releaseRenderTarget(previewPostTarget);
-    releaseRenderTarget(externalPostTarget);
-    releaseRenderTarget(overlayCaptureTarget);
-    releaseRenderTarget(bandLayerTarget);
-    releaseRenderTarget(bandCaptureTarget);
-    releaseRenderTarget(aoTarget);
-    releaseRenderTarget(aoBlurTarget);
-    releaseBloomChain(viewportBloomChain);
-    releaseBloomChain(auxBloomChain);
-    releasePostGpuTimer(viewportPostGpuTimer);
-    releasePostGpuTimer(auxPostGpuTimer);
-    if (selectionMaskTarget.fbo) glDeleteFramebuffers(1, &selectionMaskTarget.fbo);
-    if (selectionMaskTarget.texture) glDeleteTextures(1, &selectionMaskTarget.texture);
-    if (selectionMaskTarget.rbo) glDeleteRenderbuffers(1, &selectionMaskTarget.rbo);
     for (auto& entry : shadowCubeMaps) {
         if (entry.second.fbo) glDeleteFramebuffers(1, &entry.second.fbo);
         if (entry.second.depthCube) glDeleteTextures(1, &entry.second.depthCube);
@@ -2812,15 +2804,105 @@ Renderer::~Renderer() {
         releaseRenderTarget(entry.second.target);
     }
     uiTargetAtlases.clear();
+    releaseParticleBuffers();
+    releaseRainResources();
+    if (terrainState) terrainState->release();
+    releaseTextureArrays();
+    terrainState.reset();
+    releaseVoxelGI();
+    voxelGI.staticDraws.clear();
+    voxelGI.dynamicDraws.clear();
+    voxelGI.motion.clear();
+    voxelGI.brickScratch.clear();
+    releaseBakedGI();
+    for (BakeArea& area : bakeAreas) {
+        for (BakeAreaVariant& variant : area.variants) releaseBakedState(variant.state);
+    }
+    bakeAreas.clear();
+    if (bakeAreaLoad) stepBakeAreaLoad(true);
+    bakeAreaLoad.reset();
+    releaseGIScreenTargets();
+    textureCacheBilinear.clear();
+    textureCachePoint.clear();
+    normalTextureCacheBilinear.clear();
+    normalTextureCachePoint.clear();
+    textureCacheUsageBytes = 0;
+    ++textureCacheGeneration;
+    missingTextureRetryAfter.clear();
+    textureLoadErrors.clear();
+    textureFormatOverrides.clear();
+    textureKeyRoot.clear();
+}
+
+Renderer::~Renderer() {
+    rendererShuttingDown = true;
+    stereoState.reset();
+    instanceState.reset();
+    releaseProjectResources();
+    shaderCache.clear();
+    shader = nullptr;
+    defaultShader = nullptr;
+    delete texture1;
+    delete texture2;
+    delete cubeMesh;
+    delete sphereMesh;
+    delete capsuleMesh;
+    for (auto& [ratioKey, mesh] : capsuleColliderMeshes) delete mesh;
+    capsuleColliderMeshes.clear();
+    delete planeMesh;
+    delete torusMesh;
+    delete skybox;
+    delete postShader;
+    delete aoShader;
+    delete aoBlurShader;
+    delete compositeShader;
+    delete bloomDownShader;
+    delete bloomUpShader;
+    delete shadowDepthShader;
+    delete directionalShadowDepthShader;
+    if (previewTarget.fbo) glDeleteFramebuffers(1, &previewTarget.fbo);
+    if (previewTarget.texture) glDeleteTextures(1, &previewTarget.texture);
+    if (previewTarget.rbo) glDeleteRenderbuffers(1, &previewTarget.rbo);
+    if (postTarget.fbo) glDeleteFramebuffers(1, &postTarget.fbo);
+    if (postTarget.texture) glDeleteTextures(1, &postTarget.texture);
+    if (postTarget.rbo) glDeleteRenderbuffers(1, &postTarget.rbo);
+#if !MODULARITY_OPENGL_ES
+    if (shadowCompareSampler) glDeleteSamplers(1, &shadowCompareSampler);
+#endif
+    releaseRenderTarget(volumetricTarget);
+    releaseRenderTarget(volumetricBlurTarget);
+    releaseRenderTarget(ssrTarget);
+    releaseSurfaceTarget();
+    gpuSpanRelease(giPrepassSpan);
+    gpuSpanRelease(giTraceSpan);
+    gpuSpanRelease(primaryViewSpan);
+    for (unsigned int* program : {&voxelGI.clearProgram, &voxelGI.injectProgram, &voxelGI.mipBaseProgram,
+                                  &voxelGI.mipVolumeProgram, &voxelGI.bounceProgram}) {
+        if (*program) glDeleteProgram(*program);
+        *program = 0;
+    }
+    releaseXREyePreviews();
+    releaseRenderTarget(polarizationTarget);
+    releaseRenderTarget(externalSceneTarget);
+    releaseRenderTarget(previewPostTarget);
+    releaseRenderTarget(externalPostTarget);
+    releaseRenderTarget(overlayCaptureTarget);
+    releaseRenderTarget(bandLayerTarget);
+    releaseRenderTarget(bandCaptureTarget);
+    releaseRenderTarget(aoTarget);
+    releaseRenderTarget(aoBlurTarget);
+    releaseBloomChain(viewportBloomChain);
+    releaseBloomChain(auxBloomChain);
+    releasePostGpuTimer(viewportPostGpuTimer);
+    releasePostGpuTimer(auxPostGpuTimer);
+    if (selectionMaskTarget.fbo) glDeleteFramebuffers(1, &selectionMaskTarget.fbo);
+    if (selectionMaskTarget.texture) glDeleteTextures(1, &selectionMaskTarget.texture);
+    if (selectionMaskTarget.rbo) glDeleteRenderbuffers(1, &selectionMaskTarget.rbo);
     if (framebuffer) glDeleteFramebuffers(1, &framebuffer);
     if (viewportTexture) glDeleteTextures(1, &viewportTexture);
     if (sceneDepthTexture) glDeleteTextures(1, &sceneDepthTexture);
     if (quadVBO) glDeleteBuffers(1, &quadVBO);
     if (quadVAO) glDeleteVertexArrays(1, &quadVAO);
-    releaseParticleBuffers();
-    releaseRainResources();
-    if (terrainState) terrainState->release();
-    releaseTextureArrays();
     if (debugWhiteTexture) glDeleteTextures(1, &debugWhiteTexture);
     if (missingMaterialFallbackTexture) glDeleteTextures(1, &missingMaterialFallbackTexture);
 }
@@ -2862,7 +2944,18 @@ Texture* Renderer::getTexture(const std::string& path, MaterialProperties::Textu
         ? TextureFormatPolicy::Full : getTextureFormatOverride(path);
     if (policy == TextureFormatPolicy::Auto) policy = defaultTextureFormatPolicy;
     const std::string loadPath = Modularity::ResolveLoadableTexturePath(path);
-    auto tex = std::make_unique<Texture>(loadPath, GL_REPEAT, GL_REPEAT, minFilter, magFilter, policy);
+    if (texturePrefetchView && !texturePrefetchView->queued) queueVisibleTextures(*texturePrefetchView);
+    std::unique_ptr<Texture> tex;
+    if (texturePrefetcher) {
+        DecodedTexture decoded;
+        if (texturePrefetcher->Take(loadPath, decoded) && decoded.maxDimension == Texture::GetMaxDimension()) {
+            if (!decoded.error.empty()) {
+                std::cerr << "Failed to load texture: " << loadPath << " (" << decoded.error << ")\n";
+            }
+            tex = std::make_unique<Texture>(decoded, GL_REPEAT, GL_REPEAT, minFilter, magFilter, policy);
+        }
+    }
+    if (!tex) tex = std::make_unique<Texture>(loadPath, GL_REPEAT, GL_REPEAT, minFilter, magFilter, policy);
     ++textureCacheGeneration;
     if (!tex->GetID()) {
         // Don't decode unchanged bad data on a timer: a group of unsupported EXRs
@@ -2886,6 +2979,49 @@ Texture* Renderer::getTexture(const std::string& path, MaterialProperties::Textu
     cache[path] = std::move(entry);
     purgeTextureCacheIfNeeded();
     return raw;
+}
+
+// Starts decoding every texture the objects in this view need and that is not loaded yet.
+void Renderer::queueVisibleTextures(TexturePrefetchView& view) {
+    view.queued = true;
+    if (!view.sceneObjects) return;
+    std::vector<std::string> wanted;
+    std::unordered_set<std::string> seen;
+    const auto want = [&](const std::string& path) {
+        if (path.empty() || !seen.insert(path).second) return;
+        if (textureCacheBilinear.count(path) || textureCachePoint.count(path) ||
+            normalTextureCacheBilinear.count(path) || normalTextureCachePoint.count(path) ||
+            missingTextureRetryAfter.count(path)) return;
+        wanted.push_back(Modularity::ResolveLoadableTexturePath(path));
+    };
+    const FrustumPlanes frustum = BuildFrustumPlanes(view.viewProjection);
+    for (const SceneObject& obj : *view.sceneObjects) {
+        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+        const bool wantPbr = obj.material.pbrEnabled || ResolveProjectModel(obj) != ProjectModel::None;
+        if (obj.albedoTexturePath.empty() && obj.normalMapPath.empty() && !wantPbr) continue;
+        glm::vec3 center;
+        float radius = 0.0f;
+        const glm::mat4 model = BuildSceneObjectModelMatrix(obj, &view.cameraPosition, &view.cameraUp);
+        if (TryComputeObjectCullSphere(obj, model, center, radius) &&
+            !SphereInsideFrustum(frustum, center, radius)) continue;
+        // Only the maps the material really samples: the rest would be decoded for nothing.
+        want(obj.albedoTexturePath);
+        want(obj.normalMapPath);
+        want(obj.opacityMapPath);
+        if (obj.useOverlay) want(obj.overlayTexturePath);
+        if (obj.material.emissionStrength > 0.0f) want(obj.emissiveMapPath);
+        if (wantPbr) {
+            want(obj.metallicRoughnessMapPath);
+            want(obj.metallicMapPath);
+            want(obj.roughnessMapPath);
+            want(obj.occlusionMapPath);
+            if (obj.material.heightScale > 0.0f) want(obj.heightMapPath);
+        }
+    }
+    if (wanted.size() < 2) return;      // the caller is about to load the only one itself
+    if (!texturePrefetcher) texturePrefetcher = std::make_unique<TexturePrefetcher>();
+    texturePrefetcher->Queue(wanted);
+    texturePrefetchFrame = std::max<uint64_t>(1, frameSerial);
 }
 
 unsigned int Renderer::getTextureArray(const std::string& path) {
@@ -3440,6 +3576,7 @@ void Renderer::rebuildStaticMergeBatches(const std::vector<SceneObject>& sceneOb
         signature = HashCombine64(signature, HashFloat64(obj.scale.y));
         signature = HashCombine64(signature, HashFloat64(obj.scale.z));
         signature = HashStaticMergeMaterialKey(obj, signature);
+        signature = HashCombine64(signature, bakeBatchKey(obj));
     }
     signature = HashCombine64(signature, static_cast<uint64_t>(candidateCount));
 
@@ -3481,8 +3618,14 @@ void Renderer::rebuildStaticMergeBatches(const std::vector<SceneObject>& sceneOb
         std::string batchKey;
         batchKey.reserve(512);
         AppendStaticMergeMaterialKey(obj, batchKey);
+        const int bakeArea = bakeAreaFor(obj);
+        if (bakeArea >= 0) batchKey += "|area" + std::to_string(bakeArea);
+        const bool bakeDetail = usesBakedDetail(obj);
+        if (bakeDetail) batchKey += "|detail";
 
         BatchAccumulator& acc = accumulators[batchKey];
+        acc.batch.bakeArea = bakeArea;
+        acc.batch.bakeDetail = bakeDetail;
         if (acc.batch.albedoTexturePath.empty() && acc.batch.normalMapPath.empty() &&
             acc.batch.overlayTexturePath.empty() && acc.batch.materialPath.empty() &&
             acc.batch.vertPath.empty() && acc.batch.fragPath.empty() && acc.vertices.empty()) {
@@ -5870,6 +6013,41 @@ const std::string kShadowDirectionalMultiDrawVertPath =
     "Resources/Shaders/shadow_directional_depth_mdi_vert.glsl";
 const std::string kShadowCubeMultiDrawVertPath = "Resources/Shaders/shadow_depth_mdi_vert.glsl";
 
+// Surface features a pass needs compiled in; anything not listed becomes a constant.
+enum SurfaceFeature : uint32_t {
+    kSurfaceFog = 1u, kSurfaceAreaLights = 2u, kSurfaceContactHardening = 4u,
+    kSurfaceLiveGI = 8u, kSurfaceWet = 16u, kSurfaceBakedDetail = 32u,
+    kSurfaceLights = 64u, kSurfaceReflections = 128u
+};
+// The setting has to hold for a few passes before a variant is compiled for it.
+constexpr int kSurfaceFeatureSettlePasses = 8;
+// A flickering lamp must not keep switching variants: lights count as used this much longer.
+constexpr int kSurfaceLightsHoldPasses = 600;
+
+// MODULARITY_SURFACE_VARIANTS=0 draws everything with the full surface shader.
+bool SurfaceVariantsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MODULARITY_SURFACE_VARIANTS");
+        return !(value && value[0] == '0');
+    }();
+    return enabled;
+}
+
+// Low quality soft cube shadows through the GPU's filtered depth test. MODULARITY_SHADOW_COMPARE=0 turns it off.
+// The maps are bound a second time for it, because project shaders read them as plain depth.
+constexpr int kShadowCompareUnit = 26;   // first of four
+bool ShadowCompareSupported() {
+#if MODULARITY_OPENGL_ES
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* value = std::getenv("MODULARITY_SHADOW_COMPARE");
+        return !(value && value[0] == '0');
+    }();
+    return enabled && Modularity::HardwareProfile::Static().maxTextureImageUnits >= kShadowCompareUnit + 4;
+#endif
+}
+
 // Cross-frame shadow map reuse. MODULARITY_SHADOW_CACHE=0 turns it off (A/B validation).
 bool ShadowCacheEnabled() {
     static const bool enabled = [] {
@@ -5878,6 +6056,34 @@ bool ShadowCacheEnabled() {
     }();
     return enabled;
 }
+
+// Static/changing split of point-light shadow maps. MODULARITY_SHADOW_LAYERS=0 turns it off.
+bool ShadowLayersEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MODULARITY_SHADOW_LAYERS");
+        return !(value && value[0] == '0');
+    }();
+    return enabled && ShadowCacheEnabled();
+}
+
+// How often a point light whose only changing casters are swaying trees redraws them. Anything
+// else that moves in its range still updates it every frame. MODULARITY_SHADOW_WIND_HZ
+// overrides it; 0 redraws the trees every frame.
+double ShadowWindInterval() {
+    static const double interval = [] {
+        const char* value = std::getenv("MODULARITY_SHADOW_WIND_HZ");
+        const double hz = value ? std::atof(value) : 60.0;
+        return hz > 0.0 ? 1.0 / hz : 0.0;
+    }();
+    return ShadowCacheEnabled() ? interval : 0.0;
+}
+
+// Metres any point of a caster may drift before its shadow is redrawn: around a hundredth of a
+// shadow map texel at room scale.
+constexpr float kShadowCasterStillDistance = 0.0001f;
+
+// Frames an object must hold still before its shadow moves to the static layer.
+constexpr uint64_t kShadowCasterSettleFrames = 30;
 
 // FNV-1a over 64-bit words with an extra fold; raw bit patterns, so any change at all
 // (even -0.0 vs 0.0) reads as different and only costs a re-render.
@@ -6209,6 +6415,7 @@ void Renderer::OptimizationState::refreshStaticMerge(Renderer& renderer,
         signature = HashCombine64(signature, static_cast<uint64_t>(obj.meshId + 1));
         signature = HashCombine64(signature, entry.transformVersion);
         signature = HashCombine64(signature, entry.materialVersion);
+        signature = HashCombine64(signature, renderer.bakeBatchKey(obj));
     }
     signature = HashCombine64(signature, candidates);
     signature = HashCombine64(signature, static_cast<uint64_t>(sceneObjects.size() < 8 ? 1u : 2u));
@@ -6270,6 +6477,7 @@ void Renderer::OptimizationState::updateMultiDrawMembership(Renderer& renderer, 
         const RenderOpt::CachedRenderable& entry = cache[i];
         uint64_t key = HashCombine64(entry.materialKey, obj.renderType == RenderType::Sprite ? 2u : 1u);
         key = HashCombine64(key, entry.mirrored ? 2u : 1u);
+        key = HashCombine64(key, renderer.bakeBatchKey(obj));
         md.eligible.emplace_back(key, i);
         signature = HashCombine64(signature, key);
         signature = HashCombine64(signature, i);
@@ -7120,7 +7328,84 @@ void Renderer::renderSceneView(const Camera& camera, const std::vector<SceneObje
     renderSceneInternal(camera, sceneObjects, width, height, unbindFramebuffer, fovDeg, nearPlane, farPlane, drawMirrorObjects, drawSkybox);
 }
 
+namespace {
+// MODULARITY_OVERDRAW_PROBE=1: counts the samples that pass the depth test during each pass's
+// opaque phase (GL_SAMPLES_PASSED) and prints shaded-fragments-per-pixel every ~2 s. Read back
+// a few frames late so it never stalls. Diagnostic only; desktop GL only.
+struct OverdrawProbe {
+    bool enabled = false;
+    bool active = false;
+#if !MODULARITY_OPENGL_ES
+    static constexpr int kSlots = 6;
+    GLuint queries[kSlots] = {};
+    double pixels[kSlots] = {};
+    bool pending[kSlots] = {};
+    int writeSlot = 0;
+#endif
+    double sumRatio = 0.0;
+    double sumPixels = 0.0;
+    int samples = 0;
+    std::chrono::steady_clock::time_point windowStart = std::chrono::steady_clock::now();
+};
+OverdrawProbe& overdrawProbe() {
+    static OverdrawProbe probe = [] {
+        OverdrawProbe p;
+        const char* env = std::getenv("MODULARITY_OVERDRAW_PROBE");
+        p.enabled = env && env[0] && !(env[0] == '0' && env[1] == '\0');
+        return p;
+    }();
+    return probe;
+}
+void overdrawProbeBegin(int width, int height) {
+#if !MODULARITY_OPENGL_ES
+    OverdrawProbe& p = overdrawProbe();
+    if (!p.enabled || p.active || width <= 0 || height <= 0) return;
+    // Harvest finished slots first.
+    for (int i = 0; i < OverdrawProbe::kSlots; ++i) {
+        if (!p.pending[i]) continue;
+        GLuint available = GL_FALSE;
+        glGetQueryObjectuiv(p.queries[i], GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available) continue;
+        GLuint64 passed = 0;
+        glGetQueryObjectui64v(p.queries[i], GL_QUERY_RESULT, &passed);
+        p.pending[i] = false;
+        p.sumRatio += static_cast<double>(passed) / std::max(1.0, p.pixels[i]);
+        p.sumPixels += p.pixels[i];
+        p.samples += 1;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (p.samples > 0 && std::chrono::duration<double>(now - p.windowStart).count() > 2.0) {
+        std::fprintf(stdout, "[Overdraw] opaque shaded fragments/pixel=%.3f (avg over %d passes, %.0f px/pass)\n",
+                     p.sumRatio / p.samples, p.samples, p.sumPixels / p.samples);
+        std::fflush(stdout);
+        p.sumRatio = p.sumPixels = 0.0;
+        p.samples = 0;
+        p.windowStart = now;
+    }
+    const int slot = p.writeSlot;
+    if (p.pending[slot]) return;  // ring full: skip this pass rather than wait
+    if (!p.queries[slot]) glGenQueries(1, &p.queries[slot]);
+    glBeginQuery(GL_SAMPLES_PASSED, p.queries[slot]);
+    p.pixels[slot] = static_cast<double>(width) * static_cast<double>(height);
+    p.active = true;
+#else
+    (void)width; (void)height;
+#endif
+}
+void overdrawProbeEnd() {
+#if !MODULARITY_OPENGL_ES
+    OverdrawProbe& p = overdrawProbe();
+    if (!p.active) return;
+    glEndQuery(GL_SAMPLES_PASSED);
+    p.pending[p.writeSlot] = true;
+    p.writeSlot = (p.writeSlot + 1) % OverdrawProbe::kSlots;
+    p.active = false;
+#endif
+}
+}  // namespace
+
 void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox) {
+    farPlane = std::max(farPlane, worldFarPlane);
     Camera camera = inputCamera;
     const bool stereoPass = stereoState && stereoState->rendering && !reflectionCapturePass;
     if (!defaultShader || width <= 0 || height <= 0) return;
@@ -7161,6 +7446,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         glm::vec2 areaSize = glm::vec2(1.0f); // width/height for area lights
         float areaFade = 0.0f; // 0 sharp, 1 fully softened
         bool castShadows = false;
+        bool volumetric = true;
         int shadowKind = 0; // 0 off, 1 cube, 2 directional
         int shadowMode = 0; // 0 off, 1 hard, 2 soft
         float shadowBias = 0.02f;
@@ -7237,13 +7523,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         int id = 0;
     };
     std::vector<LightCandidate> candidates;
+    std::vector<LightCandidate> bakedCandidates;
+    bool sceneHasAreaLights = false;   // any enabled one, whether or not it is selected
     candidates.reserve(sceneObjects.size());
 
     for (const auto& obj : sceneObjects) {
         if (!IsObjectEnabledInHierarchy(obj) || !obj.hasLight || !obj.light.enabled) continue;
-        // A Baked light lives entirely in the probe grid while the bake is in use: no
-        // per-pixel shading and no shadow map for it.
-        if (bakedGiPass && obj.light.bakeMode == LightBakeMode::Baked) continue;
+        // A Baked light lives entirely in the bake while that is in use: no per-pixel shading
+        // and no shadow map for it. Only shaders that cannot sample the bake still get it.
+        const bool bakedOnly = bakedGiPass && obj.light.bakeMode == LightBakeMode::Baked &&
+                               (bakedGI.valid || bakeAreaLights.count(obj.id));
         if (obj.light.type == LightType::Directional && !mainLightEnabled) continue;
         if (obj.light.type != LightType::Directional && !additionalLightsEnabled) continue;
         if (obj.light.type == LightType::Directional) {
@@ -7255,6 +7544,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             l.color = obj.light.color;
             l.intensity = obj.light.intensity;
             l.castShadows = obj.light.castShadows;
+            l.volumetric = obj.light.volumetric;
             l.shadowMode = obj.light.castShadows ? (obj.light.softShadows ? 2 : 1) : 0;
             l.shadowBias = glm::clamp(obj.light.shadowBias, 0.0001f, 0.2f);
             l.shadowSoftness = glm::clamp(obj.light.shadowSoftness, 0.0f, 0.2f);
@@ -7262,7 +7552,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             l.shadowResolution = (obj.light.shadowResolution > 0)
                 ? std::clamp(obj.light.shadowResolution, 128, 8192)
                 : shadowMapResolution;
-            if (directionalCount < guaranteedDirectionals) {
+            if (!bakedOnly && directionalCount < guaranteedDirectionals) {
                 lights.push_back(l);
                 ++directionalCount;
                 if (lights.size() >= activeLightLimit) break;
@@ -7272,7 +7562,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 glm::vec3 delta = obj.position - camera.position;
                 c.distSq = glm::dot(delta, delta);
                 c.id = obj.id;
-                candidates.push_back(c);
+                (bakedOnly ? bakedCandidates : candidates).push_back(c);
             }
         } else if (obj.light.type == LightType::Spot) {
             LightUniform l;
@@ -7286,6 +7576,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             l.inner = glm::cos(glm::radians(obj.light.innerAngle));
             l.outer = glm::cos(glm::radians(obj.light.outerAngle));
             l.castShadows = obj.light.castShadows;
+            l.volumetric = obj.light.volumetric;
             l.shadowMode = obj.light.castShadows ? (obj.light.softShadows ? 2 : 1) : 0;
             l.shadowBias = glm::clamp(obj.light.shadowBias, 0.0001f, 0.2f);
             l.shadowSoftness = glm::clamp(obj.light.shadowSoftness, 0.0f, 0.2f);
@@ -7299,7 +7590,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             glm::vec3 delta = obj.position - camera.position;
             c.distSq = glm::dot(delta, delta);
             c.id = obj.id;
-            candidates.push_back(c);
+            (bakedOnly ? bakedCandidates : candidates).push_back(c);
         } else if (obj.light.type == LightType::Point) {
             LightUniform l;
             l.type = 1;
@@ -7309,6 +7600,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             l.intensity = obj.light.intensity;
             l.range = glm::max(obj.light.range, 1.0f);
             l.castShadows = obj.light.castShadows;
+            l.volumetric = obj.light.volumetric;
             l.shadowMode = obj.light.castShadows ? (obj.light.softShadows ? 2 : 1) : 0;
             l.shadowBias = glm::clamp(obj.light.shadowBias, 0.0001f, 0.2f);
             l.shadowSoftness = glm::clamp(obj.light.shadowSoftness, 0.0f, 0.2f);
@@ -7322,9 +7614,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             glm::vec3 delta = obj.position - camera.position;
             c.distSq = glm::dot(delta, delta);
             c.id = obj.id;
-            candidates.push_back(c);
+            (bakedOnly ? bakedCandidates : candidates).push_back(c);
         } else if (obj.light.type == LightType::Area) {
             LightUniform l;
+            sceneHasAreaLights = sceneHasAreaLights || !bakedOnly;
             l.type = 3; // area
             l.sourceId = obj.id;
             l.pos = obj.position;
@@ -7336,6 +7629,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             l.areaSize = obj.light.size;
             l.areaFade = glm::clamp(obj.light.edgeFade, 0.0f, 1.0f);
             l.castShadows = obj.light.castShadows;
+            l.volumetric = obj.light.volumetric;
             l.shadowMode = obj.light.castShadows ? (obj.light.softShadows ? 2 : 1) : 0;
             l.shadowBias = glm::clamp(obj.light.shadowBias, 0.0001f, 0.2f);
             l.shadowSoftness = glm::clamp(obj.light.shadowSoftness, 0.0f, 0.2f);
@@ -7349,28 +7643,42 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             glm::vec3 delta = obj.position - camera.position;
             c.distSq = glm::dot(delta, delta);
             c.id = obj.id;
-            candidates.push_back(c);
+            (bakedOnly ? bakedCandidates : candidates).push_back(c);
         }
     }
 
     if (lights.size() < activeLightLimit && !candidates.empty()) {
+        // Keep the strongest shadow casters covering the camera ahead of the
+        // nearest-light cutoff. Crossing a midpoint between fixtures must not
+        // swap their shadow maps (and hence their volumetric shafts).
+        auto nearestBegin = candidates.begin();
+        if (camera.renderShadows && additionalLightsShadows) {
+            const auto coversCamera = [](const LightCandidate& c) {
+                const auto& l = c.light;
+                return l.type != 0 && l.castShadows && l.sourceId >= 0 && l.intensity > 0.0f &&
+                       c.distSq <= l.range * l.range;
+            };
+            auto coveredEnd = std::partition(candidates.begin(), candidates.end(), coversCamera);
+            const size_t reserved = std::min({static_cast<size_t>(coveredEnd - candidates.begin()),
+                                              activeLightLimit - lights.size(),
+                                              static_cast<size_t>(kMaxShadowMaps)});
+            nearestBegin += reserved;
+            std::partial_sort(candidates.begin(), nearestBegin, coveredEnd,
+                              [](const LightCandidate& a, const LightCandidate& b) {
+                if (a.light.intensity != b.light.intensity) return a.light.intensity > b.light.intensity;
+                return a.id < b.id;
+            });
+        }
         const auto candidateLess = [](const LightCandidate& a, const LightCandidate& b) {
             if (a.distSq != b.distSq) return a.distSq < b.distSq;
             return a.id < b.id;
         };
-        const size_t remainingSlots = activeLightLimit - lights.size();
-        if (candidates.size() > remainingSlots) {
-            std::nth_element(candidates.begin(),
-                             candidates.begin() + remainingSlots,
-                             candidates.end(),
-                             candidateLess);
-            candidates.resize(remainingSlots);
+        const size_t take = std::min(candidates.size(), activeLightLimit - lights.size());
+        const auto selectedEnd = candidates.begin() + take;
+        if (nearestBegin != selectedEnd) {
+            std::partial_sort(nearestBegin, selectedEnd, candidates.end(), candidateLess);
         }
-        std::sort(candidates.begin(), candidates.end(), candidateLess);
-        for (const auto& c : candidates) {
-            if (lights.size() >= activeLightLimit) break;
-            lights.push_back(c.light);
-        }
+        for (size_t i = 0; i < take; ++i) lights.push_back(candidates[i].light);
     }
 
     for (auto& l : lights) {
@@ -7406,6 +7714,17 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     }
 
     FrustumPlanes frustum = BuildFrustumPlanes(proj * view);
+    TexturePrefetchView prefetchView;
+    prefetchView.sceneObjects = &sceneObjects;
+    prefetchView.viewProjection = proj * view;
+    prefetchView.cameraPosition = camera.position;
+    prefetchView.cameraUp = camera.up;
+    struct PrefetchViewScope {
+        TexturePrefetchView*& slot;
+        TexturePrefetchView* previous;
+        ~PrefetchViewScope() { slot = previous; }
+    } prefetchViewScope{texturePrefetchView, texturePrefetchView};
+    texturePrefetchView = &prefetchView;
     capturedSceneFrustums.push_back(frustum.planes);
     capturedSceneViews.push_back({view, proj, width, height});
     const float timeSeconds = static_cast<float>(glfwGetTime());
@@ -7818,9 +8137,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 for (const SceneObject& candidate : sceneObjects) {
                     if (candidate.hasInstancer) { anyInstancerObject = true; break; }
                 }
+                if (!anyInstancerObject && streamedTerrain) {
+                    for (const SceneObject& candidate : *streamedTerrain) {
+                        if (candidate.hasInstancer && candidate.instancer.instanceCount() > 0) { anyInstancerObject = true; break; }
+                    }
+                }
                 if (!anyInstancerObject) return 0;
                 instancerState = std::make_unique<InstancerState>();
             }
+            instancerState->streamed = streamedTerrain;
             InstancerState::ShadowQuery query;
             query.sphere = sphere;
             query.sphereCenter = sphereCenter;
@@ -7922,13 +8247,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                                                     const glm::vec3& sphereCenter, float sphereRadius,
                                                     uint64_t* signature) -> size_t {
             if (!terrainState) {
-                bool anyTerrainObject = false;
+                bool anyTerrainObject = streamedTerrain && !streamedTerrain->empty();
                 for (const SceneObject& candidate : sceneObjects) {
+                    if (anyTerrainObject) break;
                     if (candidate.hasTerrain) { anyTerrainObject = true; break; }
                 }
                 if (!anyTerrainObject) return 0;
                 terrainState = std::make_unique<TerrainState>();
             }
+            terrainState->streamed = streamedTerrain;
             TerrainState::ShadowQuery query;
             query.sphere = sphere;
             query.sphereCenter = sphereCenter;
@@ -8011,12 +8338,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             if (shadowSignatureSampledTextures) sig.u64(textureCacheGeneration);
         };
 
-        int shadowSlot = 0;
+        // Cube and directional samplers occupy independent texture units.
+        int cubeSlot = 0;
+        int directionalSlot = 0;
+        int windRefreshes = 0;
         for (auto& light : lights) {
             light.shadowMapIndex = -1;
             light.shadowKind = 0;
             light.shadowMatrix = glm::mat4(1.0f);
-            if (shadowSlot >= kMaxShadowMaps) continue;
+            int& shadowSlot = light.type == 0 ? directionalSlot : cubeSlot;
+            if (shadowSlot >= kMaxShadowMaps || light.intensity <= 0.0f) continue;
             if (!light.castShadows || light.sourceId < 0) continue;
 
             ProfilerScope lightScope(light.type == 0 ? "Shadows::Directional" : "Shadows::Point",
@@ -8261,6 +8592,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             ShadowCubeMap& shadowMap = shadowCubeMaps[light.sourceId];
             if (shadowMap.fbo == 0 || shadowMap.depthCube == 0 || shadowMap.resolution != light.shadowResolution) {
                 releaseShadowCubeMap(shadowMap);
+                if (optState) optState->releaseShadowCubeLayer(light.sourceId);
 
                 glGenFramebuffers(1, &shadowMap.fbo);
                 glGenTextures(1, &shadowMap.depthCube);
@@ -8312,10 +8644,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             // tests are functions of the bounds hashed here.
             ShadowSignature casterSignature = beginShadowSignature(
                 light, true, shadowMap.resolution, shadowDepthShader, cubeCasterBatch);
+            const uint64_t lightKey = casterSignature.hash;
             size_t casterCount = 0;
+            bool anyChangingCaster = false;
+            bool onlyWindChanges = optPass != nullptr;   // among the casters that change every frame
             if (optPass) {
                 OptimizationState::collectShadowCasters(*this, *optPass, sceneObjects);
                 shadowCasterOptScratch.clear();
+                optState->shadowCasterTags.clear();
+                if (optState->shadowMotion.size() < optState->cache.size())
+                    optState->shadowMotion.resize(optState->cache.size());
                 for (const auto& caster : optPass->shadowCasters) {
                     if (sceneObjects[caster.first].id == light.sourceId) continue;
                     const RenderOpt::CullBounds& b = optState->bounds[caster.first];
@@ -8326,13 +8664,48 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         if (distanceSq > maxDistance * maxDistance) continue;
                     }
                     shadowCasterOptScratch.push_back(caster);
-                    hashShadowCaster(casterSignature, caster.first, caster.second,
-                                     optState->cache[caster.first].model);
-                    casterSignature.vec3(b.center);
-                    casterSignature.f32(b.radius);
-                    casterSignature.vec3(b.extents);
-                    casterSignature.u64((static_cast<uint64_t>(b.hasBounds) << 1) |
+                    auto& motion = optState->shadowMotion[caster.first];
+                    const RenderOpt::CachedRenderable& posed = optState->cache[caster.first];
+                    if (motion.objectId != posed.objectId || motion.bounds.hasBounds != b.hasBounds) {
+                        // First sight is not movement: a loading scene settles straight into the cache.
+                        motion = {posed.objectId, 0, posed.model, b};
+                    } else if (motion.model != posed.model || motion.bounds.center != b.center ||
+                               motion.bounds.extents != b.extents) {
+                        const glm::mat4& from = motion.model;
+                        float drift = glm::length(glm::vec3(posed.model * glm::vec4(posed.localCenter, 1.0f) -
+                                                            from * glm::vec4(posed.localCenter, 1.0f)));
+                        for (int axis = 0; axis < 3; ++axis)
+                            drift += glm::length(glm::vec3(posed.model[axis] - from[axis])) *
+                                     std::abs(posed.localExtents[axis]);
+                        if (!b.hasBounds || !posed.hasLocalBounds || !(drift <= kShadowCasterStillDistance))
+                            motion = {posed.objectId, frameSerial, posed.model, b};
+                    }
+
+                    ShadowSignature own;
+                    const bool sampledBefore = shadowSignatureSampledTextures;
+                    shadowSignatureSampledTextures = false;
+                    hashShadowCaster(own, caster.first, caster.second, motion.model);
+                    own.vec3(motion.bounds.center);
+                    own.f32(motion.bounds.radius);
+                    own.vec3(motion.bounds.extents);
+                    own.u64((static_cast<uint64_t>(b.hasBounds) << 1) |
                         (batchedCasterSlot(caster.first, cubeCasterBatch) != UINT32_MAX ? 1u : 0u));
+                    casterSignature.u64(own.hash);
+                    if (!own.valid) {
+                        casterSignature.valid = false;
+                        // Project shader casters sway with the wind; their other inputs are hashed.
+                        if (!(shadowKindOf(caster.first) & 0x1FEu) || caster.second->isDynamic() ||
+                            caster.second->usesBones()) onlyWindChanges = false;
+                    }
+
+                    OptimizationState::ShadowCasterTag tag;
+                    tag.key = own.hash;
+                    tag.sampled = shadowSignatureSampledTextures;
+                    tag.changing = !own.valid || (motion.movedFrame != 0 &&
+                        frameSerial - motion.movedFrame < kShadowCasterSettleFrames);
+                    anyChangingCaster = anyChangingCaster || tag.changing;
+                    optState->shadowCasterTags.push_back(tag);
+                    shadowSignatureSampledTextures = shadowSignatureSampledTextures || sampledBefore;
                 }
                 casterCount = shadowCasterOptScratch.size();
             } else {
@@ -8371,14 +8744,19 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 }
                 casterCount = shadowCasterScratch.size();
             }
+            // Instancer and terrain casters are gathered per face and stay on the single-layer path.
+            bool layerable = optPass && anyChangingCaster && ShadowLayersEnabled();
+            const bool perObjectCastersValid = casterSignature.valid;
             {
                 uint64_t instancerSignature = 0;
                 const size_t instancerBatches = gatherInstancerShadowCasters(
                     instancerAllPlanes, true, light.pos, light.shadowFar, &instancerSignature);
                 if (instancerBatches > 0) {
+                    layerable = false;
                     casterSignature.u64(instancerSignature);
                     casterSignature.u64(instancerBatches);
                     if (!instancerState->shadowSignatureValid) casterSignature.valid = false;
+                    onlyWindChanges = false;
                     casterCount += instancerBatches;
                 }
             }
@@ -8387,6 +8765,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 const size_t terrainBatches = gatherTerrainShadowCasters(
                     instancerAllPlanes, true, light.pos, light.shadowFar, &terrainSignature);
                 if (terrainBatches > 0) {
+                    layerable = false;
                     casterSignature.u64(terrainSignature);
                     casterSignature.u64(terrainBatches);
                     casterCount += terrainBatches;
@@ -8398,6 +8777,22 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 shadowMap.renderedFrame=frameSerial; shadowMap.contentKey=contentKey;
                 if (activeStats) ++activeStats->shadowMapReuses;
                 continue;
+            }
+            if (onlyWindChanges && !perObjectCastersValid && ShadowWindInterval() > 0.0) {
+                const double now = glfwGetTime();
+                const auto last = optState->shadowWindTime.find(light.sourceId);
+                const double age = last != optState->shadowWindTime.end() ? now - last->second : 1e9;
+                // An equal signature means nothing but the wind moved. Lights take turns while
+                // none is overdue, so they do not all redraw on the same frame.
+                if (shadowMap.casterSignature == casterSignature.hash && age >= 0.0 &&
+                    (age < ShadowWindInterval() ||
+                     (windRefreshes > 0 && age < 2.0 * ShadowWindInterval()))) {
+                    shadowMap.renderedFrame=frameSerial; shadowMap.contentKey=contentKey;
+                    if (activeStats) ++activeStats->shadowMapReuses;
+                    continue;
+                }
+                optState->shadowWindTime[light.sourceId] = now;
+                ++windRefreshes;
             }
             shadowMap.renderedFrame=frameSerial; shadowMap.contentKey=contentKey;
             shadowMap.casterSignature = casterSignature.hash;
@@ -8441,6 +8836,142 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             glViewport(0, 0, shadowMap.resolution, shadowMap.resolution);
             glBindFramebuffer(GL_FRAMEBUFFER, shadowMap.fbo);
 
+            const auto casterTouchesFace = [&](uint32_t objectIndex, const FrustumPlanes& faceFrustum) {
+                const RenderOpt::CullBounds& b = optState->bounds[objectIndex];
+                if (!b.hasBounds) return true;
+                const glm::vec3 lightDelta = b.center - light.pos;
+                const float distanceSq = glm::dot(lightDelta, lightDelta);
+                const float maxDistance = light.shadowFar + b.radius;
+                if (distanceSq > maxDistance * maxDistance) return false;
+                if (optPass->plan.cpuCulling &&
+                    (!RenderOpt::SphereInsidePlanes(faceFrustum.planes, b.center, b.radius) ||
+                     !RenderOpt::AabbInsidePlanes(faceFrustum.planes, b.center, b.extents))) {
+                    return false;
+                }
+                if (optPass->plan.lod) {
+                    // A 90 degree face: one texel spans 2 * distance / resolution.
+                    const float texelsAtUnitDistance = 0.5f * static_cast<float>(shadowMap.resolution);
+                    const float distance = std::sqrt(distanceSq);
+                    if (distance > b.radius &&
+                        2.0f * b.radius * texelsAtUnitDistance / distance < 1.0f) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            if (optPass) {
+                // A light that itself moves gains nothing from a static layer; it starts being
+                // split on the first frame its own inputs match the previous update's.
+                const auto known = optState->shadowCubeLayers.find(light.sourceId);
+                const bool lightSettled = known != optState->shadowCubeLayers.end() &&
+                                          known->second.lightKey == lightKey;
+                if (layerable) {
+                    OptimizationState::ShadowCubeLayer& created = optState->shadowCubeLayers[light.sourceId];
+                    if (created.lightKey != lightKey) created.staticValid.fill(false);
+                    created.lightKey = lightKey;
+                    if (lightSettled && created.fbo == 0 && created.resolution == 0) {
+                        created.resolution = shadowMap.resolution;   // set even on failure: one attempt per map
+                        glGenFramebuffers(1, &created.fbo);
+                        glGenTextures(1, &created.depthCube);
+                        glBindTexture(GL_TEXTURE_CUBE_MAP, created.depthCube);
+                        for (int face = 0; face < 6; ++face) {
+                            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, kShadowDepthInternalFormat,
+                                         created.resolution, created.resolution, 0,
+                                         GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+                        }
+                        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+                        glBindFramebuffer(GL_FRAMEBUFFER, created.fbo);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                               GL_TEXTURE_CUBE_MAP_POSITIVE_X, created.depthCube, 0);
+                        SetDepthOnlyFramebufferDrawBuffer();
+                        glReadBuffer(GL_NONE);
+                        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                            glDeleteFramebuffers(1, &created.fbo);
+                            glDeleteTextures(1, &created.depthCube);
+                            created.fbo = 0;
+                            created.depthCube = 0;
+                        }
+                        glBindFramebuffer(GL_FRAMEBUFFER, shadowMap.fbo);
+                    }
+                }
+                const auto layerIt = optState->shadowCubeLayers.find(light.sourceId);
+                if (layerable && lightSettled && layerIt->second.fbo != 0) {
+                    OptimizationState::ShadowCubeLayer& layer = layerIt->second;
+                    const auto drawLayerCasters = [&](const FrustumPlanes& faceFrustum, const glm::mat4& faceMatrix,
+                                                      bool changing) {
+                        size_t queued = 0;
+                        for (size_t i = 0; i < shadowCasterOptScratch.size(); ++i) {
+                            if (optState->shadowCasterTags[i].changing != changing) continue;
+                            const auto& caster = shadowCasterOptScratch[i];
+                            if (!casterTouchesFace(caster.first, faceFrustum)) continue;
+                            const uint32_t batchSlot = batchedCasterSlot(caster.first, cubeCasterBatch);
+                            if (batchSlot != UINT32_MAX) {
+                                queueBatchedCaster(queued, batchSlot);
+                                continue;
+                            }
+                            drawShadowCaster(shadowDepthShader, caster.first, caster.second,
+                                             optState->cache[caster.first].model);
+                        }
+                        if (queued > 0) {
+                            cubeCasterBatch->use();
+                            cubeCasterBatch->setMat4("lightSpaceMatrix", faceMatrix);
+                            cubeCasterBatch->setVec3("lightPos", light.pos);
+                            cubeCasterBatch->setFloat("farPlane", light.shadowFar);
+                            optState->drawShadowBatch(queued);
+                            noteBatchedCasters(queued);
+                            shadowDepthShader->use();
+                        }
+                        flushProjectShadowCasters(true, shadowDepthShader, faceMatrix, light.pos, light.shadowFar);
+                    };
+                    for (int face = 0; face < 6; ++face) {
+                        const glm::mat4 faceMatrix = shadowProj * shadowViews[face];
+                        const FrustumPlanes faceFrustum = BuildFrustumPlanes(faceMatrix);
+                        ShadowSignature faceSignature;
+                        bool faceChanging = false;
+                        bool faceSampled = false;
+                        for (size_t i = 0; i < shadowCasterOptScratch.size(); ++i) {
+                            const OptimizationState::ShadowCasterTag& tag = optState->shadowCasterTags[i];
+                            if (tag.changing && faceChanging) continue;
+                            if (!casterTouchesFace(shadowCasterOptScratch[i].first, faceFrustum)) continue;
+                            if (tag.changing) { faceChanging = true; continue; }
+                            faceSignature.u64(tag.key);
+                            faceSampled = faceSampled || tag.sampled;
+                        }
+                        if (faceSampled) faceSignature.u64(textureCacheGeneration);
+
+                        const GLenum faceTarget = GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
+                        const size_t f = static_cast<size_t>(face);
+                        const bool staticCurrent = layer.staticValid[f] && layer.staticKey[f] == faceSignature.hash;
+                        if (staticCurrent && !faceChanging && layer.liveIsStatic[f]) continue;
+
+                        shadowDepthShader->setMat4("lightSpaceMatrix", faceMatrix);
+                        glBindFramebuffer(GL_FRAMEBUFFER, layer.fbo);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, faceTarget, layer.depthCube, 0);
+                        if (!staticCurrent) {
+                            glClear(GL_DEPTH_BUFFER_BIT);
+                            drawLayerCasters(faceFrustum, faceMatrix, false);
+                            layer.staticKey[f] = faceSignature.hash;
+                            layer.staticValid[f] = true;
+                        }
+                        glBindFramebuffer(GL_FRAMEBUFFER, shadowMap.fbo);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, faceTarget, shadowMap.depthCube, 0);
+                        glBindFramebuffer(GL_READ_FRAMEBUFFER, layer.fbo);
+                        glBlitFramebuffer(0, 0, shadowMap.resolution, shadowMap.resolution,
+                                          0, 0, shadowMap.resolution, shadowMap.resolution,
+                                          GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                        glBindFramebuffer(GL_FRAMEBUFFER, shadowMap.fbo);
+                        if (faceChanging) drawLayerCasters(faceFrustum, faceMatrix, true);
+                        layer.liveIsStatic[f] = !faceChanging;
+                    }
+                    continue;
+                }
+                // The single-layer path below replaces every live face.
+                if (layerIt != optState->shadowCubeLayers.end()) layerIt->second.liveIsStatic.fill(false);
+            }
+
             for (int face = 0; face < 6; ++face) {
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                        GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, shadowMap.depthCube, 0);
@@ -8456,29 +8987,9 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     if (optPass->plan.cpuCulling) {
                         faceFrustum = BuildFrustumPlanes(shadowProj * shadowViews[face]);
                     }
-                    // A 90 degree face: one texel spans 2 * distance / resolution.
-                    const float texelsAtUnitDistance = 0.5f * static_cast<float>(shadowMap.resolution);
                     size_t queued = 0;
                     for (const auto& caster : shadowCasterOptScratch) {
-                        const RenderOpt::CullBounds& b = optState->bounds[caster.first];
-                        if (b.hasBounds) {
-                            const glm::vec3 lightDelta = b.center - light.pos;
-                            const float distanceSq = glm::dot(lightDelta, lightDelta);
-                            const float maxDistance = light.shadowFar + b.radius;
-                            if (distanceSq > maxDistance * maxDistance) continue;
-                            if (optPass->plan.cpuCulling &&
-                                (!RenderOpt::SphereInsidePlanes(faceFrustum.planes, b.center, b.radius) ||
-                                 !RenderOpt::AabbInsidePlanes(faceFrustum.planes, b.center, b.extents))) {
-                                continue;
-                            }
-                            if (optPass->plan.lod) {
-                                const float distance = std::sqrt(distanceSq);
-                                if (distance > b.radius &&
-                                    2.0f * b.radius * texelsAtUnitDistance / distance < 1.0f) {
-                                    continue;
-                                }
-                            }
-                        }
+                        if (!casterTouchesFace(caster.first, faceFrustum)) continue;
                         const uint32_t batchSlot = batchedCasterSlot(caster.first, cubeCasterBatch);
                         if (batchSlot != UINT32_MAX) {
                             queueBatchedCaster(queued, batchSlot);
@@ -8554,6 +9065,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         if (activeCubeShadowIds.find(it->first) == activeCubeShadowIds.end() &&
             shadowMapExpired(it->second.lastUsedFrame)) {
             releaseShadowCubeMap(it->second);
+            if (optState) optState->releaseShadowCubeLayer(it->first);
             it = shadowCubeMaps.erase(it);
         } else {
             ++it;
@@ -8590,6 +9102,25 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         glActiveTexture(GL_TEXTURE3 + slot);
         glBindTexture(GL_TEXTURE_CUBE_MAP, shadowTextures[slot]);
     }
+#if !MODULARITY_OPENGL_ES
+    if (ShadowCompareSupported()) {
+        if (shadowCompareSampler == 0) {
+            glGenSamplers(1, &shadowCompareSampler);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+            glSamplerParameteri(shadowCompareSampler, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        }
+        for (int slot = 0; slot < kMaxShadowMaps; ++slot) {
+            glActiveTexture(GL_TEXTURE0 + kShadowCompareUnit + slot);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, shadowTextures[slot]);
+            glBindSampler(kShadowCompareUnit + slot, shadowCompareSampler);
+        }
+    }
+#endif
     for (int slot = 0; slot < kMaxShadowMaps; ++slot) {
         glActiveTexture(GL_TEXTURE7 + slot);
         glBindTexture(GL_TEXTURE_2D, shadowDirectionalTextures[slot]);
@@ -8921,10 +9452,16 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         for (const SceneObject& candidate : sceneObjects) {
             if (candidate.hasInstancer) { anyInstancerObject = true; break; }
         }
+        if (!anyInstancerObject && streamedTerrain) {
+            for (const SceneObject& candidate : *streamedTerrain) {
+                if (candidate.hasInstancer && candidate.instancer.instanceCount() > 0) { anyInstancerObject = true; break; }
+            }
+        }
         if (texelSplatPass == TexelSplatPass::Sprites) anyInstancerObject = false;
         if (anyInstancerObject) {
             MODU_PROFILE_SCOPE("Renderer::InstancerGather", ProfilerSampleCategory::RenderDetail);
             if (!instancerState) instancerState = std::make_unique<InstancerState>();
+            instancerState->streamed = streamedTerrain;
             instancerState->gather(*this, sceneObjects, camera.position, frustum.planes, camera.cullingMask,
                                    nullptr, instancerState->viewPool, instancerState->viewBatches, nullptr);
             const size_t appended = instancerState->appendItems(*this, sceneObjects, view, camera.position, drawItems);
@@ -8937,14 +9474,17 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
     // Terrain components: cull + LOD their chunks for this view and add one leader item each.
     {
-        bool anyTerrainObject = false;
+        bool anyTerrainObject = streamedTerrain && !streamedTerrain->empty();
         for (const SceneObject& candidate : sceneObjects) {
+            if (anyTerrainObject) break;
             if (candidate.hasTerrain) { anyTerrainObject = true; break; }
         }
+        if (oceanParams.enabled) anyTerrainObject = true;
         if (texelSplatPass == TexelSplatPass::Sprites) anyTerrainObject = false;
         if (anyTerrainObject) {
             MODU_PROFILE_SCOPE("Renderer::TerrainGather", ProfilerSampleCategory::RenderDetail);
             if (!terrainState) terrainState = std::make_unique<TerrainState>();
+            terrainState->streamed = streamedTerrain;
             terrainState->gather(*this, sceneObjects, camera.position, frustum.planes, camera.cullingMask,
                                  nullptr, terrainState->viewPool, terrainState->viewBatches, nullptr);
             terrainState->viewPlanes = frustum.planes;
@@ -8957,6 +9497,19 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             terrainState->prepareVegetation(sceneObjects, terrainState->viewBatches);
             glActiveTexture(GL_TEXTURE0);
             terrainState->appendVegetationItems(sceneObjects, view, camera.position, !reflectionCapturePass, drawItems);
+            terrainState->billboards = billboardParams;
+            if (billboardParams.enabled && !reflectionCapturePass) {
+                terrainState->prepareBillboards(sceneObjects, terrainState->viewBatches);
+                glActiveTexture(GL_TEXTURE0);
+                terrainState->appendBillboardItems(sceneObjects, view, camera.position, drawItems);
+            }
+            terrainState->ocean = oceanParams;
+            if (oceanParams.enabled && !reflectionCapturePass && (streamedTerrain || !sceneObjects.empty())) {
+                terrainState->prepareOcean();
+                glActiveTexture(GL_TEXTURE0);
+                const SceneObject& anyObject = (streamedTerrain && !streamedTerrain->empty()) ? (*streamedTerrain)[0] : sceneObjects.front();
+                terrainState->appendOceanItem(anyObject, view, camera.position, drawItems);
+            }
         } else if (terrainState) {
             terrainState->viewBatches.clear();
             terrainState->viewPool.clear();
@@ -9209,7 +9762,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         // Terrain, grass, water and instancer parts are not in the pre-pass;
                         // their pixels miss the upsample and trace for themselves.
                         if (item.instancerBatch >= 0 || item.terrainBatch >= 0 || item.grassBatch >= 0 ||
-                            item.waterBatch >= 0) continue;
+                            item.waterBatch >= 0 || item.oceanItem || item.billboardBatch >= 0) continue;
                         if (item.multiDrawBatch >= 0 && optState) {
                             const auto& md = optState->multiDraw;
                             const auto& batch = md.batches[static_cast<size_t>(item.multiDrawBatch)];
@@ -9301,6 +9854,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         glm::vec4 uvRect{0.0f};
         bool useSkinning = false;
         int boneCount = -1;
+        int bakedDetail = -1;
         bool hasOverlay = false;
         bool mirrorSurface = false;
         bool hasNormalMap = false;
@@ -9335,6 +9889,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         float reflectionFadeStart = -1.0f;
         float reflectionFadeEnd = -1.0f;
         bool fogEnabled = false;
+        // Spawn / despawn effect uniform state (-1 = unknown).
+        int fxActive = -1;
         int fogMode = -1;
         glm::vec3 fogColor{0.0f};
         float fogStart = -1.0f;
@@ -9374,12 +9930,40 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     static const SkyboxSettings kNoSkySettings{};
     const SkyboxSettings* passSkySettings =
         optPass ? (skybox ? &skybox->getSettings() : &kNoSkySettings) : nullptr;
+    // `lights` plus the baked ones without shadows, for shaders that know nothing of the bake
+    // (project foliage, grass): they would turn black otherwise. Built here because the shadow
+    // passes above have filled in the live lights' shadow maps.
+    std::vector<LightUniform> lightsWithBaked;
+    if (!bakedCandidates.empty() && lights.size() < activeLightLimit) {
+        // Directional lights first: how far away their object stands means nothing.
+        std::sort(bakedCandidates.begin(), bakedCandidates.end(), [](const LightCandidate& a, const LightCandidate& b) {
+            const bool da = a.light.type == 0, db = b.light.type == 0;
+            if (da != db) return da;
+            return a.distSq != b.distSq ? a.distSq < b.distSq : a.id < b.id;
+        });
+        lightsWithBaked = lights;
+        for (LightCandidate& c : bakedCandidates) {
+            if (lightsWithBaked.size() >= activeLightLimit) break;
+            c.light.castShadows = false;
+            c.light.shadowMode = 0;
+            lightsWithBaked.push_back(c.light);
+        }
+    }
     // Closed right after the loop rather than at the end of the function.
     std::optional<ProfilerScope> submissionScope;
     submissionScope.emplace("Renderer::Submission", ProfilerSampleCategory::RenderDetail);
     {
         ProfilerScope reflectionScope("Submission::ReflectionLookup", ProfilerSampleCategory::RenderDetail);
         for (auto& item : drawItems) {
+            if (bakedGiPass && !bakeAreas.empty()) {
+                item.bakeArea = item.staticBatch ? item.staticBatch->bakeArea
+                    : item.instancerBatch >= 0 ? bakeAreaAt(item.sortCenter)
+                    : item.obj ? bakeAreaFor(*item.obj) : bakeAreaAt(item.sortCenter);
+            }
+            if (bakedGiPass && bakedDetailLoaded) {
+                item.bakeDetail = item.staticBatch ? item.staticBatch->bakeDetail
+                    : item.instancerBatch < 0 && item.obj && usesBakedDetail(*item.obj);
+            }
             if (item.projectModel && !item.reflectionResolved) {
                 item.reflectionCube=findReflectionCastForItem(item,item.reflectionIntensity);
                 item.reflectionResolved=true;
@@ -9468,8 +10052,132 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         memoShaderMultiview = multiview;
         return memoShader;
     };
+    // Swaps a program built from the standard surface shader for a variant without the features
+    // this scene leaves off. The full program stays loaded and takes over the moment one of them
+    // is needed, or for the single objects that need one.
+    struct SurfaceVariant { Shader* base; Shader* variant; bool plainPbr; };
+    std::vector<SurfaceVariant> surfaceVariants;
+    bool useSurfaceVariants = false;
+    std::string surfaceVariantDefines;
+    bool noLiveLights = false;
+    if (optPass && SurfaceVariantsEnabled()) {
+        const SkyboxSettings& featureSky = SkySettingsOrDefault(skybox);
+        uint32_t features = 0;
+        if (skybox && featureSky.fogEnabled) features |= kSurfaceFog;
+        if (sceneHasAreaLights) features |= kSurfaceAreaLights;
+        if (shadowContactHardening) features |= kSurfaceContactHardening;
+        if (giActiveThisPass || (skybox && featureSky.giEnabled && !bakedGiPass)) features |= kSurfaceLiveGI;
+        if (surfaceWetness > 0.0f) features |= kSurfaceWet;
+        if (bakedGiPass && bakedDetailLoaded) features |= kSurfaceBakedDetail;
+        // With every light baked, the light loop and its shadow filtering only cost registers.
+        if (!lights.empty()) optState->surfaceLightsHold = kSurfaceLightsHoldPasses;
+        else if (optState->surfaceLightsHold > 0) --optState->surfaceLightsHold;
+        if (optState->surfaceLightsHold > 0) features |= kSurfaceLights;
+        if (!activeReflectionProbes.empty() ||
+            (skybox && skyboxReflectionTarget.cube != 0 &&
+             (featureSky.environmentReflections || featureSky.environmentLightingIntensity > 0.001f))) {
+            features |= kSurfaceReflections;
+        }
+        if (features != optState->surfaceFeatures) {
+            optState->surfaceFeatures = features;
+            optState->surfaceFeaturePasses = 0;
+        } else if (optState->surfaceFeaturePasses < kSurfaceFeatureSettlePasses) {
+            ++optState->surfaceFeaturePasses;
+        }
+        useSurfaceVariants = optState->surfaceFeaturePasses >= kSurfaceFeatureSettlePasses &&
+                             !(features & kSurfaceWet);
+        if (useSurfaceVariants) {
+            surfaceVariantDefines = "MODU_LEAN";
+            if (!(features & kSurfaceFog)) surfaceVariantDefines += ",MODU_NO_FOG";
+            if (!(features & kSurfaceAreaLights)) surfaceVariantDefines += ",MODU_NO_AREA_LIGHTS";
+            if (!(features & kSurfaceContactHardening)) surfaceVariantDefines += ",MODU_NO_CONTACT_HARDENING";
+            if (!(features & kSurfaceLiveGI)) surfaceVariantDefines += ",MODU_NO_GI";
+            if (!(features & kSurfaceBakedDetail)) surfaceVariantDefines += ",MODU_NO_BAKED_DETAIL";
+            noLiveLights = !(features & kSurfaceLights);
+            if (!(features & kSurfaceReflections)) surfaceVariantDefines += ",MODU_NO_REFLECTIONS";
+            if (ShadowCompareSupported() && shadowFilterQuality <= 1) surfaceVariantDefines += ",MODU_SHADOW_COMPARE";
+        }
+    }
+    const auto specializedSurfaceProgram = [&](Shader* program, bool plainPbr) -> Shader* {
+        for (const SurfaceVariant& known : surfaceVariants) {
+            if (known.base == program && known.plainPbr == plainPbr) return known.variant;
+        }
+        Shader* variant = program;
+        for (const auto& cached : shaderCache) {
+            if (cached.second.shader.get() != program) continue;
+            std::string vertex = cached.second.vertPath;
+            std::string fragment = cached.second.fragPath;
+            if (!cached.second.geomPath.empty() || StripShaderPathDefines(fragment) != defaultFragPath) break;
+            // getShader adds the multiview define itself.
+            const auto dropMultiview = [](std::string& path) {
+                for (const char* suffix : {",MODU_MULTIVIEW", "?MODU_MULTIVIEW"}) {
+                    const size_t length = std::strlen(suffix);
+                    if (path.size() >= length && path.compare(path.size() - length, length, suffix) == 0) {
+                        path.resize(path.size() - length);
+                        return;
+                    }
+                }
+            };
+            dropMultiview(vertex);
+            dropMultiview(fragment);
+            fragment += (fragment.find('?') == std::string::npos ? "?" : ",") + surfaceVariantDefines;
+            if (plainPbr) fragment += ",MODU_PLAIN_PBR";
+            // Grass and water take the baked lights as live ones (lightsWithBaked).
+            if (noLiveLights && (lightsWithBaked.empty() ||
+                                 glGetUniformLocation(program->ID, "bakedGiVolume") >= 0)) {
+                fragment += ",MODU_NO_LIGHTS";
+            }
+            Shader* built = getShader(vertex, fragment);   // may grow shaderCache: `cached` ends here
+            if (built && built != defaultShader && built->ID != 0) variant = built;
+            break;
+        }
+        surfaceVariants.push_back({program, variant, plainPbr});
+        return variant;
+    };
+    // Opaque and transparent halves get their own scopes so their GPU cost can be told apart.
+    std::optional<ProfilerScope> submissionPhaseScope;
+    submissionPhaseScope.emplace("Submission::Opaque", ProfilerSampleCategory::RenderDetail);
+    bool submissionOpaquePhase = true;
+    overdrawProbeBegin(width, height);
+    // The baked grid the current program samples. With bake areas it changes between draws.
+    const BakedGIState* boundBake = nullptr;
+    bool boundBakeKnown = false;
+    const bool bakedGiUnit = Modularity::HardwareProfile::Static().maxTextureImageUnits > 16;
+    const auto bindBakedGrid = [&](const BakedGIState* bake) {
+        boundBake = bake;
+        boundBakeKnown = true;
+        shader->setBool("bakedGiEnabled", bake != nullptr);
+        if (!bake) return;
+        glActiveTexture(GL_TEXTURE16);
+        glBindTexture(GL_TEXTURE_3D, bake->gridTex);
+        glActiveTexture(GL_TEXTURE0);
+        currentActiveTexture = GL_TEXTURE0;
+        shader->setVec3("bakedGiOrigin", bake->origin);
+        shader->setFloat("bakedGiSpacing", bake->spacing);
+        shader->setVec3("bakedGiDims", glm::vec3(bake->dims));
+        shader->setFloat("bakedGiSlabs", bake->hasDirect ? 12.0f : 6.0f);
+        shader->setBool("bakedGiHasDirect", bake->hasDirect);
+        shader->setBool("bakedGiDirectional", bake->detailColorTex != 0);
+        if (!bake->detailColorTex) return;
+        glActiveTexture(GL_TEXTURE23);
+        glBindTexture(GL_TEXTURE_3D, bake->detailIndexTex);
+        glActiveTexture(GL_TEXTURE30);
+        glBindTexture(GL_TEXTURE_3D, bake->detailColorTex);
+        glActiveTexture(GL_TEXTURE31);
+        glBindTexture(GL_TEXTURE_3D, bake->detailDirectionTex);
+        glActiveTexture(GL_TEXTURE0);
+        shader->setVec3("bakedDetailOrigin", bake->detailOrigin);
+        shader->setFloat("bakedDetailTexel", bake->detailTexel);
+        shader->setVec3("bakedDetailAtlas", glm::vec3(bake->detailAtlasBricks * GIBakeDetail::kBrickTexels));
+    };
     for (const RenderItem& item : drawItems) {
         if (item.instanceFollower) continue;
+        if (submissionOpaquePhase && !item.sortOpaque) {
+            overdrawProbeEnd();
+            submissionPhaseScope.reset();
+            submissionPhaseScope.emplace("Submission::Transparent", ProfilerSampleCategory::RenderDetail);
+            submissionOpaquePhase = false;
+        }
         if (skyboxPending && !item.sortOpaque) {
             flushPendingSkybox();
         }
@@ -9492,7 +10200,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         // draws as Standard (still classified opaque).
         const bool projectActive = item.projectModel != 0 && shader != defaultShader;
         const bool projectTextureArrays = projectActive && ProfileUsesArrays(static_cast<ProjectModel>(item.projectModel));
+        if (useSurfaceVariants && !projectActive && !(item.obj && item.obj->spawnFx.active) &&
+            !(item.material.heightScale > 0.0f && item.heightMapPath && !item.heightMapPath->empty())) {
+            const bool plainPbr = item.material.pbrEnabled && item.material.clearcoat <= 0.0f &&
+                                  !(item.obj && item.obj->renderType == RenderType::Mirror);
+            shader = active = specializedSurfaceProgram(shader, plainPbr);
+        }
+        const BakedGIState* itemBake = bakedGiPass ? bakedStateFor(item.bakeArea) : nullptr;
         if (currentShader != shader) {
+            boundBakeKnown = false;
             currentShader = shader;
             shader->use();
             invalidateMatCache();
@@ -9523,6 +10239,12 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             shader->setInt("shadowCube1", 4);
             shader->setInt("shadowCube2", 5);
             shader->setInt("shadowCube3", 6);
+            if (ShadowCompareSupported()) {
+                shader->setInt("shadowCubeCompare0", kShadowCompareUnit);
+                shader->setInt("shadowCubeCompare1", kShadowCompareUnit + 1);
+                shader->setInt("shadowCubeCompare2", kShadowCompareUnit + 2);
+                shader->setInt("shadowCubeCompare3", kShadowCompareUnit + 3);
+            }
             shader->setInt("dirShadow0", 7);
             shader->setInt("dirShadow1", 8);
             shader->setInt("dirShadow2", 9);
@@ -9576,18 +10298,15 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 // Always pointed at a 3D unit (unit 16, shared with the live voxel volume, which
                 // is never active in a baked pass): left on unit 0 it would alias texture1.
                 shader->setInt("bakedGiVolume", 16);
-                shader->setBool("bakedGiEnabled", bakedGiPass);
+                // 23 is the live volume's second sampler3D, idle in a baked pass; 30 and 31 have no
+                // other user. 20 to 22 hold samplers of other types (terrain, project arrays, sky).
+                const bool detailUnits = Modularity::HardwareProfile::Static().maxTextureImageUnits >= 32;
+                shader->setInt("bakedDetailIndex", detailUnits ? 23 : 16);
+                shader->setInt("bakedDetailColor", detailUnits ? 30 : 16);
+                shader->setInt("bakedDetailDirection", detailUnits ? 31 : 16);
+                bindBakedGrid(itemBake);
                 if (bakedGiPass) {
-                    glActiveTexture(GL_TEXTURE16);
-                    glBindTexture(GL_TEXTURE_3D, bakedGI.gridTex);
-                    glActiveTexture(GL_TEXTURE0);
-                    currentActiveTexture = GL_TEXTURE0;
                     const SkyboxSettings& bakedSky = SkySettingsOrDefault(skybox);
-                    shader->setVec3("bakedGiOrigin", bakedGI.origin);
-                    shader->setFloat("bakedGiSpacing", bakedGI.spacing);
-                    shader->setVec3("bakedGiDims", glm::vec3(bakedGI.dims));
-                    shader->setFloat("bakedGiSlabs", bakedGI.hasDirect ? 12.0f : 6.0f);
-                    shader->setBool("bakedGiHasDirect", bakedGI.hasDirect);
                     shader->setFloat("bakedGiNormalOffset", std::clamp(bakedSky.giBakeNormalOffset, 0.0f, 1.0f));
                     // GI Intensity drives the bake exactly as it drives the live gather; Baked
                     // Intensity is a relative trim on top.
@@ -9646,9 +10365,12 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             shader->setFloat("fogDensity", skySettings.fogDensity);
             shader->setFloat("fogHeight", skySettings.fogHeight);
             shader->setFloat("fogHeightFalloff", skySettings.fogHeightFalloff);
-            shader->setInt("lightCount", static_cast<int>(lights.size()));
-            for (size_t i = 0; i < lights.size() && i < kMaxLights; ++i) {
-                const auto& l = lights[i];
+            const bool samplesBake = lightsWithBaked.empty() ||
+                                     glGetUniformLocation(shader->ID, "bakedGiVolume") >= 0;
+            const std::vector<LightUniform>& programLights = samplesBake ? lights : lightsWithBaked;
+            shader->setInt("lightCount", static_cast<int>(std::min<size_t>(programLights.size(), kMaxLights)));
+            for (size_t i = 0; i < programLights.size() && i < kMaxLights; ++i) {
+                const auto& l = programLights[i];
                 shader->setInt(kLightNames.type[i], l.type);
                 shader->setVec3(kLightNames.dir[i], l.dir);
                 shader->setVec3(kLightNames.pos[i], l.pos);
@@ -9669,6 +10391,13 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 shader->setVec4(kLightNames.shadowOpacity[i], l.shadowOpacity);
                 shader->setVec2(kLightNames.shadowOpacityFade[i], l.shadowOpacityFade);
             }
+        }
+
+        if (bakedGiPass && bakedGiUnit && (!boundBakeKnown || boundBake != itemBake)) bindBakedGrid(itemBake);
+        const int wantBakedDetail = item.bakeDetail && itemBake && itemBake->detailColorTex ? 1 : 0;
+        if (!matCache.valid || matCache.bakedDetail != wantBakedDetail) {
+            shader->setBool("bakedDetailEnabled", wantBakedDetail != 0);
+            matCache.bakedDetail = wantBakedDetail;
         }
 
         const SkyboxSettings& skySettings = passSkySettings ? *passSkySettings : SkySettingsOrDefault(skybox);
@@ -10182,6 +10911,23 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             matCache.alphaCutoff = wantCutoff;
         }
 
+        // Network spawn / despawn effect. The flag is cached like the rest of the material
+        // state; the effect values change per object so they are set whenever it is on.
+        {
+            const SpawnEffectState* fx = (item.obj && item.obj->spawnFx.active) ? &item.obj->spawnFx : nullptr;
+            const int wantFx = fx ? 1 : 0;
+            if (!matCache.valid || matCache.fxActive != wantFx) {
+                shader->setBool("fxActive", fx != nullptr);
+                matCache.fxActive = wantFx;
+            }
+            if (fx) {
+                shader->setFloat("fxVisible", fx->visible);
+                shader->setVec3("fxColor", fx->color);
+                shader->setVec2("fxRange", glm::vec2(fx->y0, fx->y1));
+                shader->setFloat("fxEdge", fx->edge);
+            }
+        }
+
         bool emissiveUsed = false;
         if (wantEmission > 0.0f && !emissivePath.empty()) {
             if (auto* t = getTexture(emissivePath, item.material.textureFilter)) {
@@ -10256,7 +11002,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             static_cast<size_t>(item.terrainBatch) < terrainState->viewBatches.size()) {
             // Terrain: unit 0 carries the splat map (texture1), units 20/21 the layer arrays.
             const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(item.terrainBatch)];
-            const TerrainState::Surface surf = terrainState->surface(sceneObjects[static_cast<size_t>(terrainBatch.objectIndex)]);
+            const TerrainState::Surface surf = terrainState->surface(terrainState->objectAt(sceneObjects, terrainBatch.objectIndex));
             bindTexture2D(GL_TEXTURE0, surf.splat ? surf.splat : debugWhiteTexture);
             glActiveTexture(GL_TEXTURE0 + kProjectArrayAlbedoUnit);
             glBindTexture(GL_TEXTURE_2D_ARRAY, surf.albedoArray);
@@ -10275,11 +11021,21 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             shader->setFloat("terrainSize", surf.size);
             shader->setVec2("terrainGrassShade", surf.grassShade);
         }
+        if (item.oceanItem && terrainState) {
+            terrainState->bindOcean(*this, shader, camera.position);
+            currentActiveTexture = GL_TEXTURE0;
+        }
+        if (item.billboardBatch >= 0 && terrainState &&
+            static_cast<size_t>(item.billboardBatch) < terrainState->viewBatches.size()) {
+            const auto& bbBatch = terrainState->viewBatches[static_cast<size_t>(item.billboardBatch)];
+            terrainState->bindBillboards(*this, bbBatch, terrainState->objectAt(sceneObjects, bbBatch.objectIndex), shader, camera.position);
+            currentActiveTexture = GL_TEXTURE0;
+        }
         if ((item.grassBatch >= 0 || item.waterBatch >= 0) && terrainState) {
             const int vegetationBatch = item.grassBatch >= 0 ? item.grassBatch : item.waterBatch;
             if (static_cast<size_t>(vegetationBatch) < terrainState->viewBatches.size()) {
                 const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(vegetationBatch)];
-                const SceneObject& terrainObject = sceneObjects[static_cast<size_t>(terrainBatch.objectIndex)];
+                const SceneObject& terrainObject = terrainState->objectAt(sceneObjects, terrainBatch.objectIndex);
                 const TerrainState::Surface surf = terrainState->surface(terrainObject);
                 bindTexture2D(GL_TEXTURE0, surf.splat ? surf.splat : debugWhiteTexture);
                 terrainState->bindVegetation(*this, terrainBatch, terrainObject, item.grassBatch >= 0, shader,
@@ -10399,13 +11155,28 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             if (activeStats) activeStats->triangles += terrainBatch.triangles;
             continue;
         }
+        if (item.billboardBatch >= 0 && terrainState &&
+            static_cast<size_t>(item.billboardBatch) < terrainState->viewBatches.size()) {
+            long long submitted = 0;
+            recordDrawCall();
+            terrainState->drawBillboards(terrainState->viewBatches[static_cast<size_t>(item.billboardBatch)], submitted);
+            if (activeStats) activeStats->triangles += submitted;
+            continue;
+        }
+        if (item.oceanItem && terrainState) {
+            long long submitted = 0;
+            recordDrawCall();
+            terrainState->drawOcean(shader, submitted);
+            if (activeStats) activeStats->triangles += submitted;
+            continue;
+        }
         if ((item.grassBatch >= 0 || item.waterBatch >= 0) && terrainState) {
             const int vegetationBatch = item.grassBatch >= 0 ? item.grassBatch : item.waterBatch;
             if (static_cast<size_t>(vegetationBatch) < terrainState->viewBatches.size()) {
                 const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(vegetationBatch)];
                 long long submitted = 0;
                 recordDrawCall();
-                terrainState->drawVegetation(terrainBatch, sceneObjects[static_cast<size_t>(terrainBatch.objectIndex)],
+                terrainState->drawVegetation(terrainBatch, terrainState->objectAt(sceneObjects, terrainBatch.objectIndex),
                                              item.grassBatch >= 0, shader, camera.position, submitted);
                 if (activeStats) activeStats->triangles += submitted;
             }
@@ -10428,6 +11199,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
     if (currentSurfaceDepthFunction != GL_LESS) glDepthFunc(GL_LESS);
+    if (submissionOpaquePhase) overdrawProbeEnd();
+    submissionPhaseScope.reset();
     submissionScope.reset();
     flushPendingSkybox();
 
@@ -10754,14 +11527,34 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 };
                 const MaterialShaderParameters* gbufferProjectLast = nullptr;
                 Shader* active = nullptr;
+                // Rain and puddles lower roughness per pixel, so every surface is drawn then.
+                const bool skipRoughSurfaces = surfaceWetness <= 0.001f;
+                const float reflectiveLimit = std::max(std::clamp(ssrSky.ssrMaxRoughness, 0.0f, 1.0f), 0.0001f);
+                const auto surfaceStaysRough = [&](const RenderItem& item) {
+                    const MaterialProperties& m = item.material;
+                    float roughness;
+                    if (m.pbrEnabled) {
+                        if ((item.metallicRoughnessMapPath && !item.metallicRoughnessMapPath->empty()) ||
+                            (item.roughnessMapPath && !item.roughnessMapPath->empty()) ||
+                            m.clearcoat > 0.5f) return false;
+                        roughness = m.roughness;
+                    } else {
+                        roughness = 1.0f - std::clamp(m.shininess / 256.0f, 0.0f, 1.0f);
+                    }
+                    // The surface target is half float: compare what the shader would read back.
+                    roughness = glm::unpackHalf2x16(glm::packHalf2x16(glm::vec2(std::clamp(roughness, 0.03f, 1.0f)))).x;
+                    return roughness >= reflectiveLimit;
+                };
                 for (const RenderItem& item : drawItems) {
                     if (item.instanceFollower) continue;
-                    if (item.grassBatch >= 0 || item.waterBatch >= 0) continue;   // generated in the vertex shader; not in the G-buffer
+                    if (item.grassBatch >= 0 || item.waterBatch >= 0 || item.oceanItem || item.billboardBatch >= 0) continue;   // generated in the vertex shader; not in the G-buffer
                     const bool drawsBatch = item.multiDrawBatch >= 0 && gbufferMultiDraw != nullptr;
                     if ((item.mesh == nullptr && !drawsBatch) || !item.sortOpaque || item.unlit ||
                         item.isUiCanvas3D) {
                         continue;
                     }
+                    if (item.projectModel != 0 &&
+                        !GetProjectPrograms(static_cast<ProjectModel>(item.projectModel)).reflections) continue;
                     // Null when the item is not project shader or its project shader variant did not build (it then
                     // writes through the plain G-buffer program, unanimated).
                     Shader* const projectProgram = drawsBatch ? nullptr : gbufferProjectProgram(item.projectModel, item.instanceGroup >= 0);
@@ -10777,6 +11570,9 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         projectProgram && GetProjectPrograms(static_cast<ProjectModel>(item.projectModel)).cutout;
                     const bool projectArrayItem =
                         projectProgram && ProfileUsesArrays(static_cast<ProjectModel>(item.projectModel));
+                    // SSR's weight is exactly zero from maxRoughness up, and the cleared surface
+                    // reads as roughness 1, so a surface that can only be that rough is left out.
+                    if (skipRoughSurfaces && !projectProgram && surfaceStaysRough(item)) continue;
                     Shader* want = drawsBatch ? gbufferMultiDraw
                                  : projectProgram ? projectProgram
                                  : standardInstanced ? gbufferInstancedStandard
@@ -11050,6 +11846,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
                     glClear(GL_COLOR_BUFFER_BIT);
 
+                    ProfilerScope traceScope("SSR Trace+Composite", ProfilerSampleCategory::RenderDetail);
                     ssr->use();
                     ssr->setMat4("viewProj", proj * view);
                     ssr->setMat4("invViewProj", glm::inverse(proj * view));
@@ -11132,13 +11929,11 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         RenderTarget& volumetricTarget = reflectionCapturePass ? mirrorVolumetricTarget : this->volumetricTarget;
         RenderTarget& volumetricBlurTarget =
             reflectionCapturePass ? mirrorVolumetricBlurTarget : this->volumetricBlurTarget;
-        bool anyShadowedLight = false;
-        for (const auto& l : lights) {
-            if (l.shadowKind > 0 && l.shadowMapIndex >= 0 && l.intensity > 0.0f) {
-                anyShadowedLight = true;
-                break;
-            }
-        }
+        // Only shadowed lights scatter, and only the ones that ask to.
+        const auto scatters = [](const LightUniform& l) {
+            return l.volumetric && l.shadowKind > 0 && l.shadowMapIndex >= 0 && l.intensity > 0.0f;
+        };
+        const bool anyShadowedLight = std::any_of(lights.begin(), lights.end(), scatters);
         Shader* volumetric = nullptr;
         if (volSky.volumetricEnabled && volSky.volumetricIntensity > 0.0f &&
             volSky.volumetricDensity > 0.0f && anyShadowedLight && width > 0 && height > 0) {
@@ -11156,7 +11951,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             const int volScale = volSky.volumetricHalfResolution ? 2 : 1;
             const int volWidth = std::max(1, width / volScale);
             const int volHeight = std::max(1, height / volScale);
-            ensureRenderTarget(volumetricTarget, volWidth, volHeight, false, true, false);
+            // Alpha carries linear view depth for the denoise pass; the composite ignores it.
+            ensureRenderTarget(volumetricTarget, volWidth, volHeight, true, true, false);
 
             if (volumetricTarget.fbo != 0 && volumetricTarget.texture != 0) {
                 glBindFramebuffer(GL_FRAMEBUFFER, volumetricTarget.fbo);
@@ -11165,6 +11961,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 glDisable(GL_BLEND);
                 glDisable(GL_CULL_FACE);
 
+                std::optional<ProfilerScope> volumetricPhase;
+                volumetricPhase.emplace("Volumetric March", ProfilerSampleCategory::RenderDetail);
                 volumetric->use();
                 volumetric->setMat4("invViewProj", glm::inverse(proj * view));
                 volumetric->setVec3("viewPos", camera.position);
@@ -11191,9 +11989,11 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 volumetric->setInt("dirShadow2", 9);
                 volumetric->setInt("dirShadow3", 10);
 
-                volumetric->setInt("lightCount", static_cast<int>(lights.size()));
-                for (size_t i = 0; i < lights.size() && i < kMaxLights; ++i) {
-                    const auto& l = lights[i];
+                size_t scatterCount = 0;
+                for (const auto& l : lights) {
+                    if (scatterCount >= kMaxLights) break;
+                    if (!scatters(l)) continue;
+                    const size_t i = scatterCount++;
                     volumetric->setInt(kLightNames.type[i], l.type);
                     volumetric->setVec3(kLightNames.dir[i], l.dir);
                     volumetric->setVec3(kLightNames.pos[i], l.pos);
@@ -11208,34 +12008,28 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     volumetric->setFloat(kLightNames.shadowFar[i], l.shadowFar);
                     volumetric->setMat4(kLightNames.shadowMatrix[i], l.shadowMatrix);
                 }
+                volumetric->setInt("lightCount", static_cast<int>(scatterCount));
 
                 glActiveTexture(GL_TEXTURE2);
                 glBindTexture(GL_TEXTURE_2D, sceneDepthTextureForPass);
                 recordFullscreenDraw();
                 drawFullscreenQuad();
 
+                volumetricPhase.reset();
+                volumetricPhase.emplace("Volumetric Denoise", ProfilerSampleCategory::RenderDetail);
                 const int denoiseRadius = std::clamp(volSky.volumetricDenoiseRadius, 0, 8);
                 if (volSky.volumetricDenoise && denoiseRadius > 0) {
                     Shader* blur = getShader(postVertPath, volumetricBlurFragPath);
                     if (blur && blur->ID != 0) {
                         ensureRenderTarget(volumetricBlurTarget, volWidth, volHeight,
-                                           false, true, false);
+                                           true, true, false);
                         if (volumetricBlurTarget.fbo != 0 && volumetricBlurTarget.texture != 0) {
                             blur->use();
                             blur->setInt("sourceTex", 0);
-                            blur->setInt("sceneDepth", 2);
                             blur->setInt("radius", denoiseRadius);
-                            blur->setFloat("nearPlane", nearPlane);
-                            blur->setFloat("farPlane", farPlane);
 
                             const float texelX = 1.0f / static_cast<float>(std::max(volWidth, 1));
                             const float texelY = 1.0f / static_cast<float>(std::max(volHeight, 1));
-                            // The blur reads scene depth from unit 2. Rebind it: allocating a
-                            // render target above binds that target's colour texture to the
-                            // active unit, and reading colour as depth turns the weights into NaN.
-                            glActiveTexture(GL_TEXTURE2);
-                            glBindTexture(GL_TEXTURE_2D, sceneDepthTextureForPass);
-
                             glBindFramebuffer(GL_FRAMEBUFFER, volumetricBlurTarget.fbo);
                             glViewport(0, 0, volWidth, volHeight);
                             blur->setVec2("blurDirection", glm::vec2(texelX, 0.0f));
@@ -11255,6 +12049,8 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                     }
                 }
 
+                volumetricPhase.reset();
+                volumetricPhase.emplace("Volumetric Composite", ProfilerSampleCategory::RenderDetail);
                 if (compositeShader && compositeShader->ID != 0) {
                     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
                     glViewport(previousViewport[0], previousViewport[1],
@@ -12719,8 +13515,8 @@ bool Renderer::renderStereoSceneToTargets(const Camera* eyes,
         if (!IsObjectEnabledInHierarchy(object) || !HasRendererComponent(object)) continue;
         // Camera-facing models are generated on the CPU and need an eye-specific
         // transform. Keep the established path until those models move to shaders.
-        if ((object.renderType == RenderType::Sprite && object.faceCamera) ||
-            object.renderType == RenderType::Mirror) return false;
+        // Planar mirrors need no fallback: updateMirrorTargets below renders one reflection per eye.
+        if (object.renderType == RenderType::Sprite && object.faceCamera) return false;
         const ProjectModel model = ResolveProjectModel(object);
         const auto valid = [&](const std::string& v, const std::string& f) {
             Shader* program = getShader(v, f);
@@ -12952,6 +13748,14 @@ void Renderer::renderSceneToTarget(const Camera& camera,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
     }
+}
+
+unsigned int Renderer::reusePreview(int previewSlot, int width, int height) {
+    const auto it = extraPreviewTargets.find(previewSlot);
+    if (it == extraPreviewTargets.end() || it->second.fbo == 0 ||
+        it->second.width != width || it->second.height != height) return 0;
+    extraPreviewTargetLastUsed[previewSlot] = ++previewTargetUseSerial;
+    return it->second.texture;
 }
 
 unsigned int Renderer::renderScenePreview(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane, bool applyPostFX, int previewSlot, bool transparentBackground) {

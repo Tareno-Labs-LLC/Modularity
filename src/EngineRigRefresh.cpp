@@ -83,10 +83,10 @@ void Engine::processRigRefreshCommand() {
 
     if (cmd.kind == RigRefreshCommand::Kind::Cancel) {
         if (findObjectById(newRootId)) {
-            setPrimarySelection(newRootId);
+            resetSelection(newRootId);
             deleteSelected();
         }
-        if (findObjectById(oldRootId)) setPrimarySelection(oldRootId);
+        if (findObjectById(oldRootId)) resetSelection(oldRootId);
         return;
     }
 
@@ -232,13 +232,13 @@ void Engine::processRigRefreshCommand() {
     {
         SceneObject* oldRoot = findObjectById(oldRootId);
         if (oldRoot) oldRoot->parentId = -1;  // already replaced in the parent's child list
-        setPrimarySelection(oldRootId);
+        resetSelection(oldRootId);
         deleteSelected();
     }
     rebuildSkeletalBindings();
     markRuntimeScriptBindingsDirty();
     updateHierarchyWorldTransforms();
-    setPrimarySelection(newRootId);
+    resetSelection(newRootId);
     if (projectManager.currentProject.isLoaded) projectManager.currentProject.hasUnsavedChanges = true;
 
     showEditorToast("Rig refreshed: " + std::to_string(report.scriptsAdded) + " scripts added, " +

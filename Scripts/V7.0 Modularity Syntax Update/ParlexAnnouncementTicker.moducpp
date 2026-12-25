@@ -1,0 +1,44 @@
+add ModuCPP;
+add Parlex;
+
+// ParlexAnnouncementTicker - scrolls the console's current announcement in a loop on a
+// text object (the in-world computer screen).
+//
+// Assign Ticker Text (the text object that reads "Announcement: ..."). The line is
+// "<Prefix><scrolling announcement>"; the announcement is padded with a gap and wraps
+// around, showing Visible Characters at a time. With no announcement it shows Idle Text.
+// With Use Latest Message on, the newest player message (GetPlayerMessages) is shown
+// when the console has no live announcement. Needs ParlexManager (or ParlexBootstrap,
+// server announcements only) in the scene.
+public class ParlexAnnouncementTicker : ModuNode {
+    public SceneObj tickerText;
+    public string prefix = "Announcement: ", idleText = "No announcements";
+    [Slider(8, 120)] public float visibleCharacters = 38;
+    [Slider(1, 30)]  public float charactersPerSecond = 6;
+    [Slider(1, 20)]  public float loopGap = 6;
+    public bool useLatestMessage = true;
+
+    private float cursor;
+    private string lastText, lastShown;
+
+    void TickUpdate() {
+        if (tickerText == null) return;
+        string text = useLatestMessage ? ParlexMessages.AnnouncementText(true) : ParlexAnnouncements.Text();
+        string shown = idleText;
+        if (!text.IsEmpty()) {
+            if (text != lastText) { lastText = text; cursor = 0; }
+            shown = prefix + Window(text);
+            cursor += charactersPerSecond * dt;
+        }
+        if (shown != lastShown) tickerText->ui.label = lastShown = shown;
+    }
+
+    // A window onto "<text><gap>" that wraps around. Short text that already fits is
+    // shown still.
+    string Window(string text) {
+        int width = (int)visibleCharacters;
+        if ((int)text.length() <= width) return text;
+        string loop = text + string((size_t)loopGap, ' ');
+        return (loop + loop).substr((int)cursor % loop.length(), width);
+    }
+}

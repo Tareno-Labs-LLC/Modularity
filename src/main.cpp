@@ -4,6 +4,7 @@
 #include "ScriptHostExports.h"
 #include "AsanReportPath.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <filesystem>
@@ -31,6 +32,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #elif defined(__linux__)
 #include <sys/prctl.h>
+#include <unistd.h>
 #endif
 
 #include "Platform/ExecutablePath.h"
@@ -178,8 +180,113 @@ static Engine::AutoShotConfig autoShotConfigFromArgs(int argc, char** argv) {
   return cfg;
 }
 #endif
+
+#if !MODULARITY_RUNTIME_ONLY
+// ---- ModuHub hand-off -------------------------------------------------------
+// Starting the editor with no arguments opens ModuHub instead (the version
+// manager / project launcher), which then starts the right editor version.
+// Skipped when ModuHub started us (MODUHUB_LAUNCHED), when any argument is
+// given (a project path, --lsp, --vr-editor, ...), with --no-hub, or when no
+// ModuHub binary can be found, so a plain build keeps booting the editor.
+static std::filesystem::path findModuHubBinary() {
+  namespace fs = std::filesystem;
+#if defined(_WIN32)
+  const char* hubName = "ModuHub.exe";
+#else
+  const char* hubName = "ModuHub";
+#endif
+  std::error_code ec;
+  auto isFile = [&](const fs::path& p) { return !p.empty() && fs::is_regular_file(p, ec); };
+
+  if (const char* env = std::getenv("MODUHUB_PATH")) {
+    if (isFile(env)) return env;
+  }
+  const fs::path exeDir = Modularity::CurrentExecutablePath().parent_path();
+  std::vector<fs::path> candidates;
+  if (!exeDir.empty()) {
+    candidates.push_back(exeDir / hubName);
+    candidates.push_back(exeDir / "ModuHub" / hubName);
+    // A repo checkout: <root>/Modularity/build/Modularity next to <root>/ModuHub/build/ModuHub.
+    candidates.push_back(exeDir / ".." / ".." / "ModuHub" / "build" / hubName);
+  }
+#if defined(_WIN32)
+  if (const char* appdata = std::getenv("APPDATA")) candidates.push_back(fs::path(appdata) / "ModuHub" / "bin" / hubName);
+#else
+  if (const char* xdg = std::getenv("XDG_DATA_HOME")) candidates.push_back(fs::path(xdg) / "ModuHub" / "bin" / hubName);
+  else if (const char* home = std::getenv("HOME")) candidates.push_back(fs::path(home) / ".local" / "share" / "ModuHub" / "bin" / hubName);
+  if (const char* path = std::getenv("PATH")) {
+    std::stringstream ss(path);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) if (!dir.empty()) candidates.push_back(fs::path(dir) / hubName);
+  }
+#endif
+  for (const auto& c : candidates) {
+    if (isFile(c)) return fs::weakly_canonical(c, ec);
+  }
+  // Engine and ModuHub can sit on different drives (e.g. engine on an HDD, ModuHub under
+  // ~/Projects on the SSD): look for a ModuHub dev build in $HOME and on every mounted drive.
+  std::vector<fs::path> roots;
+#if defined(_WIN32)
+  DWORD drives = GetLogicalDrives();
+  for (int i = 0; i < 26; ++i)
+    if (drives & (1u << i)) roots.push_back(fs::path(std::string(1, char('A' + i)) + ":\\"));
+#else
+  auto addChildren = [&](const fs::path& dir) {
+    std::error_code lec;
+    for (fs::directory_iterator it(dir, lec), end; !lec && it != end; it.increment(lec)) {
+      std::error_code dec;
+      if (it->is_directory(dec)) roots.push_back(it->path());
+    }
+  };
+  if (const char* home = std::getenv("HOME")) roots.push_back(home);
+  if (const char* user = std::getenv("USER")) {
+    addChildren(fs::path("/run/media") / user);
+    addChildren(fs::path("/media") / user);
+  }
+  addChildren("/mnt");
+#endif
+  for (const auto& root : roots) {
+    for (const char* sub : {"", "Projects", "Git-base"}) {
+      const fs::path c = root / sub / "ModuHub" / "build" / hubName;
+      if (isFile(c)) return fs::weakly_canonical(c, ec);
+    }
+  }
+  return {};
+}
+
+// Returns true when ModuHub took over (the caller should exit).
+static bool tryLaunchModuHub(int argc, char** argv) {
+  (void)argv;
+  if (argc > 1) return false;                         // any argument = explicit intent
+  if (const char* launched = std::getenv("MODUHUB_LAUNCHED")) { if (*launched) return false; }
+  const std::filesystem::path hub = findModuHubBinary();
+  if (hub.empty()) return false;
+#if defined(_WIN32)
+  std::string cmd = "\"" + hub.string() + "\"";
+  STARTUPINFOA si{}; si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  const std::string dir = hub.parent_path().string();
+  if (!CreateProcessA(hub.string().c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi))
+    return false;
+  CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+  return true;
+#else
+  // Replace this process; if exec fails just carry on booting the editor.
+  std::error_code ec;
+  std::filesystem::current_path(hub.parent_path(), ec);
+  std::string hubStr = hub.string();
+  char* args[] = { hubStr.data(), nullptr };
+  ::execv(hubStr.c_str(), args);
+  return false;
+#endif
+}
+#endif
+
 static int ModularityMain(int argc, char** argv) {
   ModularityRouteAsanReports();
+#if !MODULARITY_RUNTIME_ONLY
+  if (tryLaunchModuHub(argc, argv)) return 0;
+#endif
   setProcessDisplayName(argc, argv);
   if (isLspMode(argc, argv)) {
     if (auto exeDir = Modularity::CurrentExecutablePath().parent_path(); !exeDir.empty()) {

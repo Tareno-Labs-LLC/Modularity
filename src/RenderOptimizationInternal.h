@@ -448,6 +448,42 @@ struct Renderer::OptimizationState {
 
     MultiDrawState multiDraw;
     ShadowBatchState shadowBatch;
+
+    // Point-light shadow maps split in two. Casters that change every frame (wind-animated
+    // trees, skinned meshes, moving bodies) used to drag every static caster in range into a
+    // redraw of all six faces. The static ones are kept in a second cube instead; a face that
+    // needs updating is copied from it and only the changing casters are drawn on top. The
+    // depth test keeps the nearest caster whatever the order, so the result is the same map.
+    struct ShadowCubeLayer {
+        GLuint fbo = 0;
+        GLuint depthCube = 0;
+        int resolution = 0;
+        uint64_t lightKey = 0;                    // light and program inputs of the last update
+        std::array<uint64_t, 6> staticKey{};      // casters drawn into each static face
+        std::array<bool, 6> staticValid{};
+        std::array<bool, 6> liveIsStatic{};       // live face == static face, nothing on top
+    };
+    // Where a caster was when it last counted as moved. Resting rigid bodies come back from the
+    // physics step a micrometre off every frame; within kShadowCasterStillDistance of this pose
+    // the caster is the same caster and its shadow stays cached.
+    struct ShadowCasterMotion {
+        int objectId = INT_MIN;
+        uint64_t movedFrame = 0;
+        glm::mat4 model{1.0f};
+        RenderOpt::CullBounds bounds;
+    };
+    struct ShadowCasterTag { uint64_t key = 0; bool changing = false; bool sampled = false; };
+    std::unordered_map<int, ShadowCubeLayer> shadowCubeLayers;   // by light source id
+    std::vector<ShadowCasterMotion> shadowMotion;                // by object index
+    std::vector<ShadowCasterTag> shadowCasterTags;               // parallel to the light's caster list
+    // Surface shader variants without the features this scene leaves off; see frag.glsl.
+    uint32_t surfaceFeatures = UINT32_MAX;       // SurfaceFeature bits of the latest pass
+    int surfaceFeaturePasses = 0;                // consecutive passes that agreed on them
+    int surfaceLightsHold = 0;                   // passes left in which live lights stay compiled in
+    std::unordered_map<int, double> shadowWindTime;              // by light source id: last sway update
+    void releaseShadowCubeLayer(int sourceId);
+    void releaseShadowCubeLayers();
+
     std::vector<HiZPyramid> hiZ;
     std::array<GpuReadback, 6> readbacks;
     std::array<GpuResult, 4> gpuResults;

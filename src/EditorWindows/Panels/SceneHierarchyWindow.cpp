@@ -143,6 +143,12 @@ namespace {
     struct HierarchyFrameCache {
         std::unordered_set<int> selectedIds;
         std::vector<HierarchyNavRow> navRows;
+        int rangeEnd = -1;
+        int firstDragRow = -1;
+        int lastDragRow = -1;
+        int draggedId = -1;
+        int dropParent = -1;
+        int dropBefore = -1;
         int scrollToObjectId = -1;
         bool contextMenuKeyRequested = false;
     };
@@ -158,6 +164,7 @@ namespace {
         std::vector<int> revealAncestors;
         std::vector<bool> ancestorHasNext;
         std::vector<int> renderPath;
+        bool rangePress = false;
         const Engine* owner = nullptr;
         int lastSelectedId = -1;
     };
@@ -696,7 +703,7 @@ void Engine::renderHierarchyPanel() {
     if (ImGui::BeginDragDropTarget()) {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("SCENE_OBJECT")) {
             int draggedId = *(const int*)payload->Data;
-            setParent(draggedId, -1);
+            dropHierarchyObjects(draggedId, -1);
         }
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("FILE_PATH")) {
             const char* path = static_cast<const char*>(payload->Data);
@@ -778,6 +785,12 @@ void Engine::renderHierarchyPanel() {
         }
     }
 
+    gHierarchyFrameCache.rangeEnd = -1;
+    gHierarchyFrameCache.firstDragRow = gHierarchyFrameCache.lastDragRow = -1;
+    gHierarchyFrameCache.draggedId = -1;
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        cache.rangePress = false;
+    }
     hierarchyVisibleOrder.clear();
     hierarchyVisibleOrder.reserve(sceneObjects.size());
     auto& ancestorHasNext = cache.ancestorHasNext;
@@ -789,6 +802,23 @@ void Engine::renderHierarchyPanel() {
     for (size_t i = 0; i < cache.snapshot.rootIds.size(); ++i) {
         const bool isLastRoot = i + 1 == cache.snapshot.rootIds.size();
         renderObjectNode(cache.snapshot.rootIds[i], filter, ancestorHasNext, renderPath, isLastRoot, 0, animStep);
+    }
+    // Resolve gestures only after both ends of an upward range have been drawn.
+    auto& frame = gHierarchyFrameCache;
+    if (frame.rangeEnd >= 0) {
+        selectHierarchyRange(hierarchyRangeAnchorId >= 0 ? hierarchyRangeAnchorId : selectedObjectId,
+                             frame.rangeEnd);
+    }
+    if (cache.rangePress && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && frame.firstDragRow >= 0) {
+            const bool upward = ImGui::GetMousePos().y < ImGui::GetIO().MouseClickedPos[0].y;
+            if (upward) std::swap(frame.firstDragRow, frame.lastDragRow);
+            selectHierarchyRange(frame.firstDragRow, frame.lastDragRow);
+        }
+        cache.rangePress = false;
+    }
+    if (frame.draggedId >= 0) {
+        dropHierarchyObjects(frame.draggedId, frame.dropParent, frame.dropBefore);
     }
     // A later row may have deleted a row already drawn this frame.
     auto& navRows = gHierarchyFrameCache.navRows;
@@ -871,7 +901,10 @@ void Engine::renderHierarchyPanel() {
         ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         !ImGui::IsAnyItemHovered();
-    if (hierarchyBackgroundLeftClicked) {
+    if (hierarchyBackgroundLeftClicked) cache.rangePress = true;
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left) &&
+        ImGui::IsWindowHovered() && !ImGui::IsAnyItemHovered() &&
+        ImGui::GetCurrentWindow()->InnerRect.Contains(ImGui::GetIO().MouseClickedPos[0])) {
         clearSelection();
     }
 
@@ -945,7 +978,7 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
     renderPath.push_back(objectId);
     const auto& obj = *node;
 
-    hierarchyVisibleOrder.push_back(obj.id);
+    if (gHierarchyNavCaptureSuppress == 0) hierarchyVisibleOrder.push_back(obj.id);
 
     bool hasChildren = !obj.childIds.empty();
     bool isSelected = gHierarchyFrameCache.selectedIds.find(obj.id) != gHierarchyFrameCache.selectedIds.end();
@@ -1132,13 +1165,10 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
         }
     }
 
-    const ImVec2 leftDragDelta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
-    const float leftDragDistanceSq = leftDragDelta.x * leftDragDelta.x + leftDragDelta.y * leftDragDelta.y;
-    const float leftDragThreshold = ImGui::GetIO().MouseDragThreshold;
     const bool hierarchyRowReleasedAsClick =
         ImGui::IsItemHovered()
         && ImGui::IsMouseReleased(ImGuiMouseButton_Left)
-        && leftDragDistanceSq <= leftDragThreshold * leftDragThreshold
+        && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left)
         && !ImGui::IsItemToggledOpen();
     const bool hierarchyRowDoubleClicked =
         ImGui::IsItemHovered()
@@ -1149,50 +1179,20 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
         const bool shift = ImGui::GetIO().KeyShift;
         const bool ctrl = ImGui::GetIO().KeyCtrl;
 
-        if (shift && !hierarchyVisibleOrder.empty()) {
-            int anchorId = (hierarchyRangeAnchorId >= 0) ? hierarchyRangeAnchorId : selectedObjectId;
-            if (anchorId < 0) {
-                anchorId = obj.id;
-            }
-
-            // Only needed on shift-click, so the rows drawn so far are searched here instead of
-            // every row paying a hash-map insert on every frame.
-            auto findOrderIndex = [&](int id) -> int {
-                auto it = std::find(hierarchyVisibleOrder.begin(), hierarchyVisibleOrder.end(), id);
-                if (it == hierarchyVisibleOrder.end()) return -1;
-                return static_cast<int>(it - hierarchyVisibleOrder.begin());
-            };
-
-            const int anchorIndex = findOrderIndex(anchorId);
-            const int currentIndex = findOrderIndex(obj.id);
-            if (anchorIndex >= 0 && currentIndex >= 0) {
-                if (!ctrl) {
-                    selectedObjectIds.clear();
-                }
-                int rangeStart = std::min(anchorIndex, currentIndex);
-                int rangeEnd = std::max(anchorIndex, currentIndex);
-                for (int i = rangeStart; i <= rangeEnd; ++i) {
-                    int rangeId = hierarchyVisibleOrder[static_cast<size_t>(i)];
-                    if (std::find(selectedObjectIds.begin(), selectedObjectIds.end(), rangeId) == selectedObjectIds.end()) {
-                        selectedObjectIds.push_back(rangeId);
-                    }
-                }
-                selectedObjectId = obj.id;
-            } else {
-                setPrimarySelection(obj.id, ctrl);
-            }
+        if (shift) {
+            gHierarchyFrameCache.rangeEnd = obj.id;
         } else if (ctrl) {
-            auto selectedIt = std::find(selectedObjectIds.begin(), selectedObjectIds.end(), obj.id);
-            if (selectedIt == selectedObjectIds.end()) {
-                selectedObjectIds.push_back(obj.id);
-                selectedObjectId = obj.id;
+            auto ids = selectedObjectIds;
+            auto it = std::find(ids.begin(), ids.end(), obj.id);
+            int primary = selectedObjectId;
+            if (it == ids.end()) {
+                ids.push_back(obj.id);
+                primary = obj.id;
             } else {
-                selectedObjectIds.erase(selectedIt);
-                if (selectedObjectId == obj.id) {
-                    selectedObjectId = selectedObjectIds.empty() ? -1 : selectedObjectIds.back();
-                }
+                ids.erase(it);
+                if (primary == obj.id) primary = ids.empty() ? -1 : ids.back();
             }
-            hierarchyRangeAnchorId = obj.id;
+            commitSelection(std::move(ids), primary, obj.id);
         } else {
             setPrimarySelection(obj.id, false);
         }
@@ -1203,7 +1203,25 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
         focusViewportOnSelection();
     }
 
-    if (DragPreview::BeginSource(ImGuiDragDropFlags_None)) {
+    // Drag from empty space or Shift-drag across labels to add a range.
+    // A selected row remains draggable across its full width for reparenting.
+    auto& panel = gHierarchyPanelCache;
+    const ImVec2 mouse = ImGui::GetMousePos();
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) &&
+        (ImGui::GetIO().KeyShift || (!isSelected &&
+         mouse.x > iconPos.x + iconSize + 14.0f + ImGui::CalcTextSize(obj.name.c_str()).x))) {
+        panel.rangePress = true;
+    }
+    if (panel.rangePress && gHierarchyNavCaptureSuppress == 0 &&
+        ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left)) {
+        const float startY = ImGui::GetIO().MouseClickedPos[0].y;
+        if (itemMax.y >= std::min(mouse.y, startY) && itemMin.y <= std::max(mouse.y, startY)) {
+            if (gHierarchyFrameCache.firstDragRow < 0) gHierarchyFrameCache.firstDragRow = obj.id;
+            gHierarchyFrameCache.lastDragRow = obj.id;
+            ImGui::GetWindowDrawList()->AddRectFilled(itemMin, itemMax, ImGui::GetColorU32(ImGuiCol_HeaderHovered, 0.4f));
+        }
+    }
+    if (!panel.rangePress && DragPreview::BeginSource(ImGuiDragDropFlags_None)) {
         ImGui::SetDragDropPayload("SCENE_OBJECT", &obj.id, sizeof(int));
         Texture* dragIconTex = obj.editorIconPath.empty()
             ? nullptr
@@ -1241,6 +1259,10 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("SCENE_OBJECT")) {
             int draggedId = *(const int*)payload->Data;
             if (draggedId != obj.id) {
+                auto moving = [&](int id) {
+                    return id == draggedId || (gHierarchyFrameCache.selectedIds.count(draggedId) &&
+                                               gHierarchyFrameCache.selectedIds.count(id));
+                };
                 auto nextSiblingId = [&]() -> int {
                     if (obj.parentId != -1) {
                         SceneObject* parent = findObjectById(obj.parentId);
@@ -1249,7 +1271,7 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
                         if (it == parent->childIds.end()) return -1;
                         ++it;
                         while (it != parent->childIds.end()) {
-                            if (*it != draggedId) return *it;
+                            if (!moving(*it)) return *it;
                             ++it;
                         }
                         return -1;
@@ -1258,7 +1280,7 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
                     bool found = false;
                     for (const auto& candidate : sceneObjects) {
                         if (candidate.parentId != -1) continue;
-                        if (candidate.id == draggedId) continue;
+                        if (moving(candidate.id)) continue;
                         if (found) return candidate.id;
                         if (candidate.id == obj.id) found = true;
                     }
@@ -1268,12 +1290,13 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
                 float mouseY = ImGui::GetMousePos().y;
                 float upperThreshold = itemMin.y + lineHeight * 0.25f;
                 float lowerThreshold = itemMax.y - lineHeight * 0.25f;
-                if (mouseY <= upperThreshold) {
-                    setParent(draggedId, obj.parentId, obj.id);
-                } else if (mouseY >= lowerThreshold) {
-                    setParent(draggedId, obj.parentId, nextSiblingId());
-                } else {
-                    setParent(draggedId, obj.id, -1);
+                auto& frame = gHierarchyFrameCache;
+                frame.draggedId = draggedId;
+                frame.dropParent = obj.id;
+                frame.dropBefore = -1;
+                if (mouseY <= upperThreshold || mouseY >= lowerThreshold) {
+                    frame.dropParent = obj.parentId;
+                    frame.dropBefore = mouseY <= upperThreshold ? obj.id : nextSiblingId();
                 }
             }
         }
@@ -1324,7 +1347,7 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
             gHierarchyRenameRequestId = contextObjectId;
         }
         if (ImGui::MenuItem("Duplicate", "Ctrl+D")) {
-            setPrimarySelection(contextObjectId);
+            resetSelection(contextObjectId);
             duplicateSelected();
         }
         // Creates the prefab asset the engine actually instantiates and spawns.
@@ -1343,7 +1366,7 @@ void Engine::renderObjectNode(int objectId, const std::string& filter,
             openModuObjExportDialog();
         }
         if (ImGui::MenuItem("Delete", "Del")) {
-            setPrimarySelection(contextObjectId);
+            resetSelection(contextObjectId);
             deleteSelected();
         }
         if (ImGui::MenuItem("Frame in Viewport", "F")) {
@@ -1485,8 +1508,10 @@ void Engine::renderConsolePanel() {
     const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
     if (!mainViewport) return;
     const EditorChromeMetrics& chrome = getEditorChromeMetrics(uiChromeScale);
-    const bool floatingWindow = projectManager.currentProject.isLoaded &&
-        projectManager.currentProject.consoleSettings.mode == ProjectConsoleMode::FloatingWindow;
+    // The console is always a normal dockable window now; the old mini-button popout
+    // (ConsoleTab + ##MiniLogPanel) was unreliable. The dead popout branches below stay
+    // for now but are never taken.
+    const bool floatingWindow = true;
 
     ImVec2 anchorMin = mainViewport->WorkPos;
     ImVec2 anchorMax = ImVec2(mainViewport->WorkPos.x + mainViewport->WorkSize.x,
@@ -1940,24 +1965,10 @@ void Engine::renderLatestErrorBar() {
     ImVec2 barMax(hostPos.x + hostSize.x, barMin.y + barHeight);
     if (barMax.x - barMin.x <= 40.0f || barMax.y - barMin.y <= 8.0f) return;
 
-    const ImGuiWindowFlags stripFlags =
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoDocking |
-        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav |
-        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground;
-    ImGui::SetNextWindowPos(barMin);
-    ImGui::SetNextWindowSize(ImVec2(barMax.x - barMin.x, barMax.y - barMin.y));
-    ImGui::SetNextWindowViewport(viewport->ID);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    const bool stripVisible = ImGui::Begin("##ConsoleStatusStrip", nullptr, stripFlags);
-    ImDrawList* draw = stripVisible ? ImGui::GetWindowDrawList() : nullptr;
-    if (!draw) {
-        ImGui::End();
-        ImGui::PopStyleVar(3);
-        return;
-    }
+    // No window at all: a window's z-order and Begin() visibility were both unreliable
+    // here. Paint straight onto the main viewport's foreground list instead.
+    ImDrawList* draw = ImGui::GetForegroundDrawList(const_cast<ImGuiViewport*>(viewport));
+    if (!draw) return;
 
     const ImU32 bgU32 = ImGui::ColorConvertFloat4ToU32(bgColor);
     const ImU32 borderU32 = ImGui::ColorConvertFloat4ToU32(borderColor);
@@ -2000,9 +2011,6 @@ void Engine::renderLatestErrorBar() {
     draw->PushClipRect(ImVec2(cursorX, barMin.y + 1.0f), ImVec2(bodyRight, barMax.y - 1.0f), true);
     draw->AddText(ImVec2(cursorX, fontY), textU32, bodyText.c_str());
     draw->PopClipRect();
-
-    ImGui::End();
-    ImGui::PopStyleVar(3);
 }
 
 void Engine::renderEditorToast() {

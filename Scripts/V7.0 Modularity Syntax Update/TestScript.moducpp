@@ -1,0 +1,6 @@
+add ModuCPP;
+public class TestScript : ModuNode {
+    public int TimerTimeThingy;
+    public SceneObj TestEnableObject;
+    After(TimerTimeThingy) TestEnableObject.state(true);
+}

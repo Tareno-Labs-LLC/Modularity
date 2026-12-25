@@ -21,6 +21,8 @@
 #include "../include/Textures/StbFlipScope.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -476,10 +478,15 @@ size_t Renderer::TerrainState::gather(Renderer& renderer, const std::vector<Scen
     if (signature) *signature = 0;
     if (!shadow) {
         ++epoch;
-        buildBudget = kMaxChunkBuildsPerFrame;
+        // Streamed worlds have thousands of chunks to fill after a teleport / load; MODU_TERRAIN_BUILD_BUDGET raises
+        // the per-frame budget (offline screenshots render only a handful of frames).
+        static const int envBudget = [] { const char* v = std::getenv("MODU_TERRAIN_BUILD_BUDGET"); return v ? std::atoi(v) : 0; }();
+        buildBudget = envBudget > 0 ? envBudget : (streamed && !streamed->empty() ? kMaxChunkBuildsPerFrame * 3 : kMaxChunkBuildsPerFrame);
     }
-    for (size_t objectIndex = 0; objectIndex < objects.size(); ++objectIndex) {
-        const SceneObject& object = objects[objectIndex];
+    const size_t sceneCount = objects.size();
+    const size_t totalCount = sceneCount + (streamed ? streamed->size() : 0);
+    for (size_t objectIndex = 0; objectIndex < totalCount; ++objectIndex) {
+        const SceneObject& object = objectIndex < sceneCount ? objects[objectIndex] : (*streamed)[objectIndex - sceneCount];
         if (!object.hasTerrain || !TerrainRuntime::IsActive(object)) continue;
         const TerrainComponent& t = object.terrain;
         if (shadow && !t.castShadows) continue;
@@ -604,15 +611,28 @@ size_t Renderer::TerrainState::gather(Renderer& renderer, const std::vector<Scen
         if (signature) *signature = Mix(*signature, sig);
         batches.push_back(batch);
     }
+    if (!shadow && std::getenv("MODU_TERRAIN_LOG") && (epoch % 4u) == 0) {
+        size_t active = 0;
+        for (size_t i = 0; i < totalCount; ++i) {
+            const SceneObject& o = i < sceneCount ? objects[i] : (*streamed)[i - sceneCount];
+            if (o.hasTerrain && TerrainRuntime::IsActive(o)) ++active;
+        }
+        std::fprintf(stderr, "[Terrain] active %zu batches %zu chunks %zu cam %.0f,%.0f,%.0f\n", active, batches.size(), pool.size(),
+                     cameraPosition.x, cameraPosition.y, cameraPosition.z);
+        for (const Batch& b : batches) {
+            const SceneObject& o = objectAt(objects, b.objectIndex);
+            std::fprintf(stderr, "   %s chunks %zu size %.0f\n", o.name.c_str(), b.count, o.terrain.size);
+        }
+    }
     if (!shadow && (epoch & 63u) == 0) {
         for (auto it = entries.begin(); it != entries.end();) {
             if (it->second.lastUse + kEntryRetireFrames < epoch) {
                 Entry& dead = it->second;
                 if (dead.splatTexture) glDeleteTextures(1, &dead.splatTexture);
-                if (dead.albedoArray) glDeleteTextures(1, &dead.albedoArray);
-                if (dead.normalArray) glDeleteTextures(1, &dead.normalArray);
                 if (dead.heightTexture) glDeleteTextures(1, &dead.heightTexture);
                 if (dead.densityTexture) glDeleteTextures(1, &dead.densityTexture);
+                if (dead.billboardVao) glDeleteVertexArrays(1, &dead.billboardVao);
+                if (dead.billboardVbo) glDeleteBuffers(1, &dead.billboardVbo);
                 it = entries.erase(it);
             } else {
                 ++it;
@@ -626,7 +646,7 @@ void Renderer::TerrainState::prepareSurfaces(Renderer& renderer, const std::vect
                                              const std::vector<Batch>& batches) {
     (void)renderer;
     for (const Batch& batch : batches) {
-        const SceneObject& object = objects[static_cast<size_t>(batch.objectIndex)];
+        const SceneObject& object = objectAt(objects, batch.objectIndex);
         const TerrainComponent& t = object.terrain;
         auto found = entries.find(batch.entryId);
         if (found == entries.end()) continue;
@@ -668,20 +688,39 @@ void Renderer::TerrainState::prepareSurfaces(Renderer& renderer, const std::vect
             e.splatUploadedRevision = t.splatRevision;
         }
 
-        // Layer arrays.
+        // Layer arrays: shared between every terrain with the same layer settings.
         const uint64_t signature = LayerSignature(t);
         if (e.albedoArray == 0 || e.layerSignature != signature) {
-            ProfilerScope scope("Terrain::BuildLayerArrays", ProfilerSampleCategory::Asset);
-            LayerImage layers[4];
-            bool anyFile = false;
-            for (int i = 0; i < 4; ++i) BuildLayer(i, t.layers[i], layers[i], anyFile);
-            const std::vector<uint8_t>* albedo[4] = {&layers[0].albedo, &layers[1].albedo, &layers[2].albedo, &layers[3].albedo};
-            const std::vector<uint8_t>* normal[4] = {&layers[0].normal, &layers[1].normal, &layers[2].normal, &layers[3].normal};
-            if (e.albedoArray) glDeleteTextures(1, &e.albedoArray);
-            if (e.normalArray) glDeleteTextures(1, &e.normalArray);
-            e.albedoArray = UploadArray(albedo);
-            e.normalArray = UploadArray(normal);
+            auto shared = sharedLayers.find(signature);
+            if (shared == sharedLayers.end()) {
+                ProfilerScope scope("Terrain::BuildLayerArrays", ProfilerSampleCategory::Asset);
+                LayerImage layers[4];
+                bool anyFile = false;
+                for (int i = 0; i < 4; ++i) BuildLayer(i, t.layers[i], layers[i], anyFile);
+                const std::vector<uint8_t>* albedo[4] = {&layers[0].albedo, &layers[1].albedo, &layers[2].albedo, &layers[3].albedo};
+                const std::vector<uint8_t>* normal[4] = {&layers[0].normal, &layers[1].normal, &layers[2].normal, &layers[3].normal};
+                SharedLayers made;
+                made.albedo = UploadArray(albedo);
+                made.normal = UploadArray(normal);
+                shared = sharedLayers.emplace(signature, made).first;
+            }
+            shared->second.lastUse = epoch;
+            e.albedoArray = shared->second.albedo;
+            e.normalArray = shared->second.normal;
             e.layerSignature = signature;
+        } else {
+            auto shared = sharedLayers.find(signature);
+            if (shared != sharedLayers.end()) shared->second.lastUse = epoch;
+        }
+    }
+    // Drop layer sets nothing has used for a long while (edited layer settings leave old sets behind).
+    if ((epoch & 255u) == 0) {
+        for (auto it = sharedLayers.begin(); it != sharedLayers.end();) {
+            if (it->second.lastUse + 2048 < epoch) {
+                if (it->second.albedo) glDeleteTextures(1, &it->second.albedo);
+                if (it->second.normal) glDeleteTextures(1, &it->second.normal);
+                it = sharedLayers.erase(it);
+            } else ++it;
         }
     }
 }
@@ -697,7 +736,7 @@ size_t Renderer::TerrainState::appendItems(Renderer& renderer, const std::vector
     static const std::string kEmptyPath;
     for (size_t batchIndex = 0; batchIndex < viewBatches.size(); ++batchIndex) {
         const Batch& batch = viewBatches[batchIndex];
-        const SceneObject& obj = objects[static_cast<size_t>(batch.objectIndex)];
+        const SceneObject& obj = objectAt(objects, batch.objectIndex);
         items.emplace_back();
         SceneRenderItem& item = items.back();
         item.obj = &obj;
@@ -766,16 +805,20 @@ Renderer::TerrainState::Surface Renderer::TerrainState::surface(const SceneObjec
 }
 
 void Renderer::TerrainState::release() {
+    releaseBillboards();
     for (auto& kv : entries) {
         Entry& e = kv.second;
         if (e.splatTexture) glDeleteTextures(1, &e.splatTexture);
-        if (e.albedoArray) glDeleteTextures(1, &e.albedoArray);
-        if (e.normalArray) glDeleteTextures(1, &e.normalArray);
         if (e.heightTexture) glDeleteTextures(1, &e.heightTexture);
         if (e.densityTexture) glDeleteTextures(1, &e.densityTexture);
         e.splatTexture = e.albedoArray = e.normalArray = 0;
         e.heightTexture = e.densityTexture = 0;
     }
+    for (auto& kv : sharedLayers) {
+        if (kv.second.albedo) glDeleteTextures(1, &kv.second.albedo);
+        if (kv.second.normal) glDeleteTextures(1, &kv.second.normal);
+    }
+    sharedLayers.clear();
     if (vegetationVao) glDeleteVertexArrays(1, &vegetationVao);
     vegetationVao = 0;
     entries.clear();

@@ -3594,7 +3594,11 @@ void Engine::renderViewport() {
         !selectedObj->hasPostFX &&
         (!HasUIComponent(*selectedObj) || selectedIsUiCanvas3D ||
          selectedIsSprite25D);
-    if (!sceneGizmoEligible && gizmoDragActive) {
+    // A selection change or a fresh press ends the previous gesture even if the
+    // viewport missed the release frame (hidden tab, popup, or focus change).
+    if (gizmoDragActive && (!sceneGizmoEligible || gizmoDragObjectId != selectedObj->id ||
+                            ImGui::IsMouseClicked(ImGuiMouseButton_Left))) {
+      gizmoDragObjectId = -1;
       gizmoDragActive = false;
       gizmoDragPivotShift = glm::vec3(0.0f);
       gizmoDragStartTransforms.clear();
@@ -7496,12 +7500,11 @@ void Engine::renderViewport() {
           }
         }
 
-        if (ImGuizmo::IsUsing()) {
-          if (!gizmoHistoryCaptured) {
-            recordState("gizmo");
-            gizmoHistoryCaptured = true;
-          }
+        // Don't spend a history slot on clicking a handle without moving it.
+        if (ImGuizmo::IsUsing() && (gizmoDragActive || modelMatrix != originalModel)) {
           if (!gizmoDragActive) {
+            recordState("gizmo");
+            gizmoDragObjectId = selectedObj->id;
             gizmoDragStartModel = originalModel;
             gizmoDragPivotShift = glm::vec3(0.0f);
             gizmoDragStartTransforms.clear();
@@ -7787,7 +7790,7 @@ void Engine::renderViewport() {
 
           projectManager.currentProject.hasUnsavedChanges = true;
         } else {
-          gizmoHistoryCaptured = false;
+          gizmoDragObjectId = -1;
           gizmoDragActive = false;
           gizmoDragPivotShift = glm::vec3(0.0f);
           gizmoDragStartTransforms.clear();
@@ -7795,7 +7798,7 @@ void Engine::renderViewport() {
         }
       }
     } else {
-      gizmoHistoryCaptured = false;
+      gizmoDragObjectId = -1;
       gizmoDragActive = false;
       gizmoDragPivotShift = glm::vec3(0.0f);
       gizmoDragStartTransforms.clear();
@@ -9758,7 +9761,7 @@ void Engine::renderViewport() {
     if (ImGui::BeginPopup("##mesh_object_context_menu")) {
       if (selectedObj) {
         if (ImGui::MenuItem("Delete Object")) {
-          setPrimarySelection(selectedObj->id);
+          resetSelection(selectedObj->id);
           deleteSelected();
           ImGui::CloseCurrentPopup();
         }
@@ -9772,7 +9775,7 @@ void Engine::renderViewport() {
           addConsoleMessage("Mesh object reset", ConsoleMessageType::Success);
         }
         if (ImGui::MenuItem("Duplicate Object")) {
-          setPrimarySelection(selectedObj->id);
+          resetSelection(selectedObj->id);
           duplicateSelected();
           ImGui::CloseCurrentPopup();
         }

@@ -67,6 +67,7 @@ public:
     // Re-reads every theme folder and manifest. Cheap (a directory listing and a few small text
     // files), so selecting a theme calls it to pick up hand edits to theme.ini.
     void refresh();
+    void refresh(const std::string& themesRoot);  // Relocatable hosts such as ModuHub.
 
     // Unknown ids resolve to the default theme, then to whichever theme was found first.
     void setActive(const std::string& id);

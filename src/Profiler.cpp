@@ -6,6 +6,10 @@
 #include <cstring>
 #include <new>
 #include <unordered_map>
+#include <thread>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #if !defined(_WIN32)
 #include <ctime>
 #endif
@@ -92,7 +96,53 @@ struct ProfileDumpState {
     uint64_t stateBindSum = 0;
     uint64_t allocSum = 0;
     size_t topCount = 12;
+    // Per-scope GPU totals (MODULARITY_PROFILE_GPU_SCOPES), summed over the frames resolved in
+    // this window; gpuScopeFrames counts those frames so the per-frame average is honest even
+    // though readback trails the CPU by a few frames.
+    std::unordered_map<std::string, std::pair<double, uint64_t>> gpuSampleTotals;
+    uint64_t gpuScopeFrames = 0;
 };
+
+bool envFlagEnabled(const char* name) {
+    const char* env = std::getenv(name);
+    return env && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
+}
+
+uint64_t currentRssBytes() {
+#if defined(__linux__)
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+        unsigned long long sizePages = 0, residentPages = 0;
+        const int read = std::fscanf(f, "%llu %llu", &sizePages, &residentPages);
+        std::fclose(f);
+        if (read == 2) return residentPages * 4096ull;
+    }
+#endif
+    return 0;
+}
+
+// Dedicated video memory in use, from GL_NVX_gpu_memory_info (NVIDIA) when the driver has it.
+// Returns 0 elsewhere (AMD/Intel/Mali/Adreno, GLES).
+uint64_t currentGpuMemoryUsedBytes() {
+#if !MODULARITY_OPENGL_ES
+    static int supported = -1;
+    if (supported < 0) {
+        supported = 0;
+        GLint count = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+        for (GLint i = 0; i < count; ++i) {
+            const char* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+            if (ext && std::strcmp(ext, "GL_NVX_gpu_memory_info") == 0) { supported = 1; break; }
+        }
+    }
+    if (supported == 1) {
+        GLint totalKb = 0, availableKb = 0;
+        glGetIntegerv(0x9048 /* GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX */, &totalKb);
+        glGetIntegerv(0x9049 /* GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX */, &availableKb);
+        if (totalKb > availableKb) return static_cast<uint64_t>(totalKb - availableKb) * 1024ull;
+    }
+#endif
+    return 0;
+}
 
 ProfileDumpState& profileDumpState() {
     static ProfileDumpState state = [] {
@@ -209,6 +259,26 @@ void accumulateProfileDump(const ProfilerFrameRecord& frame) {
                      sample.first.c_str(), sample.second);
     }
 
+    std::fprintf(stdout, "[ProfileMem] rss_mb=%.1f gpu_mem_mb=%.1f\n",
+                 static_cast<double>(currentRssBytes()) / (1024.0 * 1024.0),
+                 static_cast<double>(currentGpuMemoryUsedBytes()) / (1024.0 * 1024.0));
+    if (state.gpuScopeFrames > 0 && !state.gpuSampleTotals.empty()) {
+        std::vector<std::pair<std::string, std::pair<double, uint64_t>>> gpuSorted(
+            state.gpuSampleTotals.begin(), state.gpuSampleTotals.end());
+        std::sort(gpuSorted.begin(), gpuSorted.end(), [](const auto& a, const auto& b) {
+            return a.second.first > b.second.first;
+        });
+        const double gpuFrames = static_cast<double>(state.gpuScopeFrames);
+        const size_t gpuTop = std::min<size_t>(gpuSorted.size(), std::max<size_t>(state.topCount, 40));
+        for (size_t i = 0; i < gpuTop; ++i) {
+            if (gpuSorted[i].second.first / gpuFrames < 0.005) break;
+            std::fprintf(stdout, "[ProfileGpu] %-40s %8.3fms/frame  (%.1f calls/frame)\n",
+                         gpuSorted[i].first.c_str(),
+                         gpuSorted[i].second.first / gpuFrames,
+                         static_cast<double>(gpuSorted[i].second.second) / gpuFrames);
+        }
+    }
+
     std::vector<std::pair<std::string, std::pair<double, uint64_t>>> sorted(
         state.sampleTotals.begin(), state.sampleTotals.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
@@ -248,6 +318,8 @@ void accumulateProfileDump(const ProfilerFrameRecord& frame) {
     state.textureBindSum = 0;
     state.stateBindSum = 0;
     state.allocSum = 0;
+    state.gpuSampleTotals.clear();
+    state.gpuScopeFrames = 0;
     state.windowStart = now;
 }
 }
@@ -284,6 +356,20 @@ void Profiler::clearHistory() {
 
 void Profiler::beginFrame(uint64_t frameId) {
     resolvePendingGpuQueries();
+    if (gpuScopesEnabled()) {
+        if (!gpuScopeThreadKnown) {
+            gpuScopeThread = std::this_thread::get_id();
+            gpuScopeThreadKnown = true;
+        }
+        resolveGpuScopeFrames(false);
+        // A frame abandoned without endFrame leaves stamps whose end query may never have been
+        // written; recycle them rather than reading them.
+        for (const GpuScopeStamp& stamp : currentGpuStamps) {
+            releaseTimestampQuery(stamp.begin);
+            releaseTimestampQuery(stamp.end);
+        }
+        currentGpuStamps.clear();
+    }
 
     frameActive = recording;
     currentFrame = {};
@@ -363,6 +449,20 @@ void Profiler::endFrame() {
         }
     }
 
+    if (!currentGpuStamps.empty()) {
+        GpuScopeFrame pending;
+        if (!spareGpuScopeFrames.empty()) {
+            pending = std::move(spareGpuScopeFrames.back());
+            spareGpuScopeFrames.pop_back();
+        }
+        pending.frameId = currentFrame.frameId;
+        pending.stamps.swap(currentGpuStamps);
+        currentGpuStamps.clear();
+        pendingGpuScopeFrames.push_back(std::move(pending));
+        // Never let readback fall far behind: past 6 frames in flight, wait for the oldest.
+        if (pendingGpuScopeFrames.size() > 6) resolveGpuScopeFrames(true);
+    }
+
     accumulateProfileDump(currentFrame);
 
     historyFrames[historyWriteIndex] = std::move(currentFrame);
@@ -391,7 +491,25 @@ bool Profiler::beginSample(std::string_view name, ProfilerSampleCategory categor
         0,
         false
     });
-    sampleStack.push_back({ sampleIndex, ProfilerClock::now(), threadAllocationCount() });
+    int gpuStampIndex = -1;
+    if (gpuScopesEnabled() && currentGpuStamps.size() < 1024 &&
+        (!gpuScopeThreadKnown || gpuScopeThread == std::this_thread::get_id())) {
+#if !MODULARITY_OPENGL_ES
+        GpuScopeStamp stamp;
+        stamp.begin = acquireTimestampQuery();
+        stamp.end = acquireTimestampQuery();
+        stamp.sampleIndex = sampleIndex;
+        if (stamp.begin != 0 && stamp.end != 0) {
+            glQueryCounter(stamp.begin, GL_TIMESTAMP);
+            gpuStampIndex = static_cast<int>(currentGpuStamps.size());
+            currentGpuStamps.push_back(stamp);
+        } else {
+            releaseTimestampQuery(stamp.begin);
+            releaseTimestampQuery(stamp.end);
+        }
+#endif
+    }
+    sampleStack.push_back({ sampleIndex, ProfilerClock::now(), threadAllocationCount(), gpuStampIndex });
     return true;
 }
 
@@ -407,6 +525,11 @@ void Profiler::endSample() {
         std::chrono::duration<double, std::milli>(now - active.startTime).count();
     currentFrame.samples[active.sampleIndex].allocCount =
         threadAllocationCount() - active.startAllocCount;
+#if !MODULARITY_OPENGL_ES
+    if (active.gpuStampIndex >= 0 && active.gpuStampIndex < static_cast<int>(currentGpuStamps.size())) {
+        glQueryCounter(currentGpuStamps[static_cast<size_t>(active.gpuStampIndex)].end, GL_TIMESTAMP);
+    }
+#endif
 }
 
 void Profiler::addSyntheticSample(std::string_view name,
@@ -672,4 +795,72 @@ void Profiler::attachGpuTimeToFrame(uint64_t frameId, double gpuMs, bool partial
             break;
         }
     }
+}
+
+bool Profiler::gpuScopesEnabled() const {
+#if MODULARITY_OPENGL_ES
+    return false;
+#else
+    static const bool enabled = envFlagEnabled("MODULARITY_PROFILE_GPU_SCOPES");
+    return enabled && supportsOpenGlGpuTimers();
+#endif
+}
+
+void Profiler::resolveGpuScopeFrames(bool force) {
+#if !MODULARITY_OPENGL_ES
+    ProfileDumpState& state = profileDumpState();
+    while (!pendingGpuScopeFrames.empty()) {
+        GpuScopeFrame& pending = pendingGpuScopeFrames.front();
+        if (!pending.stamps.empty() && !force) {
+            GLuint available = GL_FALSE;
+            glGetQueryObjectuiv(pending.stamps.back().end, GL_QUERY_RESULT_AVAILABLE, &available);
+            if (available == GL_FALSE) break;
+        }
+        force = false;  // only the oldest frame may be waited on
+        ProfilerFrameRecord* frame = findFrameMutable(pending.frameId);
+        bool countedFrame = false;
+        for (const GpuScopeStamp& stamp : pending.stamps) {
+            GLuint64 beginNs = 0;
+            GLuint64 endNs = 0;
+            glGetQueryObjectui64v(stamp.begin, GL_QUERY_RESULT, &beginNs);
+            glGetQueryObjectui64v(stamp.end, GL_QUERY_RESULT, &endNs);
+            releaseTimestampQuery(stamp.begin);
+            releaseTimestampQuery(stamp.end);
+            if (!frame || stamp.sampleIndex < 0 ||
+                stamp.sampleIndex >= static_cast<int>(frame->samples.size()) || endNs < beginNs) {
+                continue;
+            }
+            const double ms = static_cast<double>(endNs - beginNs) / 1000000.0;
+            ProfilerSampleRecord& sample = frame->samples[static_cast<size_t>(stamp.sampleIndex)];
+            sample.gpuMs = ms;
+            if (state.enabled) {
+                auto& total = state.gpuSampleTotals[sample.name];
+                total.first += ms;
+                total.second += 1;
+                countedFrame = true;
+            }
+        }
+        if (countedFrame) state.gpuScopeFrames += 1;
+        pending.stamps.clear();
+        spareGpuScopeFrames.push_back(std::move(pending));
+        pendingGpuScopeFrames.pop_front();
+    }
+#else
+    (void)force;
+#endif
+}
+
+GLuint Profiler::acquireTimestampQuery() {
+    if (!timestampQueryPool.empty()) {
+        GLuint query = timestampQueryPool.back();
+        timestampQueryPool.pop_back();
+        return query;
+    }
+    GLuint query = 0;
+    glGenQueries(1, &query);
+    return query;
+}
+
+void Profiler::releaseTimestampQuery(GLuint query) {
+    if (query != 0) timestampQueryPool.push_back(query);
 }

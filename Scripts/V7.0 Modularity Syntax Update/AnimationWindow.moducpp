@@ -1,0 +1,221 @@
+add ModuCPP;
+#include <algorithm>
+#include <cmath>
+
+public class AnimationWindow : ModuNode {
+    void RenderEditorWindow() {
+        ImGui::TextUnformatted("Simple Animation");
+        ImGui::Separator();
+
+        SceneObject* selected = ctx.object;
+        SceneObject* target = ResolveTarget(ctx);
+        ImGui::TextDisabled("Select a GameObject to animate:");
+        ImGui::BeginDisabled();
+        ImGui::InputText("##TargetName", targetName, sizeof(targetName));
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Use Selected") && selected) {
+            targetId = selected->id;
+            std::snprintf(targetName, sizeof(targetName), "%s", selected->name.c_str());
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) {
+            targetId = -1;
+            targetName[0] = '\0';
+            target = nullptr;
+        }
+        ImGui::Spacing();
+
+        DrawDrawer(target);
+        const float tabWidth = Math.Max(72, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6);
+        DrawDrawerTab("Pose Mode##AnimDrawerTab", DrawerTab::Pose, tabWidth);
+        ImGui::SameLine();
+        DrawDrawerTab("Config Mode##AnimDrawerTab", DrawerTab::Config, tabWidth);
+        ImGui::PopStyleVar();
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::TextDisabled("Transport");
+        if (ImGui::Button(isPlaying ? "Pause" : "Play")) isPlaying = !isPlaying;
+        ImGui::SameLine();
+        if (ImGui::Button("Stop")) {
+            isPlaying = false;
+            currentTime = 0;
+        }
+        if (target) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("Target: %s", target->name.c_str());
+        } else ImGui::TextDisabled("No target selected.");
+
+        if (isPlaying && clipLength > 0) {
+            currentTime += ImGui::GetIO().DeltaTime * playSpeed;
+            if (currentTime > clipLength) {
+                isPlaying = loop;
+                currentTime = loop ? std::fmod(currentTime, clipLength) : clipLength;
+            }
+        }
+        if (target && (isPlaying || applyOnScrub)) ApplyPoseAtTime(ctx, currentTime);
+    }
+
+    void ExitRenderEditorWindow() {}
+}
+
+// Shared by every object the window is opened for, so it lives outside the class.
+namespace {
+struct Keyframe {
+    float time = 0;
+    Vec3 position = Vec3(0), rotation = Vec3(0), scale = Vec3(1);
+};
+enum class DrawerTab { Pose, Config };
+
+int targetId = -1, selectedKey = -1;
+char targetName[128] = "";
+std::vector<Keyframe> keyframes;
+float clipLength = 2, currentTime = 0, playSpeed = 1;
+bool isPlaying = false, loop = true, applyOnScrub = true;
+DrawerTab drawerTab = DrawerTab::Pose;
+bool drawerCollapsed = false;
+float drawerOpenAmount = 1;
+
+SceneObject* ResolveTarget(ScriptContext& ctx) {
+    if (targetId >= 0) {
+        if (SceneObject* found = ctx.FindObjectById(targetId)) return found;
+    }
+    SceneObject* found = targetName[0] ? ctx.FindObjectByName(targetName) : nullptr;
+    if (found) targetId = found->id;
+    return found;
+}
+
+void CaptureKeyframe(const SceneObject& obj, float time) {
+    const float clamped = std::clamp(time, 0.0f, clipLength);
+    const Keyframe key{clamped, obj.position, obj.rotation, obj.scale};
+    for (Keyframe& existing : keyframes) {
+        if (std::abs(existing.time - clamped) < 0.0001f) {
+            const float keptTime = existing.time;
+            existing = key;
+            existing.time = keptTime;
+            return;
+        }
+    }
+    keyframes.push_back(key);
+    std::sort(keyframes.begin(), keyframes.end(), [](const Keyframe& a, const Keyframe& b) { return a.time < b.time; });
+}
+
+void DeleteKeyframe(int index) {
+    if (index < 0 || index >= (int)keyframes.size()) return;
+    keyframes.erase(keyframes.begin() + index);
+    if (selectedKey == index) selectedKey = -1;
+    if (selectedKey > index) selectedKey--;
+}
+
+void ApplyPoseAtTime(ScriptContext& ctx, float time) {
+    if (keyframes.empty()) return;
+    size_t next = 0;
+    while (next < keyframes.size() && keyframes[next].time <= time) ++next;
+    // Before the first or after the last key both ends are that key.
+    const Keyframe& a = keyframes[next > 0 ? next - 1 : 0];
+    const Keyframe& b = keyframes[std::min(next, keyframes.size() - 1)];
+    const float span = b.time - a.time;
+    const float t = span > 0 ? (time - a.time) / span : 0;
+    ctx.SetPosition(a.position + (b.position - a.position) * t);
+    ctx.SetRotation(a.rotation + (b.rotation - a.rotation) * t);
+    ctx.SetScale(a.scale + (b.scale - a.scale) * t);
+}
+
+void DrawTimeline() {
+    const ImVec2 size(ImGui::GetContentRegionAvail().x, 70), start = ImGui::GetCursorScreenPos();
+    const ImVec2 end(start.x + size.x, start.y + size.y);
+    auto xAt = [&](float time) { return start.x + (clipLength > 0 ? (time / clipLength) * size.x : 0); };
+    ImGui::InvisibleButton("Timeline", size);
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(start, end, ImGui::GetColorU32(ImGuiCol_FrameBg), 6);
+    draw->AddRect(start, end, ImGui::GetColorU32(ImGuiCol_Border), 6);
+    const float playheadX = xAt(std::clamp(currentTime, 0.0f, clipLength));
+    draw->AddLine(ImVec2(playheadX, start.y), ImVec2(playheadX, end.y), ImGui::GetColorU32(ImGuiCol_CheckMark), 2);
+
+    for (int i = 0; i < (int)keyframes.size(); ++i) {
+        const ImVec2 center(xAt(keyframes[i].time), start.y + size.y * 0.5f);
+        draw->AddCircleFilled(center, selectedKey == i ? 6 : 4.5f, ImGui::GetColorU32(ImGuiCol_SliderGrab));
+        if (ImGui::IsMouseHoveringRect(ImVec2(center.x - 7, center.y - 7), ImVec2(center.x + 7, center.y + 7)) &&
+            ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            selectedKey = i;
+            currentTime = keyframes[i].time;
+        }
+    }
+    if (ImGui::IsItemActive() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        currentTime = std::clamp((ImGui::GetIO().MousePos.x - start.x) / size.x * clipLength, 0.0f, clipLength);
+    }
+}
+
+void VectorCell(const Vec3& value) {
+    ImGui::TableNextColumn();
+    ImGui::Text("%.2f, %.2f, %.2f", value.x, value.y, value.z);
+}
+
+void DrawKeyframeTable() {
+    if (keyframes.empty()) return ImGui::TextDisabled("No keyframes yet.");
+    if (!ImGui::BeginTable("KeyframeTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) return;
+    for (const char* column : {"Time", "Position", "Rotation", "Scale"}) ImGui::TableSetupColumn(column);
+    ImGui::TableHeadersRow();
+    for (int i = 0; i < (int)keyframes.size(); ++i) {
+        const Keyframe& key = keyframes[i];
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        if (ImGui::Selectable(std::to_string(key.time).c_str(), selectedKey == i, ImGuiSelectableFlags_SpanAllColumns)) {
+            selectedKey = i;
+            currentTime = key.time;
+        }
+        VectorCell(key.position);
+        VectorCell(key.rotation);
+        VectorCell(key.scale);
+    }
+    ImGui::EndTable();
+}
+
+// The collapsible area above the tabs: the pose editor or the playback settings.
+void DrawDrawer(SceneObject* target) {
+    const float goal = drawerCollapsed ? 0 : 1;
+    drawerOpenAmount += (goal - drawerOpenAmount) * (1 - std::exp(-12 * ImGui::GetIO().DeltaTime));
+    if (std::abs(drawerOpenAmount - goal) < 0.001f) drawerOpenAmount = goal;
+    drawerOpenAmount = std::clamp(drawerOpenAmount, 0.0f, 1.0f);
+
+    const float tabRowHeight = ImGui::GetFrameHeightWithSpacing() + 4;
+    const float transportReserve = ImGui::GetFrameHeightWithSpacing() * 2.2f + 24;
+    const float height = std::max(0.0f, ImGui::GetContentRegionAvail().y - tabRowHeight - transportReserve) * drawerOpenAmount;
+    if (height <= 0.5f) return;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, drawerOpenAmount);
+    ImGui::BeginChild("AnimModeDrawerContent", ImVec2(0, height), false);
+    ImGui::TextDisabled(drawerTab == DrawerTab::Pose ? "Pose Editor" : "Playback");
+    ImGui::Separator();
+    if (drawerTab == DrawerTab::Pose) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6);
+        if (ImGui::Button("Key") && target) CaptureKeyframe(*target, currentTime);
+        ImGui::SameLine();
+        if (ImGui::Button("Delete")) DeleteKeyframe(selectedKey);
+        ImGui::PopStyleVar();
+        ImGui::Spacing();
+        DrawTimeline();
+        ImGui::SliderFloat("Time", &currentTime, 0, clipLength, "%.2fs");
+        ImGui::Spacing();
+        DrawKeyframeTable();
+    } else {
+        ImGui::Checkbox("Loop", &loop);
+        ImGui::Checkbox("Apply On Scrub", &applyOnScrub);
+        ImGui::SliderFloat("Length", &clipLength, 0.1f, 20, "%.2fs");
+        ImGui::SliderFloat("Speed", &playSpeed, 0.1f, 4, "%.2fx");
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
+// Opens the drawer on this tab; double-clicking the open tab collapses it.
+void DrawDrawerTab(const char* label, DrawerTab tab, float width) {
+    if (!ImGui::Selectable(label, drawerTab == tab, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(width, 0))) return;
+    const bool wasOpenHere = !drawerCollapsed && drawerTab == tab;
+    drawerCollapsed = wasOpenHere && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+    drawerTab = tab;
+}
+} // namespace

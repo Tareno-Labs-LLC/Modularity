@@ -41,6 +41,7 @@ public:
                           float farPlane);
     void setSkyboxTimeOfDay(float timeOfDay);
     void setSkyboxSettings(const SkyboxSettings& settings);
+    void releaseProjectResources();
     void clearViewportSceneData();
     void clearGameSceneData();
     ImTextureID getViewportSceneTextureID() const;

@@ -5,3 +5,4 @@ set -e  # Exit on any error
 cd build || { echo "Cannot cd to build/"; exit 1; }
 ./main || { echo "main failed"; exit 1; }
 cd .. || echo "Warning: failed to return to parent dir"
+# Uh, do I even need this script anymore? I barely use it LMFAO.

@@ -1,0 +1,28 @@
+// <!> CONCEPT, NEEDS IMPLEMENTATION AND CHANGES TO WORK IN MODULARITY! <!>
+// <Intended Version to Implement: V7.0-B3/V7.0-R1>
+// ---- Concept Notes ----
+// 1. After(seconds) schedules a one-shot action when the node begins.
+//    No manual timer or TickUpdate() is needed for delayed object changes.
+//    The interval is sampled after Begin(). It does not restart every frame.
+//
+// 2. 'each collection.Method(args);' applies the method to every valid item
+//    in the collection. It does not call Method on the array itself.
+//    Empty collections are no-ops; unassigned/destroyed references are skipped.
+//
+// 3. Multiple actions use a regular block, not '&&'. Keep && as logical AND
+//    with short-circuit evaluation. The 'to' keyword can also take a block.
+//
+// 4. SceneObj[] is an Inspector list of scene references. No [ObjectRef]
+//    is needed with automatic reference inference; array inference follows
+//    the element type. If an object is in both lists, the last action wins.
+
+add ModuCPP;
+public class AutoEnableAndDisableListsOfObjectsAfterAmountOfTime : ModuNode {
+    public SceneObj[] enable;
+    public SceneObj[] disable;
+    public float interval = 1.0f;
+    After(interval) {
+        each enable.state(true);
+        each disable.state(false);
+    }
+}

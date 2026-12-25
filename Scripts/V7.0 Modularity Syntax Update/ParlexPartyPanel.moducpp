@@ -1,0 +1,98 @@
+add ModuCPP;
+add ModuNetwork;
+add Parlex;
+
+// ParlexPartyPanel - friends list + parties on simple UI objects.
+//
+//   Friends Text        - one line per friend: name, online / room
+//   Requests Text       - waiting friend requests (accept the first with Accept Friend)
+//   Player Id Field     - a player id to invite, add as a friend, or join
+//   Add Friend / Accept Friend / Join Friend buttons
+//   Create Party / Invite / Leave Party buttons
+//   Accept Invite / Decline Invite buttons - the oldest waiting party invite
+//   Party Text          - members, leader and the party's room
+//   Status Text         - progress and errors
+//
+// Parties start from anywhere, a lobby included: the leader's room becomes the party
+// room as soon as they join one through ParlexParty.JoinRoom (or ParlexParty.TrackRoom
+// for rooms your own lobby joins), and members follow it when Auto Follow is on in
+// ParlexManager. Needs ParlexManager in the scene.
+public class ParlexPartyPanel : ModuNode {
+    [Header("Friends")]
+    public SceneObj friendsText, requestsText, playerIdField, addFriendButton, acceptFriendButton, joinFriendButton;
+
+    [Header("Party")]
+    public SceneObj partyText, createPartyButton, inviteButton, leavePartyButton, acceptInviteButton, declineInviteButton, statusText;
+
+    private bool friendsDirty = true;
+    private int partyRevision = -1;
+
+    void Begin() ParlexFriends.OnChanged(MarkFriendsDirty);
+    void MarkFriendsDirty() friendsDirty = true;
+
+    void TickUpdate() {
+        if (!Parlex.LoggedIn()) return;
+        if (friendsDirty) { friendsDirty = false; DrawFriends(); }
+        if ((int)ParlexParty.Revision() != partyRevision) { partyRevision = (int)ParlexParty.Revision(); DrawParty(); }
+
+        string target = playerIdField != null ? playerIdField->ui.inputText : "";
+        if (Pressed(addFriendButton) && !target.IsEmpty()) {
+            ParlexFriends.Request(target, "");
+            SetLabel(statusText, "Friend request sent.");
+        } else if (Pressed(acceptFriendButton)) {
+            auto incoming = ParlexFriends.Incoming();
+            if (incoming.size() > 0) { ParlexFriends.Accept(incoming[0].first); SetLabel(statusText, "Accepted " + Shown(incoming[0].second)); }
+        } else if (Pressed(joinFriendButton) && !target.IsEmpty()) {
+            SetLabel(statusText, "Joining...");
+            ParlexFriends.Join(target, (const ParlexResult& r) => { Done(r, "Joined your friend."); });
+        } else if (Pressed(createPartyButton)) {
+            ParlexParty.Create((const ParlexResult& r) => { Done(r, "Party made. Invite your friends."); });
+        } else if (Pressed(inviteButton) && !target.IsEmpty()) {
+            ParlexParty.Invite(target, (const ParlexResult& r) => { Done(r, "Invite sent."); });
+        } else if (Pressed(leavePartyButton)) {
+            ParlexParty.Leave((const ParlexResult& r) => { Done(r, "Left the party."); });
+        } else if (Pressed(acceptInviteButton) || Pressed(declineInviteButton)) {
+            auto invites = ParlexParty.Invites();
+            if (invites.size() == 0) return;
+            if (Pressed(acceptInviteButton)) ParlexParty.Accept(invites[0].first, (const ParlexResult& r) => { Done(r, "Joined the party."); });
+            else ParlexParty.Decline(invites[0].first);
+        }
+    }
+
+    void Done(const ParlexResult& r, string ok) {
+        SetLabel(statusText, r.Ok ? ok : r.Error);
+        if (r.Ok) ParlexFriends.Refresh();
+    }
+
+    void DrawFriends() {
+        string lines, requests;
+        for (const auto& f : ParlexFriends.Friends()) {
+            string room = ParlexFriends.RoomOf(f.first);
+            string line = Shown(f.second);
+            if (!ParlexFriends.IsOnline(f.first)) line += "  - offline";
+            else if (room.IsEmpty()) line += "  - online";
+            else line += "  - in " + room + (ParlexFriends.IsJoinable(f.first) ? " (joinable)" : "");
+            lines += (lines.IsEmpty() ? "" : "\n") + line;
+        }
+        for (const auto& q : ParlexFriends.Incoming()) requests += (requests.IsEmpty() ? "" : "\n") + Shown(q.second) + " wants to be friends";
+        SetLabel(friendsText, lines.IsEmpty() ? "No friends yet." : lines);
+        SetLabel(requestsText, requests);
+    }
+
+    void DrawParty() {
+        if (!ParlexParty.InParty()) {
+            auto invites = ParlexParty.Invites();
+            SetLabel(partyText, invites.size() > 0 ? Shown(invites[0].second) + " invited you to a party." : "Not in a party.");
+            return;
+        }
+        string lines = "Party";
+        if (ParlexParty.IsLeader()) lines += " (you lead)";
+        if (!ParlexParty.Room().IsEmpty()) lines += " - room " + ParlexParty.Room();
+        for (const auto& m : ParlexParty.Members()) lines += "\n" + Shown(m.Name) + (m.Leader ? " *" : "") + (m.Online ? "" : " (offline)");
+        SetLabel(partyText, lines);
+    }
+
+    string Shown(string name) return name.IsEmpty() ? "Player" : name;
+    bool Pressed(SceneObj button) return button && button->ui.buttonPressed;
+    void SetLabel(SceneObj label, string text) if (label && label->ui.label != text) label->ui.label = text;
+}

@@ -1,0 +1,20 @@
+add ModuCPP;
+public class Spinny : ModuNode {
+    [Header("Spin")]
+    public bool spin = true;
+    [Slider(0, 720)] public float spinSpeed = 90;
+    [Header("Bob")]
+    public bool bob = true;
+    [Slider(0, 2)]    public float bobAmount = 0.25f;
+    [Slider(0.1f, 10)] public float bobSpeed = 2;
+    private float phase, baseY;
+    void Begin() {
+        baseY = obj.Transform.position.y;
+        AddLog("Spinny online, compiled down to C.", Type.Success);
+    }
+    void TickUpdate() {
+        phase += dt;
+        if (spin) obj.Transform.rotation.y += spinSpeed * dt;
+        if (bob) obj.Transform.position.y = baseY + Math.Sin(phase * bobSpeed * 6.2831853f) * bobAmount;
+    }
+}

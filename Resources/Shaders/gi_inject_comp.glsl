@@ -115,6 +115,46 @@ float shadowMapVisibility(GiLight l, vec3 worldPos, float voxelSize)
     return (dist - max(bias, voxelSize * 0.5) > sampleShadowCube(mapIndex, toPos) * far) ? 0.0 : 1.0;
 }
 
+#ifdef MODU_BAKE_DETAIL
+// Detail bake (RenderGIBake.cpp): this volume is a small high-resolution tile inside a finished
+// coarser one. A ray that leaves the tile carries on through the coarse volume.
+uniform usampler3D outerAlbedo;         // unit 17
+uniform usampler3D outerCoarse;         // unit 18
+uniform vec3 outerMin;
+uniform float outerExtent;
+uniform int outerResolution;
+
+float outerVisibility(vec3 tilePos, vec3 dir, float tileDist)
+{
+    float tileVoxel = volumeExtent / float(volumeResolution);
+    float outerVoxel = outerExtent / float(outerResolution);
+    vec3 start = (volumeMin + tilePos * tileVoxel - outerMin) / outerVoxel;
+    float maxDist = tileDist * tileVoxel / outerVoxel;
+    vec3 safeDir = vec3(abs(dir.x) < 1e-6 ? 1e-6 : dir.x,
+                        abs(dir.y) < 1e-6 ? 1e-6 : dir.y,
+                        abs(dir.z) < 1e-6 ? 1e-6 : dir.z);
+    vec3 invDir = 1.0 / safeDir;
+    vec3 stepSide = step(vec3(0.0), safeDir);
+    float t = 1.0;
+    for (int s = 0; s < 768; ++s) {
+        if (t >= maxDist) break;
+        vec3 pos = start + dir * t;
+        ivec3 c = ivec3(floor(pos));
+        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(outerResolution)))) break;
+        ivec3 cell = c >> 2;
+        if (texelFetch(outerCoarse, cell, 0).r == 0u) {
+            vec3 exitPlane = vec3(cell * 4) + stepSide * 4.0;
+            vec3 tAxis = (exitPlane - pos) * invDir;
+            t += max(min(tAxis.x, min(tAxis.y, tAxis.z)), 0.0) + 0.01;
+            continue;
+        }
+        if (texelFetch(outerAlbedo, c, 0).r != 0u) return 0.0;
+        t += 0.5;
+    }
+    return 1.0;
+}
+#endif
+
 // Marches the occupancy grid from a voxel toward the light, in voxel units.
 // Empty coarse cells are crossed in one step (to their exit along the ray);
 // inside occupied cells it takes half-voxel steps, because the conservative
@@ -133,7 +173,13 @@ float voxelVisibility(vec3 start, vec3 dir, float maxDist)
         if (s >= steps || t >= maxDist) break;
         vec3 pos = start + dir * t;
         ivec3 c = ivec3(floor(pos));
-        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(volumeResolution)))) break;
+        if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(volumeResolution)))) {
+#ifdef MODU_BAKE_DETAIL
+            return outerVisibility(pos, dir, maxDist - t);
+#else
+            break;
+#endif
+        }
         ivec3 cell = c >> 2;
         if (imageLoad(coarseOccupancy, cell).r == 0u) {
             vec3 exitPlane = vec3(cell * 4) + stepSide * 4.0;

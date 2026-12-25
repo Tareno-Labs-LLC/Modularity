@@ -58,6 +58,7 @@
 #include <thread>
 #include <cstdint>
 #include "RigSetupTransfer.h"
+#include "World/WorldStreamer.h"
 
 void window_size_callback(GLFWwindow* window, int width, int height);
 fs::path resolveScriptsConfigPath(const Project& project);
@@ -160,7 +161,7 @@ private:
     glm::vec3 viewportFocusTargetFront = glm::vec3(0.0f, 0.0f, -1.0f);
     int viewportWidth = 800;
     int viewportHeight = 600;
-    bool gizmoHistoryCaptured = false;
+    int gizmoDragObjectId = -1;
     // Terrain sculpt / paint tool (EditorWindows/TerrainEditorTools.cpp). Live while a Terrain object
     // is selected and terrainBrushEnabled is on; the Inspector's Terrain section edits the settings.
     // Declared in every build because InspectorWindow.cpp / ViewportWindows.cpp compile into the player
@@ -248,11 +249,13 @@ private:
         std::vector<AssemblageCellDelta> cells;
     };
     struct SceneSnapshot {
-        enum class Kind { Scene = 0, AssemblageCells = 1 };
+        enum class Kind { Scene = 0, AssemblageCells = 1, Selection = 2 };
         Kind kind = Kind::Scene;
         AssemblageEditRecord assemblageEdit;
         std::vector<SceneObject> objects;
         std::vector<int> selectedIds;
+        int primaryId = -1;
+        int rangeAnchorId = -1;
         int nextId = 0;
         bool meshEditMode = false;
         bool meshEditLoaded = false;
@@ -274,8 +277,12 @@ private:
         bool hadUnsavedChanges = false;
         bool valid = false;
     };
-    std::vector<SceneSnapshot> undoStack;
-    std::vector<SceneSnapshot> redoStack;
+    std::vector<SceneSnapshot> sceneHistory;
+    size_t historyIndex = 0; // Number of applied edits, also the next redo slot.
+    bool canUndo() const { return historyIndex > 0; }
+    bool canRedo() const { return historyIndex < sceneHistory.size(); }
+    void clearSceneHistory() { sceneHistory.clear(); historyIndex = 0; }
+    void stepSceneHistory(bool forward);
     PlayModeSnapshot playModeSnapshot;
 
     std::vector<SceneObject> sceneObjects;
@@ -781,6 +788,7 @@ private:
     int previewCameraId = -1;
     bool gameViewCursorLocked = false;
     bool gameViewportFocused = false;
+    double gameViewNextRefreshTime = 0.0;    // edit mode only: when the Game view renders again
     GLFWwindow* sceneViewportCursorWindow = nullptr;
     GLFWwindow* cursorCaptureWindow = nullptr;
     glm::dvec2 cursorCapturePosition{0.0};
@@ -807,6 +815,9 @@ private:
     // Play enter/exit restarts every Particle System (main loop, just before the scripts run).
     bool particlesLastPlaying = false;
     bool scriptServicesLastRunning = false;
+    // Left-over time (seconds) not yet consumed by a fixed script tick. Cleared whenever the
+    // scripts start or stop running. See ProjectPlayerSettings::scriptTickRate.
+    double scriptTickAccumulator = 0.0;
     bool showGameProfiler = true;
     bool revealDebugSectionsAndMenus = false;
     bool uiCanvasPreviewEnabled = true;
@@ -1343,6 +1354,7 @@ private:
         fs::path outputDir;
         std::string executableName;
         fs::path archivePath;
+        std::vector<std::pair<fs::path, fs::path>> compiledScripts; // (source, binary) built by the export
     };
     struct ExportJobState {
         bool active = false;
@@ -1364,6 +1376,12 @@ private:
     bool showExportDialog = false;
     bool exportRunAfter = false;
     char exportOutputPath[512] = "";
+    // A script's project-local headers, from the .d file the compiler wrote for it.
+    // Re-read only when that file changes.
+    struct ScriptDependencyCacheEntry {
+        fs::file_time_type depFileTime{};
+        std::vector<fs::path> projectHeaders;
+    };
     struct ScriptCompileJobResult {
         bool success = false;
         bool isManaged = false;
@@ -1394,6 +1412,10 @@ private:
     };
     std::atomic<bool> compileInProgress = false;
     std::vector<std::future<ScriptCompileJobResult>> compileWorkers;
+    // Background warm-up of the project's script toolchain (transpiler tables, shared PCH),
+    // started once per scripts config. scriptBuildPrewarmKey names the config it ran for.
+    std::future<void> scriptBuildPrewarmJob;
+    std::string scriptBuildPrewarmKey;
     std::mutex compileMutex;
     std::deque<ScriptCompileQueueItem> compileRequestQueue;
     std::unordered_set<std::string> compileRequestKeys;
@@ -1407,6 +1429,7 @@ private:
     std::unordered_map<std::string, fs::file_time_type> scriptAutoCompileCheckedSourceTime;
     std::unordered_map<std::string, fs::file_time_type> inspectorStaleRecompileAttempted;
     std::unordered_map<std::string, fs::path> scriptAutoCompileBinaryCache;
+    std::unordered_map<std::string, ScriptDependencyCacheEntry> scriptAutoCompileDependencyCache;
     std::unordered_set<std::string> scriptAutoCompileDiscoveredSources;
     struct ScriptBinaryResolveCacheEntry {
         fs::file_time_type sourceWriteTime{};
@@ -1497,6 +1520,7 @@ private:
         std::unordered_set<std::string> discoveredSources;
         std::unordered_map<std::string, fs::file_time_type> checkedSourceTime;
         std::unordered_map<std::string, fs::path> binaryCache;
+        std::unordered_map<std::string, ScriptDependencyCacheEntry> dependencyCache;
         std::unordered_map<std::string, fs::file_time_type> lastAutoCompileTime;
         ScriptToolchainStamp toolchainStamp;
         std::unordered_map<std::string, ScriptHistoryEntry> historyEntries;
@@ -1516,6 +1540,7 @@ private:
         std::unordered_set<std::string> discoveredSources;
         std::unordered_map<std::string, fs::file_time_type> checkedSourceTime;
         std::unordered_map<std::string, fs::path> binaryCache;
+        std::unordered_map<std::string, ScriptDependencyCacheEntry> dependencyCache;
         std::unordered_set<std::string> knownSources;
         struct OutdatedSource {
             fs::path path;
@@ -1554,6 +1579,15 @@ private:
         std::string error;
         std::string path;
     };
+    // ModuHub hand-off: when started by the Hub (MODUHUB_STATUS_FILE set) the engine reports
+    // its boot progress through that file, so the Hub can keep its loading screen up until
+    // the editor is actually showing something. See updateModuHubStatus().
+    void updateModuHubStatus();
+    std::string moduHubLastStatus_;
+    double moduHubLastStatusWrite_ = 0.0;
+    double moduHubNextHubCheck_ = 0.0;
+    bool moduHubFocusDone_ = false;
+    int moduHubReadyFrames_ = 0;   // presented frames since loading finished (see updateModuHubStatus)
     bool projectLoadInProgress = false;
     double projectLoadStartTime = 0.0;
     std::chrono::steady_clock::time_point projectLoadTraceOrigin{};
@@ -1569,6 +1603,7 @@ private:
     std::vector<SceneObject> sceneLoadObjects;
     std::vector<size_t> sceneLoadAssetIndices;
     size_t sceneLoadAssetsDone = 0;
+    int bakePreloadFrames = 0;      // frames until unused preloaded bakes are dropped
     int sceneLoadNextId = 0;
     int sceneLoadVersion = 9;
     SceneSerializer::Metadata sceneLoadMetadata;
@@ -1679,6 +1714,9 @@ private:
     glm::vec3 getSelectionCenterWorld(bool worldSpace) const;
     void setPrimarySelection(int id, bool additive = false);
     void clearSelection();
+    void commitSelection(std::vector<int> ids, int primary, int anchor);
+    // Scene loading and commands that already own an undo step.
+    void resetSelection(int id = -1);
     static void DecomposeMatrix(const glm::mat4& matrix, glm::vec3& pos, glm::vec3& rot, glm::vec3& scale,
                                 const glm::vec3* referenceScale = nullptr,
                                 const glm::vec3* referenceRotationDeg = nullptr);
@@ -1828,16 +1866,32 @@ private:
     // FileCategory - a script slot takes .moducpp sources or a prebuilt .dll, for instance.
     // Directories and missing files are rejected before it is consulted.
     using ReferenceSlotFilter = std::function<bool(const fs::path&)>;
+    // A second payload type a slot also takes (a ModuOBJ slot accepts both a SceneOBJ from the
+    // Hierarchy and a packaged .moduobj file). `accepts` drives the drop highlight; `apply` runs
+    // on drop.
+    struct ReferenceSlotExtraDrop {
+        const char* payloadType = nullptr;
+        std::function<bool(const ImGuiPayload&)> accepts;
+        std::function<void(const ImGuiPayload&)> apply;
+    };
     bool drawAssetReferenceSlot(const char* id, const char* label, const std::string& currentPath,
                                 FileCategory expectedCategory, const char* typeName,
                                 fs::path& outAssigned,
-                                const ReferenceSlotFilter& customFilter = {});
+                                const ReferenceSlotFilter& customFilter = {},
+                                const char* iconPathOverride = nullptr,
+                                const ReferenceSlotExtraDrop* extraDrop = nullptr);
     // Same slot, writing straight into `path` for the common case.
     bool drawAssetReferenceSlot(const char* id, const char* label, std::string& path,
                                 FileCategory expectedCategory, const char* typeName);
     // SceneOBJ reference. `disallowId` keeps an object out of its own slot.
+    // `accept` narrows which SceneOBJs the slot takes (e.g. only ones with an Audio Source);
+    // `emptyIconPath` is the dimmed type icon an empty slot shows.
+    using ObjectSlotFilter = std::function<bool(const SceneObject&)>;
     bool drawObjectReferenceSlot(const char* id, const char* label, int& targetId,
-                                 int disallowId, const char* typeName);
+                                 int disallowId, const char* typeName,
+                                 const ObjectSlotFilter& accept = {},
+                                 const char* emptyIconPath = nullptr,
+                                 const ReferenceSlotExtraDrop* extraDrop = nullptr);
 
     // Assets that can be dropped straight onto a SceneOBJ - in the Scene view (under the cursor),
     // on a Hierarchy row, or anywhere on the Inspector. A material becomes the primary material,
@@ -2162,7 +2216,7 @@ private:
     // Bumped whenever restoreSceneSnapshot replaces the scene (undo, redo, play stop), so
     // scene sync knows to re-check every object rather than only the selection.
     uint32_t sceneRestoreCounter = 0;
-    // Bumped by pushUndoSnapshot: an edit is starting (the stack's size stops changing at its cap).
+    // Bumped by pushUndoSnapshot: an edit is starting (the history size stops changing at its cap).
     uint32_t undoPushCounter = 0;
     // Bumped only when a different scene is actually opened (deferred load, direct load, new
     // scene) - not by saves, which rewrite currentSceneName too. ModuNet follows scene switches.
@@ -2269,11 +2323,32 @@ private:
     void applySceneTimeOfDay(float timeOfDay);
     float getSceneTimeOfDay();
     void applySceneSkyboxSettings(const SkyboxSettings& settings);
+    struct GIBakeJob { int configId = -1; int variant = -1; };   // configId -1 = the whole scene
+    std::vector<GIBakeJob> giBakeQueue;
+    size_t giBakeQueueTotal = 0;
+    void requestGIBakeArea(int configId, int variant = -1);      // -1 = every variant
+    void requestGIBakeAllAreas();
 #if !MODULARITY_RUNTIME_ONLY
     // Baked GI (Environment panel "Bake GI"): runs a requested bake at a safe point in the frame,
     // saves it under Assets/Baked/GI/ and points the scene at it. MODU_GI_BAKE_ON_LOAD=1 requests
     // one after a project loads; MODU_GI_EXIT_AFTER_BAKE=1 then saves the scene and quits.
     void updateGIBake();
+    bool runGIBakeJob(const GIBakeJob& job, std::string& message);
+    // Progress window shown while a GI bake holds the main loop. It has its own ImGui context, so
+    // the editor's windows and docking never see the frames it draws.
+    struct GIBakeOverlay {
+        ImGuiContext* context = nullptr;
+        GLuint background = 0;          // the editor's last frame
+        int width = 0, height = 0;      // of the background, in framebuffer pixels
+        bool captured = false;
+        double lastDraw = 0.0;
+        int stickyKeys = 0, stickyButtons = 0;
+    };
+    GIBakeOverlay giBakeOverlay;
+    void captureGIBakeBackground(int width, int height);
+    void beginGIBakeOverlay();
+    bool drawGIBakeOverlay(const std::string& title, float fraction, double elapsed, size_t jobNumber);  // false = cancel
+    void endGIBakeOverlay();
 #endif
     SkyboxSettings getSceneSkyboxSettings() const;
     bool requestSceneSave(const std::string& destinationSceneName,
@@ -2293,6 +2368,9 @@ private:
     void performLoadScene(const std::string& sceneName);
     void performCreateNewScene(const std::string& sceneName);
     void performCloseProject();
+    void releaseProjectResources();
+    bool projectClosePending = false;
+    void clearFileBrowserPreviews();
 
     // Scene object management
     void addObject(ObjectType type, const std::string& baseName);
@@ -2301,7 +2379,9 @@ private:
     void pasteClipboard();
     void selectAllObjects();
     void deleteSelected();
-    void setParent(int childId, int parentId, int beforeSiblingId = -1);
+    void setParent(int childId, int parentId, int beforeSiblingId = -1, bool recordUndo = true);
+    void dropHierarchyObjects(int draggedId, int parentId, int beforeSiblingId = -1);
+    void selectHierarchyRange(int firstId, int lastId);
     void loadMaterialFromFile(SceneObject& obj);
     void saveMaterialToFile(const SceneObject& obj);
     // A .mat is a shared asset: every SceneOBJ whose materialPath names it shows its values.
@@ -2357,8 +2437,28 @@ private:
     void addConsoleMessage(const std::string& message, ConsoleMessageType type);
 
     void updateNetworking(float delta);
+    // Streams the scene's World component (src/World) around the viewer and feeds the renderer.
+    void updateWorldStreaming(const SceneObject* runtimeCamera);
+    void resetWorldStreaming();
+    std::unique_ptr<World::Streamer> worldStreamer;
+    std::vector<World::VegetationProto> worldVegetationKinds;
+    double nextWorldLogTime = 0.0;
     Net::NetworkSession networkSession;
     bool networkSessionActive = false;
+    // Spawn / despawn effects playing on networked objects (see Network Manager). Keyed by
+    // the object's instance id; updateNetworkEffects animates SceneObject::spawnFx.
+    struct NetworkEffectRun {
+        std::string instanceId;
+        float elapsed = 0.0f;
+        float duration = 1.0f;
+        bool outgoing = false;
+        float startVisible = 1.0f;
+        float visible = 0.0f;
+    };
+    std::vector<NetworkEffectRun> networkEffects;
+    NetworkManagerComponent networkFxSettings;
+    void beginNetworkEffect(const std::string& instanceId, bool outgoing);
+    void updateNetworkEffects(float delta);
     std::unordered_map<std::string, fs::path> moduObjAssetIndex;
     std::string moduObjAssetIndexRoot;
     ModuObj::AssetCache moduObjAssetCache;
@@ -2528,6 +2628,11 @@ public:
     bool deleteFileFromScript(const std::string& path);
     std::string listFilesFromScript(const std::string& path, bool recursive, int maxEntries) const;
     std::string searchFilesFromScript(const std::string& root, const std::string& query, int maxResults) const;
+    // Script inspector entry points (ScriptContext::DrawObjectReferenceField/DrawAssetReferenceField).
+    bool drawScriptObjectReferenceField(ScriptContext& ctx, const char* label, std::string& objectRef,
+                                        const char* typeName, int requiredComponent);
+    bool drawScriptAssetReferenceField(const char* label, std::string& assetPath, int assetKind,
+                                       const char* typeName);
     ImTextureID getUIImageTextureFromScript(const std::string& path, int* outWidth = nullptr, int* outHeight = nullptr);
     bool saveProjectFromScript();
     // Runtime input queries for script helpers.

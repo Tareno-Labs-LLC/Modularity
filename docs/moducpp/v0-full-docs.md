@@ -295,8 +295,8 @@ The runtime-side hooks:
 | Hook | When it fires | Typical use |
 | --- | --- | --- |
 | `void Begin()` | Once, before the first update. | Setup: start timers, cache references, initialize state, ensure required components. |
-| `void TickUpdate()` | Every frame. (Variants: `TickUpdate(float dt)`, `TickUpdate(ScriptContext& ctx, float dt)`.) | The main per-frame body: input, movement, UI updates, timers. |
-| `void Update()` | Every frame, older-style. | Supported for back-compat. Prefer `TickUpdate` for new scripts. |
+| `void TickUpdate()` | On a fixed tick: `dt` is 1 / Tick Rate (Project Settings > Player Config > Script Timing; 0 = once per frame with the frame time). (Variants: `TickUpdate(float dt)`, `TickUpdate(ScriptContext& ctx, float dt)`.) | The main gameplay body: movement, timers, state machines. |
+| `void Update()` | Once per rendered frame, `dt` = frame time, after that frame's ticks. | Per-frame work: one-frame input edges, camera follow, smoothing, display-rate UI. |
 | `void Spec()` | When the engine runs the script in "spec mode". | Runtime-spec behavior. Most scripts don't need this. |
 | `void TestEditor()` | When the engine runs the script in editor test mode. | Editor-side tests. Most scripts don't need this. |
 
@@ -314,7 +314,7 @@ Each of the inspector/editor hooks also accepts an explicit `(ScriptContext& ctx
 
 You don't have to declare `ScriptContext& ctx` to use `ctx`. The transpiler auto-injects it into hook bodies through a small prelude. Same for `obj` (the current object) and `dt` (the frame delta in tick-style hooks). You can still take them as parameters if you prefer to be explicit.
 
-**What is *not* a hook:** `OnEnable`, `OnDisable`, `OnDestroy`, `OnTriggerEnter`, `Awake`, `Start` (use `Begin`), and the Unity-style update variants like `FixedUpdate` or `LateUpdate`. The recognized hook list above is exhaustive. If you write a method with one of those names, it just becomes a regular function that nothing calls.
+**What is *not* a hook:** `OnEnable`, `OnDisable`, `OnDestroy`, `OnTriggerEnter`, `Awake`, `Start` (use `Begin`), and `LateUpdate`. (`FixedUpdate` exists as a physics-step hook, with `dt` set to the physics step.) The recognized hook list above is exhaustive. If you write a method with one of those names, it just becomes a regular function that nothing calls.
 
 A complete minimal lifecycle example:
 
@@ -353,6 +353,8 @@ When two physics objects collide, the runtime calls these on any script attached
 | `void OnCollideEnter(Col other)` | The frame a new collision begins. |
 | `void OnCollideHold(Col other)` | Every ~2 seconds while still in contact (configurable per script, see below). |
 | `void OnCollideExit(Col other)` | The frame the collision ends. |
+
+`OnCollisionEnter`, `OnCollisionHold` and `OnCollisionExit` are the same three events under a second name. Use one name per event: declaring both does not compile.
 
 `Col` is an alias for `SceneObject*`: it's just a pointer to the other object. The name is a shorthand for "collider" but there's no per-hit struct with normals, depth, or impact velocity. If you need those, raycast or query the physics state through `ctx` separately.
 
@@ -609,6 +611,8 @@ int  ClampFrame(int f) to Math.Clamp(f, 0, 3);  // non-void → emits `return �
 ```
 
 It's a readability tool. Don't reach for it in branching or multi-statement code: write a normal body instead.
+
+As of V7 `to` and `then` are optional: `int Double(int v) return v * 2;`, `void Reset() count = 0;` and `if (ready) Fire();` are complete.
 
 ### The `each` shorthand for object lists
 
@@ -1739,13 +1743,33 @@ public class MyScript : ModuNode
 }
 ```
 
+### V7 syntax
+
+```cpp
+public float speed = 4, drag = 0.5f, jump;                 // several fields, one line
+[Label("Stone / Concrete")] public SoundSet[4] stone;      // clip slots, saved as stone0..stone3
+public AudioClip land;
+public AudioSource speaker;
+private Dictionary(string, SoundSet[]) surfaces;           // filled in Begin()
+private ContactSet contacts = new ContactSet(16);          // a value, nothing on the heap
+
+bool Find(int key, out float value) return table.TryGetValue(key, out value);
+SoundSet[] sounds = surfaces.GetOrDefault(other.Tag, stone);
+if (speaker != null && sounds.HasAnyClip()) speaker.PlayOneShot(sounds.RandomNonEmpty(), 0.8f);
+float gain = adjust(Modu.Platform, HapticGain);            // calibrated for the controller in use
+```
+
+`Object.{Id,Name,Tag,Position}` · `Physics.Pose` · `Physics.GetContactNormal(out n)` · `Math.Dot` · `Vec3.{Zero,One,Up,Down,Left,Right,Forward,Back}` · text: `Contains` `StartsWith` `EndsWith` `IndexOf` `Replace` `Trim` `ToLower` `ToUpper`
+
+Full rules: `docs/ModuCPP_Language_Reference.md` ("V7 Declarations And Types").
+
 ### Hooks
 
 Runtime: `Begin` · `TickUpdate(float dt)` · `Update` · `Spec` · `TestEditor`
 
 Editor: `Script_OnInspector` · `RenderEditorWindow` · `ExitRenderEditorWindow`
 
-Collision: `OnCollideEnter(Col other)` · `OnCollideHold(Col other [interval])` · `OnCollideExit(Col other)`
+Collision: `OnCollideEnter(Col other)` · `OnCollideHold(Col other [interval])` · `OnCollideExit(Col other)` (or `OnCollision…`)
 
 ### Built-ins in any hook
 
@@ -1761,7 +1785,7 @@ Collision: `OnCollideEnter(Col other)` · `OnCollideHold(Col other [interval])` 
 
 ### Field attributes
 
-`[Header]` `[Slider(min,max)]` `[ObjectRef]` `[ObjectList]` `[DialogueLines]` `[ClipGridPair]` `[Separator]` `[SoundSet("Label")]` `@range(min,max)` `@step(v)`
+`[Header]` `[Label("Text")]` `[Slider(min,max)]` `[ObjectRef]` `[ObjectList]` `[DialogueLines]` `[ClipGridPair]` `[Separator]` `[SoundSet("Label")]` `@range(min,max)` `@step(v)`
 
 ### Inspector DSL keywords
 

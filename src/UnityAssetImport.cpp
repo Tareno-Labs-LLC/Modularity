@@ -1462,6 +1462,11 @@ ImportedMaterial ConvertMaterial(const ProjectIndex& index, const UnityMaterial&
 
 } // namespace
 
+void ClearProjectIndexCache() {
+    std::lock_guard<std::mutex> lock(g_indexMutex);
+    g_indexCache.clear();
+}
+
 bool ResolveMeshMaterials(const std::string& meshPath,
                           std::vector<ImportedMaterial>& perSubmesh,
                           std::string& log) {

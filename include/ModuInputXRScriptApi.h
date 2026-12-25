@@ -298,15 +298,39 @@ struct XRDeviceFacade {
     // --- output ----------------------------------------------------------
 
     // amplitude 0..1, duration in seconds. frequency 0 lets the runtime pick,
-    // which is what you want on Quest. Silently does nothing on the head device
-    // or with no session.
+    // which is what you want on Quest. Does nothing on the head device, with no
+    // session, on hardware without haptics, or for a pulse whose amplitude or
+    // duration is not a positive number.
     void HapticPulse(float amplitude = 0.5f, float duration = 0.1f,
                      float frequency = 0.0f) const {
         if (ScriptContext* c = ctxPtr()) {
             c->XRHapticPulse(detail::xrDeviceId(device), amplitude, duration, frequency);
         }
     }
+
+    // --- hardware --------------------------------------------------------
+
+    // Engine description of the controller in this hand: family, name, haptic calibration.
+    const ::Modularity::XR::XRControllerDescriptor& Hardware() const {
+        static const ::Modularity::XR::XRControllerDescriptor none;
+        if (device == XRDevice::Head) return none;
+        return detail::deviceDescriptor().controllers[device == XRDevice::Right ? 1 : 0];
+    }
+    // `adjust(controller, value)`: this hand's calibration, for mixed controllers.
+    float Adjust(float value) const { return value * Hardware().hapticScale; }
+
+    // False with no session or no controller in this hand. `controller == null` reads the same.
+    bool Connected() const {
+        const ScriptContext* c = ctxPtr();
+        if (!c || !c->IsXRActive()) return false;
+        return device == XRDevice::Head || Hardware().bound() || Tracked;
+    }
+    friend bool operator==(const XRDeviceFacade& a, std::nullptr_t) { return !a.Connected(); }
+    friend bool operator!=(const XRDeviceFacade& a, std::nullptr_t) { return a.Connected(); }
 };
+
+// `XRController controller = InputXR.Controller(leftHand);` copies the device id, nothing more.
+using XRController = XRDeviceFacade;
 
 // The XR input root. `InputXR.Left`, `InputXR.Right`, `InputXR.Head`.
 struct XRInputFacade {
@@ -320,6 +344,10 @@ struct XRInputFacade {
         if (ScriptContext* c = ctxPtr()) return c->IsXRActive();
         return false;
     }
+
+    // `InputXR.Controller(leftHand)`: the Left proxy when true, Right otherwise. Returns the
+    // existing constant proxies, so it allocates nothing and is safe with no session.
+    const XRDeviceFacade& Controller(bool left) const { return left ? Left : Right; }
 
     // Head pose convenience, since the head has no buttons to hang them off.
     // Properties, matching the per-device ones above.

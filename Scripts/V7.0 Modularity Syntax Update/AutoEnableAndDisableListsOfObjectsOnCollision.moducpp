@@ -1,0 +1,8 @@
+add ModuCPP;
+public class AutoEnableAndDisableListsOfObjectsOnCollision : ModuNode {
+    public SceneObj[] enable, disable;
+    void OnCollisionEnter(Col other) {
+        each enable.state(true);
+        each disable.state(false);
+    }
+}

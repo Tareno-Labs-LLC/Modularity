@@ -136,12 +136,29 @@ Example:
 private vec3 velocity = vec3(0.0f);
 ```
 
+### V7 Inspector Attributes
+Attribute                     | Notes
+`[Range(min, max)]`           | Alias of `[Slider]`. On `vec3` the limits apply to each axis. Inspector-only, never clamps runtime writes.
+`[Min(value)]`                | `float`/`int`. Clamps what the Inspector writes.
+`[Tooltip(text)]`             | Hover text for the field.
+`[Tab(name)]`                 | Starts an Inspector tab holding this field and every following field (until the next `[Tab]`). `[Header]` stays a section inside the tab.
+`[Expose]`                    | Shows (and serializes) a `private` field without making it public.
+`[Hide]`                      | Hides a `public` field from the Inspector; it is still serialized and public to code.
+`[ReadOnly]`                  | Shows a live runtime value, greyed out. ReadOnly fields are runtime state and are **not** serialized.
+`[SoundSet(label, tags...)]`  | Extra arguments are the collision tags this set answers to in `SoundSets.ChooseForTag(tag)` (default: the label).
+`[FallbackSoundSet(field)]`   | If this set is empty, `ChooseForTag` falls back to `field`.
+`[DefaultSoundSet]`           | The set `ChooseForTag` uses when no tag matches.
+
+Method attribute: `[Button("Label")]` on a parameterless `void` method draws an Inspector button that runs it.
+
+Field types the Inspector understands without `[ObjectRef]`: `SceneObj` (scene object slot), `AudioSource` (slot that only accepts objects with an Audio Source), `SceneObj[]` / `AudioSource[]` (reference lists), `Scene`, `AudioClip` (asset slots storing a project-relative path), `ModuOBJ` (takes either a SceneOBJ from the Hierarchy, stored as `Object.ID-N`, or a packaged `.moduobj` from the Project, stored as its path), `public enum` types (combo box). Inside methods a `SceneObj`/`AudioSource` field is a live handle: `door.state(true)`, `door.position.y += 1`, `sound.Play()`, while still converting to its stored ref string for older helpers.
+
 ## Lifecycle Methods
 These method names are recognized by the transpiler/runtime. `ScriptContext& ctx` is auto-injected when omitted. `float dt` is auto-injected for runtime tick-style hooks where supported.
 ```text
 Begin
-TickUpdate
-Update
+TickUpdate            // fixed tick: dt = 1 / Tick Rate (Project Settings > Player Config > Script Timing)
+Update                // once per rendered frame: dt = frame time
 Spec
 TestEditor
 RenderEditorWindow
@@ -169,6 +186,115 @@ bool IsReady() to timer.Ready;
 int ClampFrame(int frame) to Math.Clamp(frame, 0, 3);
 ```
 For non-`void` methods, the transpiler emits `return <expression>;`. For `void`, it emits `<expression>;`.
+`to` also takes a braced block (`void Reset() to { a = 0; b = 0; }`) or an explicit `return`.
+Inside method bodies `to` right after a closing parenthesis means `then`: `if (door) to door.state(true);`.
+`dt` is available in every method; helpers without a `dt` parameter read the current frame's delta.
+
+## V7 Class-Scope Events
+Declared at class scope like methods. They register once after `Begin()` and are dispatched once per tick, after `TickUpdate()`, in declaration order. None of them block a frame.
+```moducpp
+After(3.0f)        { door.state(true); }          // once, 3 s after Begin (0 = next tick)
+Every(8.0f)        { ambience.Play(); }           // repeats; missed intervals coalesce into one run
+When(alarmActive) to alarm.Play();                // once per false -> true transition (true at start fires)
+While(charging)    { charge += rate * dt; }       // every tick the condition holds
+Until(chargeDone)  { charge += rate * dt; }       // every tick until the condition is first true, then never again
+```
+Delay/interval expressions are sampled at registration. `Every` needs a positive interval (an error is logged otherwise).
+
+## Timer
+`private Timer cooldown;` - a typed countdown (any name). Generated code ticks every Timer field before `TickUpdate()`.
+`Start(seconds)`, `Restart()`, `Pause()`, `Resume()`, `Stop()`; fields `Ready` (stays true until restarted/stopped), `Running`, `Remaining`, `Progress` (0..1). Timers are runtime state (not serialized, reset on play).
+
+## V7 each Forms
+```moducpp
+each objects.state(true);                          // any method, per item
+each sounds.Stop();
+each objects { position = (0, 0, 0); state(true); } // implicit item members
+each (item in objects) { item.position += offset; }
+each (item in objects where item.position.y > 0) to item.state(false);
+each (lights where position.y < 2) to state(false);
+```
+Every form skips unassigned/destroyed references and iterates in list order.
+
+## Other V7 Statements
+- `x = (a, b, c);` and `public vec3 v = (0, 1, 0);` build a `vec2`/`vec3`/`vec4` (2-4 items).
+- `ApplyFields { speed = 2, jump = 4; drag = 0.1f; }` assigns several class fields in source order (only class fields are allowed).
+- `Editor Inspector() { Button("Move") to MoveObject(); }` appends custom Inspector statements after the automatic fields.
+- `public class X : ModuEditor`, or a file wrapped in `#if MODU_EDITOR ... #endif`, is editor-only: method bodies compile out of runtime-only builds.
+- `ctx.PhysicsPose()`, `ctx.PhysicsPose(obj)`, `ctx.RigidbodyVelocity()`, `ctx.RigidbodyAngularVelocity()`, `ctx.ClearRigidbodyVelocity()`, `ctx.IgnoreCollisionWith(obj)`, `ctx.TeleportRigidbodyAround(pivot, degrees)`.
+- `Math.RotateY`, `ExpApproach`, `ClampMagnitude`, `ProjectOnPlane`, `RemoveInwardComponent`, `DampAlongSurface`, `EnsureDirectionalSpeed`, `SpringVelocity`, `AngularSpringVelocity`; `RollingAverage<T>`, `ContactSet`, `MotionHistory`, `Project.LibraryPath(file)`, `InputXR.Controller(isLeft)`, `obj.Rigidbody.Speed = Locked / Unlocked`.
+
+## V7 Declarations And Types
+**`then` and `to` are optional.** `if (ready) Fire();`, `When(step == 2) count += 1;`, `int Double(int v) return v * 2;` and `float Half(float v) v * 0.5f;` all work without them. The old spelling still compiles. A one-line body can also be a whole statement: `void Mark(string text) if (!text.IsEmpty()) AddLog(text);`.
+
+**Grouped fields.** One declaration can hold several names, each with its own default: `public float speed = 4, drag = 0.5f, jump;`. Attributes on the line apply to every name, so give a field its own line when only that field needs `[Label]` or `[Header]`. Fields without a default start at zero, `false`, empty or null. The setting keys are the same as for one field per line.
+
+**`[Label("Text")]`** sets the name the Inspector shows.
+
+**`new` never allocates for value types.** `new ContactSet(16)`, `new float[3]` and `new Loadout()` build a value in place. Use it for ModuCPP types, `SubScript`s, fixed arrays and collections.
+
+**`Vec2`, `Vec3`, `Vec4`** are the same types as `vec3`/`Vector3` and add `Vec3.Zero`, `One`, `Up`, `Down`, `Left`, `Right`, `Forward` and `Back`.
+
+**`out` parameters** return extra values. Write `out` at the declaration and at the call:
+```moducpp
+bool FindWeight(int key, out float weight) return weights.TryGetValue(key, out weight);
+```
+
+**Text.** `Contains`, `StartsWith`, `EndsWith`, `IndexOf` (-1 when missing), `Replace`, `Trim`, `ToLower`, `ToUpper` and `IsEmpty` work on any `string` and can be chained. Build messages with `TextR(value)`, `IntR(value)` or `FloatR(value, decimals)`. `"Lives: " + 3` with a bare number is C++ pointer arithmetic, not text.
+
+### Dictionary(Key, Value)
+```moducpp
+private Dictionary(string, SoundSet[]) surfaces;
+
+void Begin() {
+    surfaces = new Dictionary(string, SoundSet[]) {
+        { "Stone", stone },
+        { "Concrete", stone },   // two tags, one set, nothing copied
+        { "Grass", grass }
+    };
+}
+SoundSet[] sounds = surfaces.GetOrDefault(other.Tag, untagged);
+```
+`dict[key]` reads, or inserts a default when the key is missing. `GetOrDefault(key, fallback)`, `TryGetValue(key, out value)` and `ContainsKey(key)` never insert. `Add` keeps an existing value and `Set` replaces it. Also available: `Remove`, `Clear`, `Count` and `for (auto& pair : dict)` with `pair.Key` and `pair.Value`. Keys can be `string`, numbers or enums. Dictionaries are runtime state: fill them in `Begin()`, because they are not serialized.
+
+### SoundSet[N], AudioClip, AudioSource
+```moducpp
+[Label("Stone / Concrete")] public SoundSet[4] stone;
+public SoundSet[4] grass, metal;
+public AudioClip land;
+public AudioSource speaker;
+```
+- A `SoundSet[N]` field shows N clip slots and saves them as `stone0`, `stone1`, and so on. Those are the keys `[SoundSet] string[N]` used, so assigned sounds carry over.
+- `SoundSet[] sounds = stone;` refers to the field's set without copying it. If the owner is destroyed the reference reads as an empty set.
+- `HasAnyClip()`, `RandomNonEmpty()` (each filled slot is equally likely, null when none is filled), `SameReference(other)`, `Count()` and `sounds[i]`.
+- `AudioClip` compares with `null` and gives its asset path as `clip.AssetPath`. `AudioSource` plays with `Play()`, `Stop()` and `PlayOneShot(clip, volume)`.
+
+### Objects, collisions and physics
+- `Object` is the object the script is on. `Object`, `SceneObj` fields and `Col` share `Id`, `Name`, `Tag`, `Enabled`, `Position`, `Rotation` and `Transform.Position`. The lowercase names still work.
+- Compare references with `null`: `if (door != null) door.State(false);`. A reference to a destroyed object reads as `null`, including inside dictionaries and private fields. On a public `SceneObj` field, `if (door)` in a method only asks whether a reference is assigned, so prefer `!= null` before reading its members.
+- `OnCollisionEnter/Hold/Exit(Col other)` are the same events as `OnCollideEnter/Hold/Exit`. A class that declares both names for one event does not compile.
+- `Physics.Pose.Position` and `Physics.Pose.Rotation` read the rigidbody, or the transform when there is none. `Physics.GetContactNormal(out normal)` returns false without a contact. `Math.Dot(a, b)` works on `Vec2` and `Vec3`.
+
+### Modu.Platform and adjust
+`Modu.Platform` describes the running device: `Id` (`Modu.AndroidXR` = 0, `Modu.PCVR` = 1), `Headset`, `Controller`, `InteractionProfile`, `HapticScale`, `SupportsHaptics`, `SupportsHapticFrequency` and `Revision`. `Id` only says where the game runs: a Quest streaming from a PC is `PCVR` with a Touch controller. The engine detects devices when the headset or controller binding changes, so reading these costs nothing extra.
+
+`adjust(Context, Value)` applies the device's calibration. Tune a haptic gain on a Valve Index and use `adjust(Modu.Platform, HapticGain)`; other controllers are scaled to feel the same. `Modu.Platform` uses the first bound hand, so pass the controller itself, `adjust(controller, HapticGain)`, when the hands may differ. If a component still has the old `indexHapticGain` and `questHapticGain` settings, `HapticGain` keeps honouring them.
+
+### Surface haptics
+`add ModuEngine;` includes `SCLHaptics` and `SCLSoundEnvelopes`, so `SCLSurfaceHaptics.h` is no longer needed. A script that still includes its own copy uses that copy.
+```moducpp
+XRController controller = InputXR.Controller(leftHand);
+SCLHaptics.Pulse pulse = pattern.tick(dt, touching, slideSpeed, amplitude, duration, mix,
+                                      controller, adjust(Modu.Platform, HapticGain));
+controller.HapticPulse(pulse.amplitude, pulse.duration, pulse.frequency);
+```
+`HapticPulse` does nothing without a session, on an untracked controller, or for a pulse whose amplitude or duration is not a positive number. Passing the controller to `tick` also resets the pattern when tracking is lost.
+
+### Things to know
+- `TickUpdate()` is not called when `dt` is zero, negative or not a number, so the `if (dt <= 0) return;` guard is no longer needed.
+- Private fields go back to their defaults when play mode starts, before `Begin()`. Only set them there when the start value is not the default.
+- Public lists are read back from the Inspector in every method. Resizing or editing one in a helper does not reach the next method unless you save it, so check the index where you use it.
+- `each list.state(b)` also switches the objects' colliders. `SetObjectsEnabledState(ctx, list, b)` and `obj.State(b)` only change `enabled`.
 
 ## Inspector DSL
 A class can define an `inspector { ... }` block instead of writing `Script_OnInspector`. Statements end with `;`. Containers use braces.

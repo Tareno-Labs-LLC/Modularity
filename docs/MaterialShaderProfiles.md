@@ -33,6 +33,12 @@ The Shading Model row is shown only while a project shader profile is active. It
 Project script discovery also scans C++ files outside Assets/Scripts. Keep developer test and backup C++ sources outside the project to prevent them from compiling as gameplay scripts.
 
 
+## Reflections
+
+Set `reflections=0` for surfaces too rough to show screen-space reflections, such as foliage.
+The renderer then leaves them out of the reflection surface pass, which saves drawing them a
+second time. They still appear in other surfaces' reflections. The default is 1.
+
 ## GPU instancing
 
 A profile can opt in with `instancing=1`. Its vertex stages must accept the generic

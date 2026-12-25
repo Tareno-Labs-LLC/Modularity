@@ -472,7 +472,7 @@ int Engine::createAssemblageInScene(const std::string& name) {
     syncAssemblageLayerObjects(rootId);
 
     markRuntimeScriptBindingsDirty();
-    setPrimarySelection(rootId);
+    resetSelection(rootId);
     projectManager.currentProject.hasUnsavedChanges = true;
     addConsoleMessage("Created Assemblage: " + relativePath, ConsoleMessageType::Success);
     return rootId;

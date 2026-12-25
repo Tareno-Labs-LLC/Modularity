@@ -5,9 +5,14 @@
 #include "RendererResizePolicy.h"
 #include "../include/Shaders/Shader.h"
 #include "../include/Textures/Texture.h"
+#include "../include/Textures/TexturePrefetch.h"
 #include "../include/Skybox/Skybox.h"
 #include "GIBakeFile.h"
+#include "World/OceanTypes.h"
+#include "World/BillboardTypes.h"
 #include <array>
+#include <functional>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <cstdint>
@@ -20,6 +25,9 @@ extern float mirrorPlaneVertices[48];
 constexpr int kRendererMaxRealtimeLights = 32;
 
 enum class SceneRenderMode { Normal = 0, ShadedWireframe = 1, Wireframe = 2 };
+
+// Minimum far plane applied to every projection the renderer builds while a streamed world is active.
+extern float gModuWorldFarPlane;
 
 enum class RendererColorPrecision { Auto = 0, SDR8 = 1, HDR16F = 2 };
 
@@ -105,6 +113,10 @@ public:
         bool isSkinned = false;
         std::vector<std::string> boneNames;
         std::vector<std::string> boneNodePaths;
+        // Root node of the armature that owns each bone. Models may contain several separate
+        // armatures whose bones share names ("Bone", "Bone.001", ...); the armature path keeps
+        // binding inside the right one instead of matching the first same-named node.
+        std::vector<std::string> boneArmaturePaths;
         std::vector<glm::mat4> inverseBindMatrices;
         std::vector<glm::ivec4> boneIds;
         std::vector<glm::vec4> boneWeights;
@@ -125,7 +137,7 @@ public:
     Mesh* getMesh(int index);
     const LoadedMesh* getMeshInfo(int index) const;
     const std::vector<LoadedMesh>& getAllMeshes() const { return loadedMeshes; }
-    void clear() { loadedMeshes.clear(); }
+    void clear() { std::vector<LoadedMesh>().swap(loadedMeshes); }
     size_t getMeshCount() const { return loadedMeshes.size(); }
 };
 
@@ -237,6 +249,8 @@ public:
         bool doubleSided = false;
         glm::vec3 boundsCenter = glm::vec3(0.0f);
         float boundsRadius = 0.0f;
+        int bakeArea = -1;
+        bool bakeDetail = false;
     };
 
     struct PostProcessStats {
@@ -368,6 +382,7 @@ private:
     MotionHistory viewportMotionHistory;
     std::array<MotionHistory, 4> xrMotionHistory{};
     std::unordered_map<int, MotionHistory> previewMotionHistory;
+    unsigned int shadowCompareSampler = 0;   // hardware-filtered depth tests on the cube shadow maps
     RenderTarget volumetricTarget;
     RenderTarget volumetricBlurTarget;
     RenderTarget ssrTarget;
@@ -473,8 +488,27 @@ private:
             glm::vec3 center = glm::vec3(0.0f);
             float extent = 0.0f;
             int resolution = 0;
+            // Everything the bake voxelizes, gathered once; tiles pick what touches them.
+            std::vector<VoxelGIDraw> draws;
+            std::vector<glm::vec3> drawMin, drawMax;
+            // Detail pass: the finished coarse volume around this one. Rays and cones that leave
+            // the detail volume carry on in it.
+            struct Outer {
+                bool active = false;
+                unsigned int albedo = 0, coarse = 0, aniso = 0;
+                glm::vec3 boundsMin = glm::vec3(0.0f);
+                float extent = 0.0f;
+                int resolution = 0;
+                int anisoLevels = 0;
+            } outer;
+            float reach = 0.0f;         // metres a gather cone covers, as in the coarse volume
+            float bounceReach = 0.0f;
         } bake;
         unsigned int probeBakeProgram = 0;
+        unsigned int detailInjectProgram = 0;   // the same shaders built with MODU_BAKE_DETAIL
+        unsigned int detailBounceProgram = 0;
+        unsigned int detailProbeProgram = 0;
+        bool detailTried = false;
         bool probeBakeTried = false;
     };
     VoxelGIState voxelGI;
@@ -494,13 +528,71 @@ private:
         std::vector<GIBakeReflection> reflections;
         uint64_t reflectionRevision = 0; // bumped when reflections change, so targets re-upload
         size_t gpuBytes = 0;
+        std::vector<int32_t> bakedLightIds;
+        // Surface detail of Baked lights (GIBakeDetail); 0 when the bake has none.
+        unsigned int detailIndexTex = 0, detailColorTex = 0, detailDirectionTex = 0;
+        glm::vec3 detailOrigin = glm::vec3(0.0f);
+        float detailTexel = 0.0f;
+        glm::ivec3 detailGridDims = glm::ivec3(0);
+        glm::ivec3 detailAtlasBricks = glm::ivec3(0);
     };
     BakedGIState bakedGI;
     std::string bakedGIError;
     void ensureBakedGI(const SkyboxSettings& settings);
     void releaseBakedGI();
     bool uploadBakedGI(const GIBakeData& data);
+    bool beginBakedGrid(BakedGIState& state, const GIBakeData& data);   // storage + parameters
+    // Uploads about `maxBytes` from slice `first` on and returns the next one: the probe grid's z
+    // slices, then the surface detail's index and atlas slices. Done at bakedSliceCount().
+    int uploadBakedSlices(BakedGIState& state, const GIBakeData& data, int first, size_t maxBytes);
+    static int bakedSliceCount(const BakedGIState& state);
+    static void deleteBakedTextures(BakedGIState& state);
+    void releaseBakedState(BakedGIState& state);
     const GIBakeReflection* findBakedReflection(int objectId, int resolution) const;
+    // Bake areas (BakeConfig components, RenderBakedGI.cpp): one probe grid per area and variant.
+    // Each draw samples exactly one grid, so areas cost a texture bind, never extra shading.
+    struct BakeAreaVariant {
+        std::string path;
+        int conditionObjectId = -1;
+        size_t conditionIndex = 0;      // where that object was at the last scan
+        BakedGIState state;
+    };
+    struct BakeArea {
+        int configId = -1;
+        bool keepVariantsLoaded = true;
+        int wanted = -1;                // variant whose condition holds now
+        int shown = -1;                 // variant being sampled; stays until `wanted` has loaded
+        std::vector<BakeAreaVariant> variants;
+    };
+    struct BakeAreaLoad;                // one background read + sliced upload at a time
+    std::vector<BakeArea> bakeAreas;
+    std::shared_ptr<BakeAreaLoad> bakeAreaLoad;
+    std::unordered_map<int, int> bakeAreaOwner;     // object id -> configId of its nearest BakeConfig parent
+    std::unordered_set<int> bakeAreaLights;         // Baked lights stored in a shown area
+    bool bakeAreasReady = false;
+    int bakeAreaScanCountdown = 0;
+    size_t bakeAreaScanSize = 0;
+    const std::unordered_set<int>* bakeCaptureMembers = nullptr;    // probes being re-captured by an area bake
+    void scanBakeAreas(const std::vector<SceneObject>& sceneObjects);
+    void showBakeAreaVariant(BakeArea& area, int variant);
+    void bindGIBakeOuter(unsigned int program);
+    void refreshBakeAreaState();
+    void stepBakeAreaLoad(bool finishNow);
+    int bakeAreaAt(const glm::vec3& position) const;
+    // configId of the area this object is lit by, -1 for the scene bake. Draws are only merged
+    // when it matches.
+    int bakeAreaFor(const SceneObject& obj) const;
+    // Whether the object was a receiver of the surface detail layer. Everything else, moving
+    // things included, takes Baked lights from the probe grid.
+    bool usesBakedDetail(const SceneObject& obj) const { return bakedDetailLoaded && isBakedDetailReceiver(obj); }
+    static bool isBakedDetailReceiver(const SceneObject& obj);
+    void refreshBakedDetailLoaded();
+    // Draws may only be merged when they sample the bake the same way.
+    uint64_t bakeBatchKey(const SceneObject& obj) const {
+        return static_cast<uint64_t>(bakeAreaFor(obj) + 1) * 2u + (usesBakedDetail(obj) ? 1u : 0u);
+    }
+    bool bakedDetailLoaded = false;                 // any shown bake has a detail layer
+    const BakedGIState* bakedStateFor(int areaId) const;
     // Screen-space GI targets (RenderVoxelGI.cpp): pre-pass normal/depth and the traced
     // indirect light, both at the GI resolution of the view being rendered.
     struct GIScreenState {
@@ -731,6 +823,8 @@ private:
         int instanceGroup = -1;
         bool instanceFollower = false;
         int multiDrawBatch = -1;          // >= 0: this item draws a whole multi-draw batch
+        int bakeArea = -1;                // bakeAreaFor() of the object, -1 = scene bake
+        bool bakeDetail = false;          // usesBakedDetail() of the object
         bool reflectionResolved = false;  // reflectionCube/Intensity already looked up
         unsigned int reflectionCube = 0;
         float reflectionIntensity = 0.0f;
@@ -744,6 +838,8 @@ private:
         // (RenderGrass.cpp). Generated entirely in the vertex shader; no mesh is drawn.
         int grassBatch = -1;
         int waterBatch = -1;
+        int billboardBatch = -1;  // leader item for the impostor trees of terrainState->viewBatches[n] (RenderBillboards.cpp)
+        bool oceanItem = false;   // leader item for the infinite ocean (RenderOcean.cpp)
     };
     // Everything behind Project Settings > Optimization: per-object caches, pass
     // buffers, multi-draw and GPU culling resources. RenderOptimizationInternal.h.
@@ -751,6 +847,10 @@ private:
     std::unique_ptr<InstancerState> instancerState;   // Instancer component caches (lazy)
     struct TerrainState;                              // RenderTerrainInternal.h / RenderTerrain.cpp
     std::unique_ptr<TerrainState> terrainState;       // Terrain component GPU state (lazy)
+    float worldFarPlane = 0.0f;
+    World::OceanParams oceanParams;
+    World::BillboardParams billboardParams;
+    const std::vector<SceneObject>* streamedTerrain = nullptr;   // World::Streamer tiles (not part of the scene)
     struct InstanceState;
     std::unique_ptr<InstanceState> instanceState;
     struct StereoState;
@@ -808,6 +908,19 @@ private:
     std::unordered_map<std::string, CachedTextureEntry> normalTextureCacheBilinear;
     std::unordered_map<std::string, CachedTextureEntry> normalTextureCachePoint;
     std::unordered_map<std::string, double> missingTextureRetryAfter;
+    // The first texture a view is missing starts decoding every other one it needs in parallel
+    // (Textures/TexturePrefetch.h). Set while a view renders; null outside.
+    struct TexturePrefetchView {
+        const std::vector<SceneObject>* sceneObjects = nullptr;
+        glm::mat4 viewProjection{1.0f};
+        glm::vec3 cameraPosition{0.0f};
+        glm::vec3 cameraUp{0.0f, 1.0f, 0.0f};
+        bool queued = false;
+    };
+    TexturePrefetchView* texturePrefetchView = nullptr;
+    std::unique_ptr<TexturePrefetcher> texturePrefetcher;
+    uint64_t texturePrefetchFrame = 0;
+    void queueVisibleTextures(TexturePrefetchView& view);
     std::unordered_map<std::string, std::string> textureLoadErrors;
     // GL_TEXTURE_2D_ARRAY textures for the auxiliary Bark Array model, keyed by the Unity
     // Texture2DArray .asset path. Evicted least-recently-used once over budget, but
@@ -1194,6 +1307,7 @@ public:
     ~Renderer();
 
     void initialize();
+    void releaseProjectResources();
     // Normal-map callers require full channel precision, regardless of colour
     // compression settings. Data and colour uploads have separate cache entries.
     Texture* getTexture(const std::string& path,
@@ -1272,11 +1386,23 @@ public:
     void setOptimizationSettings(const RenderOptimizationSettings& settings);
     const RenderOptimizationSettings& getOptimizationSettings() const { return optimizationSettings; }
     RenderOptimizationSupport getOptimizationSupport() const;
+    // Terrain tiles owned by the world streamer; drawn exactly like scene Terrain objects. nullptr = none.
+    void setStreamedTerrain(const std::vector<SceneObject>* tiles) { streamedTerrain = tiles; }
+    // Minimum far plane while a streamed world is active (the world draws out to its view distance).
+    void setWorldFarPlane(float farPlane) { worldFarPlane = farPlane; gModuWorldFarPlane = farPlane; }
+    void setOcean(const World::OceanParams& params) { oceanParams = params; }
+    void setBillboards(const World::BillboardParams& params) { billboardParams = params; }
+    float getWorldFarPlane() const { return worldFarPlane; }
     void resize(int w, int h);
     int getWidth() const { return currentWidth; }
     int getHeight() const { return currentHeight; }
     void setFrameSerial(uint64_t serial) {
         frameSerial = serial;
+        // Whatever the views did not ask for by now is not needed (a map its shader ignores).
+        if (texturePrefetchFrame != 0 && serial > texturePrefetchFrame + 2) {
+            texturePrefetchFrame = 0;
+            texturePrefetcher->Clear();
+        }
         refreshTextureCacheBudget();
         capturedSceneFrustums.clear();
         capturedSceneViews.clear();
@@ -1307,6 +1433,9 @@ public:
         float opacity = .95f, bool animateSelection = true);
 #endif
     unsigned int renderScenePreview(const Camera& camera, const std::vector<SceneObject>& sceneObjects, int width, int height, float fovDeg, float nearPlane, float farPlane, bool applyPostFX = false, int previewSlot = 0, bool transparentBackground = false);
+    // The image the last renderScenePreview left in this slot, 0 when there is none of this size.
+    // Lets a panel show a view again without rendering it.
+    unsigned int reusePreview(int previewSlot, int width, int height);
     void renderSceneToTarget(const Camera& camera,
                              const std::vector<SceneObject>& sceneObjects,
                              unsigned int targetFramebuffer,
@@ -1383,22 +1512,43 @@ public:
     std::string giBakeStatusText;
     // True when the material pass samples the baked probe grid instead of the live voxel GI.
     bool bakedGIActive(const SkyboxSettings& settings) const {
-        return settings.giBakedEnabled && bakedGI.valid && bakedGI.gridTex != 0;
+        return settings.giBakedEnabled && ((bakedGI.valid && bakedGI.gridTex != 0) || bakeAreasReady);
     }
     // Install freshly baked data (editor bake) without a file round trip; it stays active
     // until giBakePath changes.
     bool installBakedGI(const GIBakeData& data, const std::string& path);
+    // Once per frame, before rendering: follows the scene's BakeConfig components, picks each
+    // area's variant from what is enabled and streams grids in.
+    void updateBakeAreas(const std::vector<SceneObject>& sceneObjects);
+    // Re-reads the scene's areas and returns the objects owned by `configId` (editor bake).
+    std::unordered_set<int> bakeAreaMembers(const std::vector<SceneObject>& sceneObjects, int configId);
+    void rescanBakeAreas() { bakeAreaScanCountdown = 0; }
+    size_t bakeAreaCount() const { return bakeAreas.size(); }
+    bool installBakeArea(int configId, int variant, const GIBakeData& data, const std::string& path);
+    struct BakeAreaInfo { bool valid = false; bool shown = false; bool failed = false;
+                          glm::ivec3 dims = glm::ivec3(0); float spacing = 0.0f; size_t gpuBytes = 0;
+                          uint64_t inputHash = 0; };
+    BakeAreaInfo bakeAreaInfo(int configId, int variant) const;
     // Editor bake (RenderGIBake.cpp, desktop GL 4.3 only): fills the probe grid of `out` from the
     // invariable objects, using the voxel cone tracer. Returns false with `status` explaining.
+    struct GIBakeScope {
+        int configId = -1;                              // BakeConfig object, -1 = whole scene
+        const std::unordered_set<int>* members = nullptr; // objects of the area, null = whole scene
+        bool includeSurroundings = true;                // others still block, bounce and emit light
+        // Called between tiles with 0..1; return false to cancel the bake.
+        std::function<bool(float)> progress;
+    };
     bool bakeGI(const std::vector<SceneObject>& sceneObjects, const SkyboxSettings& settings,
-                GIBakeData& out, std::string& status);
+                GIBakeData& out, std::string& status, const GIBakeScope* scope = nullptr);
     // Recaptures every enabled ReflectionCast with the installed bake active and reads the
     // cubes back into `out`.
     // Hash of everything the bake depends on (invariable geometry, Mixed/Baked lights, bake
     // settings); a loaded bake whose stored hash differs is stale. Editor only.
-    uint64_t giBakeInputHash(const std::vector<SceneObject>& sceneObjects, const SkyboxSettings& settings) const;
+    uint64_t giBakeInputHash(const std::vector<SceneObject>& sceneObjects, const SkyboxSettings& settings,
+                             const GIBakeScope* scope = nullptr) const;
     bool bakeGIReflections(const std::vector<SceneObject>& sceneObjects, float nearPlane, float farPlane,
-                           std::vector<GIBakeReflection>& out, std::string& status);
+                           std::vector<GIBakeReflection>& out, std::string& status,
+                           const std::unordered_set<int>* members = nullptr);
     struct BakedGIInfo { bool valid = false; glm::ivec3 dims = glm::ivec3(0); float spacing = 0.0f;
                          bool hasDirect = false; size_t gpuBytes = 0; size_t reflections = 0;
                          uint64_t inputHash = 0; std::string error; };

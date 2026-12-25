@@ -630,6 +630,8 @@ bool Project::load(const fs::path& projectFilePath) {
                 playerSettings.cursorLocked = ParseProjectBool(value);
             } else if (key == "playerCursorVisible") {
                 playerSettings.cursorVisible = ParseProjectBool(value);
+            } else if (key == "playerScriptTickRate") {
+                playerSettings.scriptTickRate = std::clamp(std::stoi(value), 0, 1000);
             } else if (key == "playerBuildTarget") {
                 playerSettings.buildTarget = value;
             } else if (key == "playerApplicationIcon") {
@@ -914,6 +916,7 @@ void Project::saveProjectFile() const {
     file << "playerNativeDisplayResolution=" << (playerSettings.nativeDisplayResolution ? 1 : 0) << "\n";
     file << "playerCursorLocked=" << (playerSettings.cursorLocked ? 1 : 0) << "\n";
     file << "playerCursorVisible=" << (playerSettings.cursorVisible ? 1 : 0) << "\n";
+    file << "playerScriptTickRate=" << std::clamp(playerSettings.scriptTickRate, 0, 1000) << "\n";
     file << "playerBuildTarget=" << playerSettings.buildTarget << "\n";
     file << "playerApplicationIcon=" << playerSettings.applicationIconPath << "\n";
     file << "playerSaveDataPathBehavior=" << playerSettings.saveDataPathBehavior << "\n";
@@ -2115,8 +2118,26 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
             file << "lightShadowOpacityFadeIn=" << obj.light.shadowOpacityFadeIn << "\n";
             file << "lightShadowOpacityFadeOut=" << obj.light.shadowOpacityFadeOut << "\n";
             file << "lightEnabled=" << (obj.light.enabled ? 1 : 0) << "\n";
+            if (!obj.light.volumetric) file << "lightVolumetric=0\n";
             if (obj.light.bakeMode != LightBakeMode::Mixed) {
                 file << "lightBakeMode=" << static_cast<int>(obj.light.bakeMode) << "\n";
+            }
+            if (obj.hasBakeConfig) {
+                const BakeConfigComponent& bake = obj.bakeConfig;
+                file << "hasBakeConfig=1\n";
+                file << "bakeConfigEnabled=" << (bake.enabled ? 1 : 0) << "\n";
+                file << "bakeConfigTag=" << bake.tag << "\n";
+                file << "bakeConfigProbeSpacing=" << bake.probeSpacing << "\n";
+                file << "bakeConfigResolution=" << bake.resolution << "\n";
+                file << "bakeConfigSurroundings=" << (bake.includeSurroundings ? 1 : 0) << "\n";
+                file << "bakeConfigKeepLoaded=" << (bake.keepVariantsLoaded ? 1 : 0) << "\n";
+                file << "bakeConfigVariantCount=" << bake.variants.size() << "\n";
+                for (size_t vi = 0; vi < bake.variants.size(); ++vi) {
+                    const std::string k = "bakeConfigVariant" + std::to_string(vi);
+                    file << k << "Name=" << bake.variants[vi].name << "\n";
+                    file << k << "Object=" << bake.variants[vi].conditionObjectId << "\n";
+                    file << k << "Path=" << bake.variants[vi].bakePath << "\n";
+                }
             }
             if (obj.hasInstancer) {
                 const InstancerComponent& inst = obj.instancer;
@@ -2144,6 +2165,61 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "instancerCount=" << inst.instanceCount() << "\n";
                 if (inst.instanceCount() > 0) {
                     file << "instancerData=" << InstancerRuntime::EncodeInstances(*inst.instances) << "\n";
+                }
+            }
+            if (obj.hasWorld) {
+                const WorldComponent& wc = obj.world;
+                file << "hasWorld=1\n";
+                file << "worldEnabled=" << (wc.enabled ? 1 : 0) << "\n";
+                file << "worldDefinition=" << wc.definitionPath << "\n";
+                file << "worldViewDistance=" << wc.viewDistance << "\n";
+                file << "worldCollisionDistance=" << wc.collisionDistance << "\n";
+                file << "worldSplitFactor=" << wc.splitFactor << "\n";
+                file << "worldMaxCollisionTiles=" << wc.maxCollisionTiles << "\n";
+                file << "worldTileCache=" << wc.tileCacheSize << "\n";
+                file << "worldTilesPerFrame=" << wc.tilesPerFrame << "\n";
+                file << "worldWorkers=" << wc.workerThreads << "\n";
+                file << "worldTileResolution=" << wc.fineResolution << "\n";
+                file << "worldStreamInEditor=" << (wc.streamInEditor ? 1 : 0) << "\n";
+                file << "worldShowTileBounds=" << (wc.showTileBounds ? 1 : 0) << "\n";
+                file << "worldOverrideMall=" << (wc.overrideMall ? 1 : 0) << "\n";
+                file << "worldMallCenter=" << wc.mallCenter.x << "," << wc.mallCenter.y << "\n";
+                file << "worldMallHalfSize=" << wc.mallHalfSize.x << "," << wc.mallHalfSize.y << "\n";
+                file << "worldMallRotation=" << wc.mallRotationDegrees << "\n";
+                file << "worldVegetationLibrary=" << wc.vegetationLibrary << "\n";
+                file << "worldVegetationDensity=" << wc.vegetationDensity << "\n";
+                file << "worldForestMaxTph=" << wc.forestMaxTreesPerHectare << "\n";
+                file << "worldTreeBillboardLevels=" << wc.treeBillboardLevels << "\n";
+                file << "worldGrassDistance=" << wc.grassDistance << "\n";
+                file << "worldGrassDensity=" << wc.grassDensityScale << "\n";
+                file << "worldGrassBase=" << wc.grassBaseColor.x << "," << wc.grassBaseColor.y << "," << wc.grassBaseColor.z << "\n";
+                file << "worldGrassTip=" << wc.grassTipColor.x << "," << wc.grassTipColor.y << "," << wc.grassTipColor.z << "\n";
+                file << "worldGrassDry=" << wc.grassDryColor.x << "," << wc.grassDryColor.y << "," << wc.grassDryColor.z << "\n";
+                file << "worldStreetlightStrength=" << wc.streetlightStrength << "\n";
+                file << "worldStreetlightIntensity=" << wc.streetlightIntensity << "\n";
+                file << "worldStreetlightRange=" << wc.streetlightRange << "\n";
+                file << "worldTreeMeshDistance=" << wc.treeMeshDistance << "\n";
+                file << "worldTreeMeshFadeDistance=" << wc.treeMeshFadeDistance << "\n";
+                file << "worldOceanEnabled=" << (wc.oceanEnabled ? 1 : 0) << "\n";
+                file << "worldOceanWaveAmplitude=" << wc.oceanWaveAmplitude << "\n";
+                file << "worldOceanWaveLength=" << wc.oceanWaveLength << "\n";
+                file << "worldOceanWaveSpeed=" << wc.oceanWaveSpeed << "\n";
+                file << "worldOceanWind=" << wc.oceanWindDegrees << "\n";
+                file << "worldOceanChoppiness=" << wc.oceanChoppiness << "\n";
+                file << "worldOceanClarity=" << wc.oceanClarity << "\n";
+                file << "worldOceanFoam=" << wc.oceanFoam << "\n";
+                file << "worldOceanReflection=" << wc.oceanReflection << "\n";
+                file << "worldOceanQuality=" << wc.oceanQuality << "\n";
+                file << "worldOceanShallow=" << wc.oceanShallowColor.x << "," << wc.oceanShallowColor.y << "," << wc.oceanShallowColor.z << "\n";
+                file << "worldOceanDeep=" << wc.oceanDeepColor.x << "," << wc.oceanDeepColor.y << "," << wc.oceanDeepColor.z << "\n";
+                for (int i = 0; i < 4; ++i) {
+                    const TerrainLayer& l = wc.layers[i];
+                    const std::string k = "worldLayer" + std::to_string(i);
+                    file << k << "Albedo=" << l.albedoPath << "\n";
+                    file << k << "Normal=" << l.normalPath << "\n";
+                    file << k << "Tiling=" << l.tiling << "\n";
+                    file << k << "NormalStrength=" << l.normalStrength << "\n";
+                    file << k << "Tint=" << l.tint.x << "," << l.tint.y << "," << l.tint.z << "\n";
                 }
             }
             if (obj.hasTerrain) {
@@ -2363,6 +2439,13 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "netManagerSendRate=" << mgr.sendRateHz << "\n";
                 file << "netManagerSerializationRate=" << mgr.serializationRateHz << "\n";
                 file << "netManagerMaxOutBps=" << mgr.maxOutboundBytesPerSecond << "\n";
+                file << "netManagerSpawnEffect=" << mgr.spawnEffect << "\n";
+                file << "netManagerSpawnEffectDuration=" << mgr.spawnEffectDuration << "\n";
+                file << "netManagerDespawnEffectDuration=" << mgr.despawnEffectDuration << "\n";
+                file << "netManagerSpawnEffectColor=" << mgr.spawnEffectColor.x << "," << mgr.spawnEffectColor.y << "," << mgr.spawnEffectColor.z << "\n";
+                file << "netManagerSpawnEffectHeight=" << mgr.spawnEffectHeight << "\n";
+                file << "netManagerSpawnEffectEdge=" << mgr.spawnEffectEdge << "\n";
+                file << "netManagerDespawnOnOwnerLeave=" << (mgr.despawnOnOwnerLeave ? 1 : 0) << "\n";
             }
             if (obj.hasAssemblage) {
                 const AssemblageComponent& assemblage = obj.assemblage;
@@ -3063,6 +3146,17 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"netManagerSendRate", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.sendRateHz = std::stoi(value); }},
         {"netManagerSerializationRate", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.serializationRateHz = std::stoi(value); }},
         {"netManagerMaxOutBps", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.maxOutboundBytesPerSecond = std::stoi(value); }},
+        {"netManagerSpawnEffect", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.spawnEffect = std::clamp(std::stoi(value), 0, 1); }},
+        {"netManagerSpawnEffectDuration", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.spawnEffectDuration = std::clamp(std::stof(value), 0.1f, 10.0f); }},
+        {"netManagerDespawnEffectDuration", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.despawnEffectDuration = std::clamp(std::stof(value), 0.1f, 10.0f); }},
+        {"netManagerSpawnEffectColor", +[](SceneObject& obj, const std::string& value) {
+             obj.hasNetworkManager = true;
+             float r = 0.2f, g = 0.9f, b = 1.0f;
+             if (std::sscanf(value.c_str(), "%f,%f,%f", &r, &g, &b) == 3) obj.networkManager.spawnEffectColor = glm::vec3(r, g, b);
+         }},
+        {"netManagerSpawnEffectHeight", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.spawnEffectHeight = std::clamp(std::stof(value), 0.1f, 50.0f); }},
+        {"netManagerSpawnEffectEdge", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.spawnEffectEdge = std::clamp(std::stof(value), 0.01f, 0.5f); }},
+        {"netManagerDespawnOnOwnerLeave", +[](SceneObject& obj, const std::string& value) { obj.hasNetworkManager = true; obj.networkManager.despawnOnOwnerLeave = std::stoi(value) != 0; }},
         {"uiType", +[](SceneObject& obj, const std::string& value) {
              obj.ui.type = static_cast<UIElementType>(std::stoi(value));
              if (obj.ui.type != UIElementType::None) {
@@ -3706,6 +3800,7 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"lightShadowOpacityFadeIn", +[](SceneObject& obj, const std::string& value) { obj.light.shadowOpacityFadeIn = std::stof(value); }},
         {"lightShadowOpacityFadeOut", +[](SceneObject& obj, const std::string& value) { obj.light.shadowOpacityFadeOut = std::stof(value); }},
         {"lightEnabled", +[](SceneObject& obj, const std::string& value) { obj.light.enabled = (std::stoi(value) != 0); }},
+        {"lightVolumetric", +[](SceneObject& obj, const std::string& value) { obj.light.volumetric = (std::stoi(value) != 0); }},
         {"lightBakeMode", +[](SceneObject& obj, const std::string& value) { obj.light.bakeMode = static_cast<LightBakeMode>(std::clamp(std::stoi(value), 0, 2)); }},
         {"reflectionCastEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasReflectionCast = true; obj.reflectionCast.enabled = std::stoi(value) != 0; }},
         {"reflectionCastUpdateMode", +[](SceneObject& obj, const std::string& value) {
@@ -3747,7 +3842,86 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"mirrorNormalTilingOffset", +[](SceneObject& obj, const std::string& value) { ParseVec4(value, obj.mirror.normalTilingOffset); }},
         {"mirrorNormalSpeed", +[](SceneObject& obj, const std::string& value) { ParseVec2(value, obj.mirror.normalSpeed); }},
         {"mirrorBlur", +[](SceneObject& obj, const std::string& value) { obj.mirror.blur = std::clamp(std::stof(value), 0.0f, 2.0f); }},
+        {"worldVegetationLibrary", +[](SceneObject& obj, const std::string& value) { obj.world.vegetationLibrary = value; }},
+        {"worldForestMaxTph", +[](SceneObject& obj, const std::string& value) { obj.world.forestMaxTreesPerHectare = std::stof(value); }},
+        {"worldTreeBillboardLevels", +[](SceneObject& obj, const std::string& value) { obj.world.treeBillboardLevels = std::clamp(std::stoi(value), 0, 5); }},
+        {"worldGrassDistance", +[](SceneObject& obj, const std::string& value) { obj.world.grassDistance = std::stof(value); }},
+        {"worldGrassDensity", +[](SceneObject& obj, const std::string& value) { obj.world.grassDensityScale = std::stof(value); }},
+        {"worldGrassBase", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.grassBaseColor); }},
+        {"worldGrassTip", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.grassTipColor); }},
+        {"worldGrassDry", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.grassDryColor); }},
+        {"worldStreetlightStrength", +[](SceneObject& obj, const std::string& value) { obj.world.streetlightStrength = std::stof(value); }},
+        {"worldStreetlightIntensity", +[](SceneObject& obj, const std::string& value) { obj.world.streetlightIntensity = std::stof(value); }},
+        {"worldStreetlightRange", +[](SceneObject& obj, const std::string& value) { obj.world.streetlightRange = std::stof(value); }},
+        {"worldTreeMeshDistance", +[](SceneObject& obj, const std::string& value) { obj.world.treeMeshDistance = std::stof(value); }},
+        {"worldTreeMeshFadeDistance", +[](SceneObject& obj, const std::string& value) { obj.world.treeMeshFadeDistance = std::stof(value); }},
+        {"worldVegetationDensity", +[](SceneObject& obj, const std::string& value) { obj.world.vegetationDensity = std::stof(value); }},
+        {"worldOceanEnabled", +[](SceneObject& obj, const std::string& value) { obj.world.oceanEnabled = std::stoi(value) != 0; }},
+        {"worldOceanWaveAmplitude", +[](SceneObject& obj, const std::string& value) { obj.world.oceanWaveAmplitude = std::stof(value); }},
+        {"worldOceanWaveLength", +[](SceneObject& obj, const std::string& value) { obj.world.oceanWaveLength = std::stof(value); }},
+        {"worldOceanWaveSpeed", +[](SceneObject& obj, const std::string& value) { obj.world.oceanWaveSpeed = std::stof(value); }},
+        {"worldOceanWind", +[](SceneObject& obj, const std::string& value) { obj.world.oceanWindDegrees = std::stof(value); }},
+        {"worldOceanChoppiness", +[](SceneObject& obj, const std::string& value) { obj.world.oceanChoppiness = std::stof(value); }},
+        {"worldOceanClarity", +[](SceneObject& obj, const std::string& value) { obj.world.oceanClarity = std::stof(value); }},
+        {"worldOceanFoam", +[](SceneObject& obj, const std::string& value) { obj.world.oceanFoam = std::stof(value); }},
+        {"worldOceanReflection", +[](SceneObject& obj, const std::string& value) { obj.world.oceanReflection = std::stof(value); }},
+        {"worldOceanQuality", +[](SceneObject& obj, const std::string& value) { obj.world.oceanQuality = std::clamp(std::stoi(value), 0, 2); }},
+        {"worldOceanShallow", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.oceanShallowColor); }},
+        {"worldOceanDeep", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.oceanDeepColor); }},
+        {"hasWorld", +[](SceneObject& obj, const std::string& value) { obj.hasWorld = std::stoi(value) != 0; }},
+        {"worldEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasWorld = true; obj.world.enabled = std::stoi(value) != 0; }},
+        {"worldDefinition", +[](SceneObject& obj, const std::string& value) { obj.hasWorld = true; obj.world.definitionPath = value; }},
+        {"worldViewDistance", +[](SceneObject& obj, const std::string& value) { obj.world.viewDistance = std::stof(value); }},
+        {"worldCollisionDistance", +[](SceneObject& obj, const std::string& value) { obj.world.collisionDistance = std::stof(value); }},
+        {"worldSplitFactor", +[](SceneObject& obj, const std::string& value) { obj.world.splitFactor = std::stof(value); }},
+        {"worldMaxCollisionTiles", +[](SceneObject& obj, const std::string& value) { obj.world.maxCollisionTiles = std::stoi(value); }},
+        {"worldTileCache", +[](SceneObject& obj, const std::string& value) { obj.world.tileCacheSize = std::stoi(value); }},
+        {"worldTilesPerFrame", +[](SceneObject& obj, const std::string& value) { obj.world.tilesPerFrame = std::stoi(value); }},
+        {"worldWorkers", +[](SceneObject& obj, const std::string& value) { obj.world.workerThreads = std::stoi(value); }},
+        {"worldTileResolution", +[](SceneObject& obj, const std::string& value) { obj.world.fineResolution = std::stoi(value); }},
+        {"worldStreamInEditor", +[](SceneObject& obj, const std::string& value) { obj.world.streamInEditor = std::stoi(value) != 0; }},
+        {"worldShowTileBounds", +[](SceneObject& obj, const std::string& value) { obj.world.showTileBounds = std::stoi(value) != 0; }},
+        {"worldOverrideMall", +[](SceneObject& obj, const std::string& value) { obj.world.overrideMall = std::stoi(value) != 0; }},
+        {"worldMallCenter", +[](SceneObject& obj, const std::string& value) { ParseVec2(value, obj.world.mallCenter); }},
+        {"worldMallHalfSize", +[](SceneObject& obj, const std::string& value) { ParseVec2(value, obj.world.mallHalfSize); }},
+        {"worldMallRotation", +[](SceneObject& obj, const std::string& value) { obj.world.mallRotationDegrees = std::stof(value); }},
+        {"worldLayer0Albedo", +[](SceneObject& obj, const std::string& value) { obj.world.layers[0].albedoPath = value; }},
+        {"worldLayer0Normal", +[](SceneObject& obj, const std::string& value) { obj.world.layers[0].normalPath = value; }},
+        {"worldLayer0Tiling", +[](SceneObject& obj, const std::string& value) { obj.world.layers[0].tiling = std::stof(value); }},
+        {"worldLayer0NormalStrength", +[](SceneObject& obj, const std::string& value) { obj.world.layers[0].normalStrength = std::stof(value); }},
+        {"worldLayer0Tint", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.layers[0].tint); }},
+        {"worldLayer1Albedo", +[](SceneObject& obj, const std::string& value) { obj.world.layers[1].albedoPath = value; }},
+        {"worldLayer1Normal", +[](SceneObject& obj, const std::string& value) { obj.world.layers[1].normalPath = value; }},
+        {"worldLayer1Tiling", +[](SceneObject& obj, const std::string& value) { obj.world.layers[1].tiling = std::stof(value); }},
+        {"worldLayer1NormalStrength", +[](SceneObject& obj, const std::string& value) { obj.world.layers[1].normalStrength = std::stof(value); }},
+        {"worldLayer1Tint", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.layers[1].tint); }},
+        {"worldLayer2Albedo", +[](SceneObject& obj, const std::string& value) { obj.world.layers[2].albedoPath = value; }},
+        {"worldLayer2Normal", +[](SceneObject& obj, const std::string& value) { obj.world.layers[2].normalPath = value; }},
+        {"worldLayer2Tiling", +[](SceneObject& obj, const std::string& value) { obj.world.layers[2].tiling = std::stof(value); }},
+        {"worldLayer2NormalStrength", +[](SceneObject& obj, const std::string& value) { obj.world.layers[2].normalStrength = std::stof(value); }},
+        {"worldLayer2Tint", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.layers[2].tint); }},
+        {"worldLayer3Albedo", +[](SceneObject& obj, const std::string& value) { obj.world.layers[3].albedoPath = value; }},
+        {"worldLayer3Normal", +[](SceneObject& obj, const std::string& value) { obj.world.layers[3].normalPath = value; }},
+        {"worldLayer3Tiling", +[](SceneObject& obj, const std::string& value) { obj.world.layers[3].tiling = std::stof(value); }},
+        {"worldLayer3NormalStrength", +[](SceneObject& obj, const std::string& value) { obj.world.layers[3].normalStrength = std::stof(value); }},
+        {"worldLayer3Tint", +[](SceneObject& obj, const std::string& value) { ParseVec3(value, obj.world.layers[3].tint); }},
         {"hasTerrain", +[](SceneObject& obj, const std::string& value) { obj.hasTerrain = std::stoi(value) != 0; }},
+        {"hasBakeConfig", +[](SceneObject& obj, const std::string& value) { obj.hasBakeConfig = std::stoi(value) != 0; }},
+        {"bakeConfigEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasBakeConfig = true; obj.bakeConfig.enabled = std::stoi(value) != 0; }},
+        {"bakeConfigTag", +[](SceneObject& obj, const std::string& value) { obj.bakeConfig.tag = value; }},
+        {"bakeConfigProbeSpacing", +[](SceneObject& obj, const std::string& value) {
+             const float spacing = std::stof(value);
+             obj.bakeConfig.probeSpacing = spacing > 0.0f ? std::clamp(spacing, 0.05f, 4.0f) : 0.0f;
+         }},
+        {"bakeConfigResolution", +[](SceneObject& obj, const std::string& value) {
+             const int resolution = std::stoi(value);
+             obj.bakeConfig.resolution = resolution > 0 ? NormalizeGIBakeResolution(resolution) : 0;
+         }},
+        {"bakeConfigSurroundings", +[](SceneObject& obj, const std::string& value) { obj.bakeConfig.includeSurroundings = std::stoi(value) != 0; }},
+        {"bakeConfigKeepLoaded", +[](SceneObject& obj, const std::string& value) { obj.bakeConfig.keepVariantsLoaded = std::stoi(value) != 0; }},
+        {"bakeConfigVariantCount", +[](SceneObject& obj, const std::string& value) {
+             obj.bakeConfig.variants.resize(static_cast<size_t>(std::clamp(std::stoi(value), 0, 64)));
+         }},
         {"hasInstancer", +[](SceneObject& obj, const std::string& value) { obj.hasInstancer = std::stoi(value) != 0; }},
         {"instancerEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasInstancer = true; obj.instancer.enabled = std::stoi(value) != 0; }},
         {"instancerProtoCount", +[](SceneObject& obj, const std::string& value) {
@@ -4638,7 +4812,7 @@ static bool ParseSceneSkyboxKey(SkyboxSettings& sceneSkyboxSettings, const std::
         return true;
     }
     if (key == "skyboxGiBakeResolution") {
-        sceneSkyboxSettings.giBakeResolution = std::clamp((std::stoi(value) + 16) / 32 * 32, 64, 512);
+        sceneSkyboxSettings.giBakeResolution = NormalizeGIBakeResolution(std::stoi(value));
         return true;
     }
     if (key == "skyboxGiBakeNormalOffset") {
@@ -4825,6 +4999,21 @@ bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
                     handlerIt->second(*currentObj, value);
                 } else if (ParseTerrainKey(*currentObj, key, value)) {
                     // handled: terrain* keys
+                } else if (key.rfind("bakeConfigVariant", 0) == 0) {
+                    // bakeConfigVariant<index><Field>: one variant setting.
+                    size_t digitsEnd = 17;
+                    while (digitsEnd < key.size() && std::isdigit(static_cast<unsigned char>(key[digitsEnd]))) ++digitsEnd;
+                    if (digitsEnd > 17 && digitsEnd - 17 < 3) {
+                        const size_t index = static_cast<size_t>(std::stoul(key.substr(17, digitsEnd - 17)));
+                        if (index < 64) {
+                            auto& variants = currentObj->bakeConfig.variants;
+                            if (variants.size() <= index) variants.resize(index + 1);
+                            const std::string field = key.substr(digitsEnd);
+                            if (field == "Name") variants[index].name = value;
+                            else if (field == "Object") variants[index].conditionObjectId = std::stoi(value);
+                            else if (field == "Path") variants[index].bakePath = value;
+                        }
+                    }
                 } else if (key.rfind("instancerProto", 0) == 0) {
                     // instancerProto<index><Field>: one prototype setting.
                     currentObj->hasInstancer = true;

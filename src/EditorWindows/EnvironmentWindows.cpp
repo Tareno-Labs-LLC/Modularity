@@ -1,5 +1,6 @@
 #include "../EditorLocalization.h"
 #include "Engine.h"
+#include "GIBakeFields.h"
 #include "ModelLoader.h"
 #include <algorithm>
 #include <array>
@@ -548,7 +549,7 @@ void Engine::renderEnvironmentWindow() {
         updated.giBakedEnabled = uiGiBakedEnabled;
         updated.giBakePath = uiGiBakePath;
         updated.giBakeProbeSpacing = std::clamp(uiGiBakeProbeSpacing, 0.1f, 4.0f);
-        updated.giBakeResolution = std::clamp((uiGiBakeResolution + 16) / 32 * 32, 64, 512);
+        updated.giBakeResolution = NormalizeGIBakeResolution(uiGiBakeResolution);
         updated.giBakeNormalOffset = std::clamp(uiGiBakeNormalOffset, 0.0f, 1.0f);
         updated.giBakedIntensity = std::max(0.0f, uiGiBakedIntensity);
         updated.giBakedAoStrength = std::clamp(uiGiBakedAoStrength, 0.0f, 4.0f);
@@ -1205,30 +1206,11 @@ void Engine::renderEnvironmentWindow() {
                         applySkySettings();
                     }
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                        ImGui::SetTooltip("Distance between probes. Smaller is sharper and larger on disk.");
+                        ImGui::SetTooltip("Desired distance between probes. Smaller is sharper and larger on disk.\nThe bake increases spacing automatically if the grid exceeds memory or texture limits.");
                     }
                 });
                 drawSettingRow("Bake Resolution", [&] {
-                    const int resolutions[] = { 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512 };
-                    int index = 0;
-                    for (int i = 0; i < IM_ARRAYSIZE(resolutions); ++i) {
-                        if (resolutions[i] == uiGiBakeResolution) index = i;
-                    }
-                    char label[16];
-                    std::snprintf(label, sizeof(label), "%d", resolutions[index]);
-                    if (ImGui::BeginCombo("##GiBakeResolution", label)) {
-                        for (int i = 0; i < IM_ARRAYSIZE(resolutions); ++i) {
-                            std::snprintf(label, sizeof(label), "%d", resolutions[i]);
-                            if (ImGui::Selectable(label, i == index)) {
-                                uiGiBakeResolution = resolutions[i];
-                                applySkySettings();
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                        ImGui::SetTooltip("Voxel resolution used while baking (not at runtime).");
-                    }
+                    if (GIBakeResolutionField("##GiBakeResolution", uiGiBakeResolution, false)) applySkySettings();
                 });
                 drawSettingRow("Normal Offset", [&] {
                     if (ImGui::SliderFloat("##GiBakeNormalOffset", &uiGiBakeNormalOffset, 0.0f, 1.0f, "%.2f")) {
@@ -1269,11 +1251,27 @@ void Engine::renderEnvironmentWindow() {
                     ImGui::BeginDisabled(uiGiBakePath.empty());
                     if (ImGui::Button("Clear Bake")) {
                         uiGiBakePath.clear();
-                        uiGiBakedEnabled = false;
+                        // Bake Config areas use the same switch; clearing the scene bake keeps them.
+                        if (renderer.bakeAreaCount() == 0) uiGiBakedEnabled = false;
                         applySkySettings();
                     }
                     ImGui::EndDisabled();
                 });
+                const bool sceneHasBakeAreas = std::any_of(sceneObjects.begin(), sceneObjects.end(),
+                    [](const SceneObject& candidate) { return candidate.hasBakeConfig; });
+                if (sceneHasBakeAreas) {
+                    drawSettingRow("Areas", [&] {
+                        ImGui::BeginDisabled(!renderer.giSupported());
+                        if (ImGui::Button("Bake All Areas")) requestGIBakeAllAreas();
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                            ImGui::SetTooltip("Bakes every Bake Config area and each of its variants, one after\n"
+                                              "another. Areas switched off in the Hierarchy are included.");
+                        }
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("%zu in use", renderer.bakeAreaCount());
+                    });
+                }
                 drawSettingRow("Status", [&] {
                     if (uiGiBakePath.empty()) {
                         ImGui::TextDisabled("No bake");
