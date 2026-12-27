@@ -4,8 +4,10 @@
 #include "ScriptHostExports.h"
 #include "AsanReportPath.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 #include <filesystem>
 #include <iostream>
@@ -35,7 +37,12 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #include <unistd.h>
 #endif
 
+#if !defined(_WIN32) && !defined(__linux__)
+#include <unistd.h>  // access() and execv() for the ModuHub hand-off
+#endif
+
 #include "Platform/ExecutablePath.h"
+#include "Platform/ProcessLaunch.h"
 
 static void setProcessDisplayName(int argc, char** argv) {
 #if defined(__linux__)
@@ -188,21 +195,202 @@ static Engine::AutoShotConfig autoShotConfigFromArgs(int argc, char** argv) {
 // Skipped when ModuHub started us (MODUHUB_LAUNCHED), when any argument is
 // given (a project path, --lsp, --vr-editor, ...), with --no-hub, or when no
 // ModuHub binary can be found, so a plain build keeps booting the editor.
-static std::filesystem::path findModuHubBinary() {
+//
+// Modularity and ModuHub are portable, so a ModuHub on another drive is fine to
+// use. Every candidate is checked first (verifyModuHubBinary): the first one
+// that passes is launched. If only files that fail the check were found, the
+// user is asked before one is started, and the default is to open the editor.
+
+// Text every real ModuHub build contains: it sets MODUHUB_LAUNCHED when it
+// starts the editor (without it the editor would hand straight back to the Hub)
+// and MODUHUB_STATUS_FILE for the hand-off status (Engine::updateModuHubStatus).
+static const char* const kModuHubRequiredMarkers[] = { "MODUHUB_LAUNCHED", "MODUHUB_STATUS_FILE" };
+static const std::uintmax_t kModuHubMinBytes = 64u * 1024u;               // smaller is a script or a stub
+static const std::uintmax_t kModuHubMaxBytes = 1024ull * 1024ull * 1024ull;
+
+#if !defined(__APPLE__)
+static uint16_t readLe16(const unsigned char* p) { return uint16_t(p[0] | (p[1] << 8)); }
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
+static uint32_t readLe32(const unsigned char* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+#else
+static uint16_t readBe16(const unsigned char* p) { return uint16_t((p[0] << 8) | p[1]); }
+#endif
+
+// True when the file is a program in this platform's executable format, built
+// for the same CPU as the editor where that can be told from the header.
+static bool moduHubHeaderMatchesHost(std::ifstream& in, const unsigned char* header) {
+#if defined(_WIN32)
+  if (header[0] != 'M' || header[1] != 'Z') return false;
+  const uint32_t peOffset = readLe32(header + 0x3C);
+  unsigned char pe[6] = {};
+  in.clear();
+  in.seekg(static_cast<std::streamoff>(peOffset), std::ios::beg);
+  in.read(reinterpret_cast<char*>(pe), sizeof(pe));
+  if (in.gcount() != static_cast<std::streamsize>(sizeof(pe))) return false;
+  if (pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return false;
+  const uint16_t machine = readLe16(pe + 4);
+#if defined(_M_X64) || defined(__x86_64__)
+  return machine == 0x8664;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+  return machine == 0xAA64 || machine == 0x8664;   // ARM64 Windows also runs x64 programs
+#elif defined(_M_IX86) || defined(__i386__)
+  return machine == 0x14C;
+#else
+  (void)machine;
+  return true;
+#endif
+#elif defined(__APPLE__)
+  (void)in;
+  const uint32_t magic = readLe32(header);
+  return magic == 0xFEEDFACFu ||                                  // 64-bit Mach-O
+         magic == 0xBEBAFECAu || magic == 0xBFBAFECAu;            // universal binary (stored big-endian)
+#else
+  (void)in;
+  if (header[0] != 0x7F || header[1] != 'E' || header[2] != 'L' || header[3] != 'F') return false;
+  if (header[4] != (sizeof(void*) == 8 ? 2 : 1)) return false;     // EI_CLASS: 64- or 32-bit
+  const bool littleEndian = header[5] == 1;                        // EI_DATA
+  const uint16_t type = littleEndian ? readLe16(header + 16) : readBe16(header + 16);
+  const uint16_t machine = littleEndian ? readLe16(header + 18) : readBe16(header + 18);
+  if (type != 2 && type != 3) return false;                        // ET_EXEC or ET_DYN (PIE)
+#if defined(__x86_64__)
+  return machine == 62;
+#elif defined(__aarch64__)
+  return machine == 183;
+#elif defined(__i386__)
+  return machine == 3;
+#elif defined(__arm__)
+  return machine == 40;
+#elif defined(__riscv)
+  return machine == 243;
+#else
+  (void)machine;
+  return true;
+#endif
+#endif
+}
+
+// Checks that `path` looks like a genuine ModuHub build. On failure `reason`
+// says why in a few words, for the warning popup.
+static bool verifyModuHubBinary(const std::filesystem::path& path, std::string& reason) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::uintmax_t size = fs::file_size(path, ec);
+  if (ec) { reason = "it could not be read"; return false; }
+  if (size < kModuHubMinBytes || size > kModuHubMaxBytes) {
+    reason = "its size (" + std::to_string(size) + " bytes) doesn't match a ModuHub build";
+    return false;
+  }
+#if !defined(_WIN32)
+  if (::access(path.c_str(), X_OK) != 0) { reason = "it isn't marked as a program you can run"; return false; }
+#endif
+  std::ifstream in(path, std::ios::binary);
+  if (!in) { reason = "it could not be opened"; return false; }
+  unsigned char header[64] = {};
+  in.read(reinterpret_cast<char*>(header), sizeof(header));
+  if (in.gcount() != static_cast<std::streamsize>(sizeof(header))) { reason = "it is too short to be a program"; return false; }
+  if (!moduHubHeaderMatchesHost(in, header)) { reason = "it isn't a program built for this computer"; return false; }
+
+  // Look for the code references in 1 MiB chunks, keeping a small overlap so a
+  // marker that straddles two chunks is still found.
+  const size_t markerCount = sizeof(kModuHubRequiredMarkers) / sizeof(kModuHubRequiredMarkers[0]);
+  std::vector<bool> found(markerCount, false);
+  size_t longest = 0;
+  for (const char* m : kModuHubRequiredMarkers) longest = std::max(longest, std::strlen(m));
+  in.clear();
+  in.seekg(0, std::ios::beg);
+  std::string window;
+  std::vector<char> chunk(1u << 20);
+  size_t remaining = markerCount;
+  while (remaining > 0 && in) {
+    in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const std::streamsize got = in.gcount();
+    if (got <= 0) break;
+    window.append(chunk.data(), static_cast<size_t>(got));
+    for (size_t i = 0; i < markerCount; ++i) {
+      if (!found[i] && window.find(kModuHubRequiredMarkers[i]) != std::string::npos) {
+        found[i] = true;
+        --remaining;
+      }
+    }
+    if (window.size() > longest) window.erase(0, window.size() - (longest - 1));
+  }
+  if (remaining > 0) {
+    reason = "it doesn't contain the code ModuHub uses to start the editor";
+    return false;
+  }
+  return true;
+}
+
+#if defined(_WIN32)
+static std::wstring widenUtf8(const std::string& text) {
+  if (text.empty()) return std::wstring();
+  const int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+  if (count <= 0) return std::wstring(text.begin(), text.end());
+  std::wstring wide(static_cast<size_t>(count), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &wide[0], count);
+  return wide;
+}
+#endif
+
+// Warns that `hub` failed the check and asks whether to start it anyway.
+// Returns true only when the user picks "Launch Anyway"; closing the popup, or
+// having no way to show one, opens the editor instead.
+static bool askToLaunchUnverifiedModuHub(const std::filesystem::path& hub, const std::string& reason) {
+  const std::string title = "ModuHub check failed";
+  const std::string message =
+      "Modularity found a program named ModuHub, but it doesn't look like a real ModuHub build, "
+      "so it wasn't started.\n\n" + hub.string() + "\n\nWhy: " + reason + ".\n\n"
+      "Only launch it if you built or copied it yourself. Otherwise Modularity opens the editor without it.";
+  std::cerr << "[ModuHub] " << hub.string() << " failed the ModuHub check: " << reason << std::endl;
+#if defined(_WIN32)
+  const std::wstring text = widenUtf8(message + "\n\nLaunch it anyway?");
+  const std::wstring caption = widenUtf8(title);
+  return MessageBoxW(nullptr, text.c_str(), caption.c_str(),
+                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES;
+#else
+  using Modularity::Process::Run;
+  using Modularity::Process::RunResult;
+#if defined(__APPLE__)
+  // The texts go in as script arguments, so nothing in the path needs escaping.
+  const RunResult r = Run({"osascript",
+                           "-e", "on run argv",
+                           "-e", "display alert (item 1 of argv) message (item 2 of argv) as warning "
+                                 "buttons {\"Open Editor\", \"Launch Anyway\"} "
+                                 "default button \"Open Editor\" cancel button \"Open Editor\"",
+                           "-e", "end run",
+                           title, message});
+  if (r.launched) return r.exitCode == 0 && r.output.find("Launch Anyway") != std::string::npos;
+#else
+  RunResult r = Run({"zenity", "--question", "--no-markup", "--icon-name=dialog-warning",
+                     "--title=" + title, "--text=" + message,
+                     "--ok-label=Launch Anyway", "--cancel-label=Open Editor", "--default-cancel"});
+  if (r.launched) return r.exitCode == 0;
+  r = Run({"kdialog", "--title", title, "--warningcontinuecancel", message,
+           "--continue-label", "Launch Anyway", "--cancel-label", "Open Editor"});
+  if (r.launched) return r.exitCode == 0;
+#endif
+  std::cerr << "[ModuHub] No dialog tool to ask with (zenity or kdialog), so it was not started. "
+               "Set MODUHUB_PATH or start it yourself if it is yours." << std::endl;
+  return false;
+#endif
+}
+
+// Every place a ModuHub binary may be, most specific first.
+static std::vector<std::filesystem::path> moduHubCandidates() {
   namespace fs = std::filesystem;
 #if defined(_WIN32)
   const char* hubName = "ModuHub.exe";
 #else
   const char* hubName = "ModuHub";
 #endif
-  std::error_code ec;
-  auto isFile = [&](const fs::path& p) { return !p.empty() && fs::is_regular_file(p, ec); };
-
+  std::vector<fs::path> candidates;
   if (const char* env = std::getenv("MODUHUB_PATH")) {
-    if (isFile(env)) return env;
+    if (*env) candidates.push_back(env);
   }
   const fs::path exeDir = Modularity::CurrentExecutablePath().parent_path();
-  std::vector<fs::path> candidates;
   if (!exeDir.empty()) {
     candidates.push_back(exeDir / hubName);
     candidates.push_back(exeDir / "ModuHub" / hubName);
@@ -220,9 +408,6 @@ static std::filesystem::path findModuHubBinary() {
     while (std::getline(ss, dir, ':')) if (!dir.empty()) candidates.push_back(fs::path(dir) / hubName);
   }
 #endif
-  for (const auto& c : candidates) {
-    if (isFile(c)) return fs::weakly_canonical(c, ec);
-  }
   // Engine and ModuHub can sit on different drives (e.g. engine on an HDD, ModuHub under
   // ~/Projects on the SSD): look for a ModuHub dev build in $HOME and on every mounted drive.
   std::vector<fs::path> roots;
@@ -247,10 +432,34 @@ static std::filesystem::path findModuHubBinary() {
 #endif
   for (const auto& root : roots) {
     for (const char* sub : {"", "Projects", "Git-base"}) {
-      const fs::path c = root / sub / "ModuHub" / "build" / hubName;
-      if (isFile(c)) return fs::weakly_canonical(c, ec);
+      candidates.push_back(root / sub / "ModuHub" / "build" / hubName);
     }
   }
+  return candidates;
+}
+
+// Returns the ModuHub to launch, or an empty path to boot the editor. A
+// candidate that passes verifyModuHubBinary wins; otherwise the first one found
+// is only returned if the user chose to launch it anyway.
+static std::filesystem::path findModuHubBinary() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path firstFailed;
+  std::string firstReason;
+  std::vector<fs::path> seen;
+  for (const auto& candidate : moduHubCandidates()) {
+    if (candidate.empty() || !fs::is_regular_file(candidate, ec)) continue;
+    const fs::path resolved = fs::weakly_canonical(candidate, ec);
+    if (std::find(seen.begin(), seen.end(), resolved) != seen.end()) continue;
+    seen.push_back(resolved);
+    std::string reason;
+    if (verifyModuHubBinary(resolved, reason)) return resolved;
+    if (firstFailed.empty()) {
+      firstFailed = resolved;
+      firstReason = reason;
+    }
+  }
+  if (!firstFailed.empty() && askToLaunchUnverifiedModuHub(firstFailed, firstReason)) return firstFailed;
   return {};
 }
 
