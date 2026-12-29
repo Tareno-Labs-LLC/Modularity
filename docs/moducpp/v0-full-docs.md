@@ -356,7 +356,7 @@ When two physics objects collide, the runtime calls these on any script attached
 
 `OnCollisionEnter`, `OnCollisionHold` and `OnCollisionExit` are the same three events under a second name. Use one name per event: declaring both does not compile.
 
-`Col` is an alias for `SceneObject*`: it's just a pointer to the other object. The name is a shorthand for "collider" but there's no per-hit struct with normals, depth, or impact velocity. If you need those, raycast or query the physics state through `ctx` separately.
+`Col` is an alias for `SceneObject*`: it's just a pointer to the other object. The name is a shorthand for "collider" but there's no per-hit struct with normals, depth, or impact velocity. If you need those, raycast or query the physics state through `ctx` separately. The one thing it adds is `other.SurfaceTag`: the tag of the material that was touched, when the other object is a model with a tag under each material slot. Without one it is the same as `other.tag`.
 
 The `OnCollideHold` interval is **2.0 seconds by default**. To change it on a per-script basis, add a trailing float to the parameter list:
 
@@ -1759,7 +1759,7 @@ if (speaker != null && sounds.HasAnyClip()) speaker.PlayOneShot(sounds.RandomNon
 float gain = adjust(Modu.Platform, HapticGain);            // calibrated for the controller in use
 ```
 
-`Object.{Id,Name,Tag,Position}` · `Physics.Pose` · `Physics.GetContactNormal(out n)` · `Math.Dot` · `Vec3.{Zero,One,Up,Down,Left,Right,Forward,Back}` · text: `Contains` `StartsWith` `EndsWith` `IndexOf` `Replace` `Trim` `ToLower` `ToUpper`
+`Object.{Id,Name,Tag,Position}` · `other.SurfaceTag` · `Physics.Pose` · `Physics.GetContactNormal(out n)` · `Math.Dot` · `Vec3.{Zero,One,Up,Down,Left,Right,Forward,Back}` · text: `Contains` `StartsWith` `EndsWith` `IndexOf` `Replace` `Trim` `ToLower` `ToUpper`
 
 Full rules: `docs/ModuCPP_Language_Reference.md` ("V7 Declarations And Types").
 

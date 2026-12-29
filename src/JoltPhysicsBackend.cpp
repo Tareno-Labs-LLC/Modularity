@@ -1,5 +1,6 @@
 #include "JoltPhysicsBackend.h"
 #ifdef MODULARITY_ENABLE_JOLT
+#include "MaterialSlots.h"
 #include "ModelLoader.h"
 #include "Rendering.h"
 #include "PhysicsContactNormal.h"
@@ -50,13 +51,14 @@ public:
 
     void OnContactAdded(const JPH::Body& body1, const JPH::Body& body2,
                         const JPH::ContactManifold& manifold, JPH::ContactSettings&) override {
-        mOwner.queueCollisionEvent(objectId(body1), objectId(body2), PhysicsCollisionPhase::Enter);
-        recordNormal(body1, body2, manifold);
+        const glm::vec3 point = contactPoint(manifold);
+        mOwner.queueCollisionEvent(objectId(body1), objectId(body2), PhysicsCollisionPhase::Enter, &point);
+        recordContact(body1, body2, manifold);
     }
 
     void OnContactPersisted(const JPH::Body& body1, const JPH::Body& body2,
                             const JPH::ContactManifold& manifold, JPH::ContactSettings&) override {
-        recordNormal(body1, body2, manifold);
+        recordContact(body1, body2, manifold);
     }
 
     void OnContactRemoved(const JPH::SubShapeIDPair& pair) override {
@@ -68,8 +70,24 @@ public:
     }
 
 private:
-    void recordNormal(const JPH::Body& body1, const JPH::Body& body2,
-                      const JPH::ContactManifold& manifold) {
+    // The middle of the touching patch, halfway into any overlap.
+    static glm::vec3 contactPoint(const JPH::ContactManifold& manifold) {
+        const JPH::uint count = std::min(manifold.mRelativeContactPointsOn1.size(),
+                                         manifold.mRelativeContactPointsOn2.size());
+        glm::vec3 sum(0.0f);
+        for (JPH::uint i = 0; i < count; ++i) {
+            const JPH::Vec3 a = manifold.mRelativeContactPointsOn1[i];
+            const JPH::Vec3 b = manifold.mRelativeContactPointsOn2[i];
+            sum += glm::vec3(a.GetX() + b.GetX(), a.GetY() + b.GetY(), a.GetZ() + b.GetZ()) * 0.5f;
+        }
+        if (count > 0) sum /= static_cast<float>(count);
+        return sum + glm::vec3(static_cast<float>(manifold.mBaseOffset.GetX()),
+                               static_cast<float>(manifold.mBaseOffset.GetY()),
+                               static_cast<float>(manifold.mBaseOffset.GetZ()));
+    }
+
+    void recordContact(const JPH::Body& body1, const JPH::Body& body2,
+                       const JPH::ContactManifold& manifold) {
         const int idA = objectId(body1);
         const int idB = objectId(body2);
         if (idA < 0 || idB < 0 || idA == idB) return;
@@ -78,8 +96,8 @@ private:
         const float lengthSq = glm::dot(normal, normal);
         if (lengthSq < 0.000001f) return;
         normal /= std::sqrt(lengthSq);
-        mOwner.noteContactNormal(idA, idB,
-            PhysicsContacts::LowToHighNormal(idA, idB, normal));
+        mOwner.noteContact(idA, idB, PhysicsContacts::LowToHighNormal(idA, idB, normal),
+                           contactPoint(manifold));
     }
 
     static int objectId(const JPH::Body& body) {
@@ -291,12 +309,7 @@ namespace {
     bool GatherMeshData(const SceneObject& obj, std::vector<Float3>& verts, std::vector<IndexedTriangle>& tris) {
         verts.clear();
         tris.clear();
-        const OBJLoader::LoadedMesh* meshInfo = nullptr;
-        if (obj.hasRenderer && obj.renderType == RenderType::OBJMesh && obj.meshId >= 0) {
-            meshInfo = g_objLoader.getMeshInfo(obj.meshId);
-        } else if (obj.hasRenderer && obj.renderType == RenderType::Model && obj.meshId >= 0) {
-            meshInfo = getModelLoader().getMeshInfo(obj.meshId);
-        }
+        const OBJLoader::LoadedMesh* meshInfo = ColliderMeshInfo(obj);
 
         auto pushFromStream = [&](const std::vector<float>& stream) {
             constexpr size_t kStride = 8;
@@ -1437,19 +1450,26 @@ void JoltPhysicsBackend::simulate(float deltaTime, std::vector<SceneObject>& obj
 }
 
 void JoltPhysicsBackend::queueCollisionEvent(int objectAId, int objectBId,
-                                             PhysicsCollisionPhase phase) {
+                                             PhysicsCollisionPhase phase, const glm::vec3* point) {
     if (objectAId < 0 || objectBId < 0 || objectAId == objectBId) return;
     const uint64_t key = JoltCollisionPairKey(objectAId, objectBId);
     std::lock_guard<std::mutex> lock(mCollisionEventMutex);
+    PhysicsCollisionEvent event{objectAId, objectBId, phase};
+    if (point) {
+        event.hasPoint = true;
+        event.point = *point;
+    }
     if (phase == PhysicsCollisionPhase::Enter) {
         if (++mActiveCollisionPairs[key].manifolds != 1) return;
     } else if (phase == PhysicsCollisionPhase::Exit) {
         auto it = mActiveCollisionPairs.find(key);
         if (it == mActiveCollisionPairs.end()) return;
         if (--it->second.manifolds > 0) return;
+        event.hasPoint = it->second.hasPoint;
+        event.point = it->second.point;
         mActiveCollisionPairs.erase(it);
     }
-    mPendingCollisionEvents.push_back({objectAId, objectBId, phase});
+    mPendingCollisionEvents.push_back(event);
 }
 
 void JoltPhysicsBackend::endCollisionPairsForObject(int objectId) {
@@ -1512,13 +1532,24 @@ bool JoltPhysicsBackend::setObjectsCollisionIgnored(int objectAId, int objectBId
     return true;
 }
 
-void JoltPhysicsBackend::noteContactNormal(int objectAId, int objectBId,
-                                           const glm::vec3& lowToHighNormal) {
+void JoltPhysicsBackend::noteContact(int objectAId, int objectBId, const glm::vec3& lowToHighNormal,
+                                     const glm::vec3& point) {
     if (objectAId < 0 || objectBId < 0 || objectAId == objectBId) return;
     std::lock_guard<std::mutex> lock(mCollisionEventMutex);
     auto it = mActiveCollisionPairs.find(JoltCollisionPairKey(objectAId, objectBId));
     if (it == mActiveCollisionPairs.end()) return;
     it->second.normal = lowToHighNormal;
+    it->second.point = point;
+    it->second.hasPoint = true;
+}
+
+bool JoltPhysicsBackend::getContactPoint(int objectAId, int objectBId, glm::vec3& outPoint) const {
+    if (objectAId < 0 || objectBId < 0 || objectAId == objectBId) return false;
+    std::lock_guard<std::mutex> lock(mCollisionEventMutex);
+    const auto it = mActiveCollisionPairs.find(JoltCollisionPairKey(objectAId, objectBId));
+    if (it == mActiveCollisionPairs.end() || !it->second.hasPoint) return false;
+    outPoint = it->second.point;
+    return true;
 }
 
 bool JoltPhysicsBackend::getContactNormal(int objectId, glm::vec3& outNormal) const {

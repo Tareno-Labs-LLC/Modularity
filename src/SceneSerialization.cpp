@@ -415,20 +415,22 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
             "Renderer",
             "hasRenderer",
             "",
-            {"renderType", "faceCamera", "meshPath", "meshSourceIndex"},
-            {"mirror"},
+            {"renderType", "faceCamera", "meshPath", "meshSourceIndex", "meshParts"},
+            {"mirror", "blendShape"},
             {},
             {
                 {"renderType", "type"},
                 {"faceCamera", "faceCamera"},
                 {"meshPath", "meshPath"},
                 {"meshSourceIndex", "meshSourceIndex"},
+                {"meshParts", "meshParts"},
             },
             {
                 {"type", "renderType"},
                 {"faceCamera", "faceCamera"},
                 {"meshPath", "meshPath"},
                 {"meshSourceIndex", "meshSourceIndex"},
+                {"meshParts", "meshParts"},
             }
         },
         {
@@ -452,7 +454,7 @@ const std::vector<ComponentSchema>& GetComponentSchemas() {
                 "emissiveMap", "occlusionMap", "heightMap",
                 "shaderPack", "vertexShader", "fragmentShader", "useOverlay", "additionalMaterialCount"
             },
-            {"additionalMaterial", "materialshaderValue"},
+            {"additionalMaterial", "materialshaderValue", "materialTag"},
             {},
             {
                 {"materialColor", "color"},
@@ -2083,7 +2085,7 @@ void EmitFlatSceneDocument(std::ostream& out, const FlatSceneDocument& doc) {
             "postWavyEnabled", "postWavyAmplitude", "postWavyFrequency", "postWavySpeed",
             "postWavyVertical",
             "postScope2DEnabled", "postScope2DMode", "postScope2DMinOrder", "postScope2DMaxOrder",
-            "meshPath", "meshSourceIndex", "children"
+            "meshPath", "meshSourceIndex", "meshParts", "children"
         };
         for (const std::string& key : postMaterialKeys) {
             EmitFieldLine(out, object.fields, key, emitted);

@@ -111,7 +111,13 @@ public:
     // Forget the parsed scene for `filepath` so the next loadModelScene re-reads the file. A model
     // re-exported while the editor is open (renamed bones, new weights) would otherwise keep
     // serving the hierarchy it had when it was first loaded.
-    void invalidateSceneCache(const std::string& filepath) { cachedScenes.erase(filepath); }
+    void invalidateSceneCache(const std::string& filepath);
+
+    // The mesh id for an object that draws `sourceIndex` of a loaded scene, or all of `parts`
+    // (SceneObject::meshParts) when there are several. An index the file no longer has falls back
+    // to the model's first mesh. -1 when the scene has no meshes.
+    int resolveMeshId(const std::string& filepath, const ModelSceneData& scene, int sourceIndex,
+                      const std::vector<int>& parts);
 
     // Get mesh by index
     Mesh* getMesh(int index);
@@ -186,6 +192,9 @@ private:
     // Storage for loaded meshes (reusing OBJLoader::LoadedMesh structure)
     std::vector<OBJLoader::LoadedMesh> loadedMeshes;
     std::unordered_map<std::string, ModelSceneData> cachedScenes;
+    // "path|index,index,..." -> combined mesh, see resolveMeshId.
+    std::unordered_map<std::string, int> combinedMeshes;
+    int combineMeshes(const std::string& filepath, const std::vector<int>& meshIds);
     ModelSceneData sceneRefScratch;
 };
 

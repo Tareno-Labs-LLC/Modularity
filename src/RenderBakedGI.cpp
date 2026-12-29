@@ -243,7 +243,7 @@ int Renderer::bakeAreaAt(const glm::vec3& position) const {
 
 int Renderer::bakeAreaFor(const SceneObject& obj) const {
     if (bakeAreas.empty()) return -1;
-    const auto owner = bakeAreaOwner.find(obj.id);
+    const auto owner = bakeAreaOwner.find(RenderOwnerId(obj));
     const int owned = owner != bakeAreaOwner.end() ? owner->second : -1;
     if (obj.IsInvariable) {
         // Level geometry follows the hierarchy. Outside every area it uses the scene bake, or the

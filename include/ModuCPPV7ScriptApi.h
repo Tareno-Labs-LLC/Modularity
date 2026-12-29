@@ -519,7 +519,8 @@ private:
     size_t index_ = 0;
 };
 
-// Up to `capacity` unique collider ids with the surface tag captured when each was added.
+// Up to `capacity` unique collider ids, each with the tag of the surface being touched. Prune
+// keeps the tags current: a hand sliding from a wall's concrete onto its glass turns "Glass".
 // Count/LastTag read like fields.
 struct ContactSet {
     int Count = 0;
@@ -537,6 +538,7 @@ struct ContactSet {
         if (Contains(id) || static_cast<int>(ids_.size()) >= capacity_) return false;
         ids_.push_back(id);
         tags_.push_back(tag);
+        surfaces_.emplace_back();
         sync();
         return true;
     }
@@ -547,18 +549,27 @@ struct ContactSet {
         ScriptContext* c = ctxPtr();
         if (!c) return;
         for (int i = static_cast<int>(ids_.size()) - 1; i >= 0; --i) {
-            if (!c->AreObjectsTouching(selfId, ids_[static_cast<size_t>(i)])) {
-                ids_[static_cast<size_t>(i)] = ids_.back();
-                tags_[static_cast<size_t>(i)] = tags_.back();
+            const size_t index = static_cast<size_t>(i);
+            if (!c->AreObjectsTouching(selfId, ids_[index])) {
+                ids_[index] = ids_.back();
+                tags_[index] = tags_.back();
+                surfaces_[index] = surfaces_.back();
                 ids_.pop_back();
                 tags_.pop_back();
+                surfaces_.pop_back();
+                continue;
             }
+            // Only a change of surface replaces the tag the script added the contact with.
+            const std::string surface = c->GetObjectContactTag(selfId, ids_[index]);
+            if (!surfaces_[index].empty() && surfaces_[index] != surface) tags_[index] = surface;
+            surfaces_[index] = surface;
         }
         sync();
     }
     void Clear() {
         ids_.clear();
         tags_.clear();
+        surfaces_.clear();
         sync();
     }
 
@@ -570,6 +581,7 @@ private:
     int capacity_ = 16;
     std::vector<int> ids_;
     std::vector<std::string> tags_;
+    std::vector<std::string> surfaces_;
 };
 
 // Frame-delta velocity of a tracked point, rejecting tracking discontinuities.

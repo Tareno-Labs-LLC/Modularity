@@ -58,6 +58,7 @@
 #include <thread>
 #include <cstdint>
 #include "RigSetupTransfer.h"
+#include "MaterialMerge.h"
 #include "World/WorldStreamer.h"
 
 void window_size_callback(GLFWwindow* window, int width, int height);
@@ -341,6 +342,8 @@ private:
     };
     std::vector<RuntimeScriptBinding> runtimeScriptBindings;
     std::vector<PhysicsCollisionEvent> physicsCollisionEvents;
+    // The event OnCollide* scripts are being called for; its point outlives the contact itself.
+    PhysicsCollisionEvent dispatchedCollision;
     uint64_t runtimeScriptBindingsVersion = 1;
     uint64_t runtimeScriptBindingsCachedVersion = 0;
     int selectedObjectId = -1; // primary selection (last)
@@ -537,6 +540,7 @@ private:
     bool showPixelSpriteEditorWindow = false;
     bool showVisualScriptingWindow = false;
     bool showSectorMapWindow = false;
+    bool showMaterialMergeWindow = false;
     bool showLightmappingWindow = false;
     bool showXRPreviewWindow = false;
     std::string blenderExecutableOverride;
@@ -1758,7 +1762,10 @@ private:
     void selectEditorSoundTheme(std::string themeId);
 
     void importOBJToScene(const std::string& filepath, const std::string& objectName);
-    void importModelToScene(const std::string& filepath, const std::string& objectName);  // Assimp import
+    // Assimp import. A mesh with several materials becomes one object with a material slot each;
+    // separateMaterials makes one object per material instead.
+    void importModelToScene(const std::string& filepath, const std::string& objectName,
+                            bool separateMaterials = false);
 
     // Refresh a rigged model's hierarchy from its (re-exported) source file, keeping the scripts,
     // material overrides and extras (poles, hand targets) the scene had on the old instance.
@@ -1819,6 +1826,8 @@ private:
     void renderPixelSpriteEditorWindow();
     void renderVisualScriptingWindow();
     void renderSectorMapWindow();
+    void renderMaterialMergeWindow();
+    void mergeMaterialObjects(const std::vector<MaterialMerge::Group>& groups);
 #if !MODULARITY_RUNTIME_ONLY
     void renderLightmappingWindow();
     Nebula::BakeSceneData collectLightmapBakeScene() const;
@@ -2391,6 +2400,7 @@ private:
     // Copies `data` onto every object using `materialPath`, except `skipObjectId`. Returns how many.
     int propagateMaterialAsset(const std::string& materialPath, const MaterialFileData& data,
                                int skipObjectId = -1);
+    bool loadMaterialLook(const std::string& path, SceneObject& look) const;
     int countMaterialAssetUsers(const std::string& materialPath) const;
     bool materialPathsMatch(const std::string& a, const std::string& b) const;
     // Where a material path actually lives on disk. Scenes store project-relative paths, and
@@ -2661,6 +2671,9 @@ public:
     int getObjectContactCountFromScript(int id) const;
     bool areObjectsTouchingFromScript(int a, int b) const;
     bool getContactNormalFromScript(int id, glm::vec3& outNormal) const;
+    // Surface tag (MaterialSlots.h) of `id` at a world point, or where `touchingId` touches it.
+    std::string getSurfaceTagFromScript(int id, const glm::vec3& worldPoint);
+    std::string getContactTagFromScript(int id, int touchingId);
     bool setObjectsCollisionIgnoredFromScript(int a, int b, bool ignored);
     bool setRigidbodyAngularVelocityFromScript(int id, const glm::vec3& velocity);
     bool getRigidbodyAngularVelocityFromScript(int id, glm::vec3& outVelocity);
@@ -2714,6 +2727,11 @@ public:
     bool setAnimationLoopFromScript(int id, bool loop);
     bool setAnimationPlaySpeedFromScript(int id, float speed);
     bool setAnimationPlayOnAwakeFromScript(int id, bool playOnAwake);
+    // Blend shapes of the object's mesh, or null when it has none.
+    const std::vector<OBJLoader::LoadedMesh::BlendShape>* getBlendShapes(const SceneObject& obj) const;
+    // Weight in percent. Also moves the sibling objects that hold the other materials of the
+    // same mesh. False when the object's mesh has no such shape. Does not mark the project dirty.
+    bool setBlendShapeWeight(int id, const std::string& name, float weight);
     void syncLocalTransform(SceneObject& obj);
     const std::vector<SceneObject>& getSceneObjects() const { return sceneObjects; }
     // Script-facing access to the live session. Scripts never name a Net:: type

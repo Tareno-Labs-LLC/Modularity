@@ -2356,7 +2356,7 @@ namespace {
     const std::unordered_set<std::string>& eachImplicitMembers() {
         static const std::unordered_set<std::string> members = {
             "position", "rotation", "Transform", "Rigidbody3D", "Rigidbody", "Physics", "Audio",
-            "Invariable", "Id", "Name", "Enabled", "state", "State", "Play", "Stop", "SetPosition",
+            "BlendShapes", "Invariable", "Id", "Name", "Enabled", "state", "State", "Play", "Stop", "SetPosition",
             "SetRotation", "HasRigidbody", "HasAudio", "IsInvariable", "SetInvariable"
         };
         return members;

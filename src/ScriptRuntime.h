@@ -32,7 +32,10 @@ namespace Modularity::XR { struct XRDeviceDescriptor; }
 // ABI 90: script network events (NetworkSendEvent / NetworkPopEvent) for the Recharge power system.
 // ABI 91: screen border control (ScreenBorderSet / Clear / SetEnabled / SetTint).
 // ABI 94: XR device descriptor (GetXRDeviceDescriptor) behind Modu.Platform and adjust().
-#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 94
+// ABI 95: blend shapes (SceneObject::blendShapes, Get/SetBlendShapeWeight and friends).
+// ABI 96: several materials per renderer (SceneObject::meshParts, materialTags,
+// ColliderComponent::materialSlot) and surface tags (GetSurfaceTag, GetContactTag).
+#define MODULARITY_NATIVE_SCRIPT_ABI_VERSION 96
 
 #define MODULARITY_SCRIPT_LAYOUT_SIGNATURE() \
     ((static_cast<unsigned long long>(sizeof(SceneObject)) << 40) ^ \
@@ -354,6 +357,13 @@ struct MODULARITY_SCRIPT_API ScriptContext {
     bool AreObjectsTouching(int objectAId, int objectBId) const;
     bool GetContactNormal(glm::vec3& outNormal) const;
     bool GetObjectContactNormal(int objectId, glm::vec3& outNormal) const;
+    // What a surface is made of. A renderer with several materials can tag each material slot;
+    // these return the tag of the material that was hit, or the object's own tag when that
+    // material has none. GetSurfaceTag: at a world point, such as a raycast hit.
+    // GetContactTag: where this object touches `otherObjectId` (also inside OnCollide*).
+    std::string GetSurfaceTag(int objectId, const glm::vec3& worldPoint) const;
+    std::string GetContactTag(int otherObjectId) const;
+    std::string GetObjectContactTag(int objectId, int otherObjectId) const;
     bool SetObjectsCollisionIgnored(int objectAId, int objectBId, bool ignored = true);
     bool AddObjectRigidbodyImpulse(int objectId, const glm::vec3& impulse);
     bool TeleportObjectRigidbody(int objectId, const glm::vec3& pos, const glm::vec3& rotDeg);
@@ -442,6 +452,18 @@ struct MODULARITY_SCRIPT_API ScriptContext {
     bool SetAnimationLoop(bool loop);
     bool SetAnimationPlaySpeed(float speed);
     bool SetAnimationPlayOnAwake(bool playOnAwake);
+    // Blend shapes (shape keys) of a Renderer's mesh, by the name shown in the inspector. Weights
+    // are percent: 0 = off, 100 = the full shape; values outside that range exaggerate or invert
+    // it. A mesh split into one object per material moves as one. Like the audio controls these
+    // do NOT mark the project dirty. Set returns false when the mesh has no such shape.
+    int GetBlendShapeCount() const;
+    std::string GetBlendShapeName(int index) const;
+    float GetBlendShapeWeight(const std::string& name) const;
+    bool SetBlendShapeWeight(const std::string& name, float weight);
+    int GetObjectBlendShapeCount(int objectId) const;
+    std::string GetObjectBlendShapeName(int objectId, int index) const;
+    float GetObjectBlendShapeWeight(int objectId, const std::string& name) const;
+    bool SetObjectBlendShapeWeight(int objectId, const std::string& name, float weight);
     // Settings helpers (auto-mark dirty)
     std::string GetSetting(const std::string& key, const std::string& fallback = "") const;
     void SetSetting(const std::string& key, const std::string& value);

@@ -5325,6 +5325,8 @@ void Engine::renderInspectorPanel() {
         RenderType renderType = RenderType::None;
         std::string meshPath;
         int meshSourceIndex = -1;
+        std::vector<int> meshParts;
+        std::vector<std::string> materialTags;
         MaterialProperties material;
         std::string materialPath;
         std::string albedoTexturePath;
@@ -5335,6 +5337,7 @@ void Engine::renderInspectorPanel() {
         std::string fragmentShaderPath;
         bool useOverlay = false;
         std::vector<std::string> additionalMaterialPaths;
+        std::vector<BlendShapeWeight> blendShapes;
         UIElementComponent ui;
     };
 
@@ -5492,15 +5495,8 @@ void Engine::renderInspectorPanel() {
         ModelSceneData sceneData;
         std::string err;
         if (getModelLoader().loadModelScene(target.meshPath, sceneData, err)) {
-            int sourceIndex = target.meshSourceIndex;
-            if (sourceIndex < 0 || sourceIndex >= static_cast<int>(sceneData.meshIndices.size())) {
-                sourceIndex = 0;
-            }
-            if (!sceneData.meshIndices.empty() &&
-                sourceIndex >= 0 &&
-                sourceIndex < static_cast<int>(sceneData.meshIndices.size())) {
-                target.meshId = sceneData.meshIndices[static_cast<size_t>(sourceIndex)];
-            }
+            target.meshId = getModelLoader().resolveMeshId(target.meshPath, sceneData, target.meshSourceIndex,
+                                                           target.meshParts);
             return;
         }
 
@@ -5528,10 +5524,42 @@ void Engine::renderInspectorPanel() {
         target.hasRenderer = true;
         target.meshPath = sourcePath.string();
         target.meshSourceIndex = -1;
+        target.meshParts.clear();
+        target.materialTags.clear();
+        target.collider.materialSlot = -1;
         target.renderType = (ext == ".obj") ? RenderType::OBJMesh : RenderType::Model;
+        if (target.renderType == RenderType::Model) {
+            // The model's first mesh, with a slot for each of its materials.
+            std::string sceneError;
+            if (const ModelSceneData* scene = getModelLoader().loadModelSceneCached(target.meshPath, sceneError)) {
+                for (const auto& node : scene->nodes) {
+                    std::vector<int> parts;
+                    for (int part : node.meshIndices) {
+                        if (part >= 0 && part < static_cast<int>(scene->meshIndices.size()) &&
+                            scene->meshIndices[static_cast<size_t>(part)] >= 0) parts.push_back(part);
+                    }
+                    if (parts.empty()) continue;
+                    target.meshSourceIndex = parts.front();
+                    if (parts.size() > 1 && parts.size() <= kMaxMaterialSlots) {
+                        target.meshParts = parts;
+                        target.additionalMaterialPaths.resize(parts.size() - 1);
+                    }
+                    break;
+                }
+            }
+        }
+        target.blendShapes.clear(); // named after the old mesh's shapes
         reloadRendererMeshAsset(target);
         UpdateLegacyTypeFromComponents(target);
         return true;
+    };
+
+    // Goes through the engine so the other material parts of the same mesh follow.
+    auto replaceBlendShapes = [&](SceneObject& target, const std::vector<BlendShapeWeight>& weights) {
+        const std::vector<BlendShapeWeight> previous = target.blendShapes;
+        for (const BlendShapeWeight& entry : previous) setBlendShapeWeight(target.id, entry.name, 0.0f);
+        target.blendShapes.clear();
+        for (const BlendShapeWeight& entry : weights) setBlendShapeWeight(target.id, entry.name, entry.weight);
     };
 
     auto copyRendererClipboard = [&](const SceneObject& source) {
@@ -5540,6 +5568,8 @@ void Engine::renderInspectorPanel() {
         inspectorClipboard.renderer.renderType = source.renderType;
         inspectorClipboard.renderer.meshPath = source.meshPath;
         inspectorClipboard.renderer.meshSourceIndex = source.meshSourceIndex;
+        inspectorClipboard.renderer.meshParts = source.meshParts;
+        inspectorClipboard.renderer.materialTags = source.materialTags;
         inspectorClipboard.renderer.material = source.material;
         inspectorClipboard.renderer.materialPath = source.materialPath;
         inspectorClipboard.renderer.albedoTexturePath = source.albedoTexturePath;
@@ -5550,6 +5580,7 @@ void Engine::renderInspectorPanel() {
         inspectorClipboard.renderer.fragmentShaderPath = source.fragmentShaderPath;
         inspectorClipboard.renderer.useOverlay = source.useOverlay;
         inspectorClipboard.renderer.additionalMaterialPaths = source.additionalMaterialPaths;
+        inspectorClipboard.renderer.blendShapes = source.blendShapes;
         inspectorClipboard.renderer.ui = source.ui;
     };
 
@@ -5559,6 +5590,8 @@ void Engine::renderInspectorPanel() {
         target.renderType = inspectorClipboard.renderer.renderType;
         target.meshPath = inspectorClipboard.renderer.meshPath;
         target.meshSourceIndex = inspectorClipboard.renderer.meshSourceIndex;
+        target.meshParts = inspectorClipboard.renderer.meshParts;
+        target.materialTags = inspectorClipboard.renderer.materialTags;
         target.material = inspectorClipboard.renderer.material;
         target.materialPath = inspectorClipboard.renderer.materialPath;
         target.albedoTexturePath = inspectorClipboard.renderer.albedoTexturePath;
@@ -5586,6 +5619,7 @@ void Engine::renderInspectorPanel() {
         target.ui.nineSliceTileEdges = inspectorClipboard.renderer.ui.nineSliceTileEdges;
         target.ui.nineSliceTileCenter = inspectorClipboard.renderer.ui.nineSliceTileCenter;
         reloadRendererMeshAsset(target);
+        replaceBlendShapes(target, inspectorClipboard.renderer.blendShapes);
         UpdateLegacyTypeFromComponents(target);
     };
 
@@ -5612,6 +5646,9 @@ void Engine::renderInspectorPanel() {
         target.fragmentShaderPath.clear();
         target.useOverlay = false;
         target.additionalMaterialPaths.clear();
+        if (target.meshParts.size() > 1) target.additionalMaterialPaths.resize(target.meshParts.size() - 1);
+        target.materialTags.clear();
+        replaceBlendShapes(target, {});
         target.ui.spriteSheetEnabled = defaultUi.spriteSheetEnabled;
         target.ui.spriteSheetColumns = defaultUi.spriteSheetColumns;
         target.ui.spriteSheetRows = defaultUi.spriteSheetRows;
@@ -6921,6 +6958,30 @@ void Engine::renderInspectorPanel() {
                     if (ImGui::SmallButton("Match Object Scale")) {
                         obj.collider.boxSize = glm::vec3(std::max(0.01f, std::max({obj.scale.x, obj.scale.y, obj.scale.z})));
                         changed = true;
+                    }
+                }
+
+                if (IsMultiMaterialModel(obj) && (obj.collider.type == ColliderType::Mesh ||
+                                                  obj.collider.type == ColliderType::ConvexMesh)) {
+                    const auto slotLabel = [&](int slot) -> std::string {
+                        if (slot < 0) return Loc::T("COMPONENT_COLLIDER_ALL_MATERIALS", "Whole mesh");
+                        const std::string& path = slot == 0 ? obj.materialPath
+                            : static_cast<size_t>(slot) <= obj.additionalMaterialPaths.size()
+                                ? obj.additionalMaterialPaths[static_cast<size_t>(slot) - 1] : std::string();
+                        return "Slot " + std::to_string(slot) +
+                            (path.empty() ? std::string() : " - " + fs::path(path).stem().string());
+                    };
+                    fieldRow(Loc::T("COMPONENT_COLLIDER_MATERIAL_SLOT", "Solid Part"));
+                    if (ImGui::BeginCombo("##MaterialSlot", slotLabel(obj.collider.materialSlot).c_str())) {
+                        for (int slot = -1; slot < static_cast<int>(obj.meshParts.size()); ++slot) {
+                            ImGui::PushID(slot);
+                            if (ImGui::Selectable(slotLabel(slot).c_str(), slot == obj.collider.materialSlot)) {
+                                obj.collider.materialSlot = slot;
+                                changed = true;
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::EndCombo();
                     }
                 }
 
@@ -12718,7 +12779,7 @@ void Engine::renderInspectorPanel() {
                 ImGui::TextDisabled("Slot %d", slotIndex);
                 // Remove sits with the slot number so the reference slot itself can run to the
                 // right edge like every other one.
-                if (!primarySlot) {
+                if (!primarySlot && !IsMultiMaterialModel(obj)) {   // those slots are the mesh's
                     ImGui::SameLine();
                     if (ImGui::SmallButton("X")) {
                         obj.additionalMaterialPaths.erase(
@@ -12749,6 +12810,30 @@ void Engine::renderInspectorPanel() {
                 /*if (primarySlot && pathRef.empty()) {
                     ImGui::TextDisabled("Slot 0 uses embedded material data until a material asset is assigned.");
                 }*/
+                if (IsMultiMaterialModel(obj)) {
+                    const size_t slot = static_cast<size_t>(slotIndex);
+                    char slotTag[64] = {};
+                    if (slot < obj.materialTags.size()) {
+                        std::snprintf(slotTag, sizeof(slotTag), "%s", obj.materialTags[slot].c_str());
+                    }
+                    ImGui::Indent(ImGui::GetFrameHeight());
+                    ImGui::TextDisabled("%s", Loc::T("COMPONENT_RENDERER_SLOT_TAG", "Tag"));
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::InputTextWithHint("##SlotTag", obj.tag.empty() ? "Untagged" : obj.tag.c_str(),
+                                                 slotTag, sizeof(slotTag))) {
+                        if (obj.materialTags.size() <= slot) obj.materialTags.resize(slot + 1);
+                        obj.materialTags[slot] = slotTag;
+                        while (!obj.materialTags.empty() && obj.materialTags.back().empty()) obj.materialTags.pop_back();
+                        slotChanged = true;
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                        ImGui::SetTooltip("%s", Loc::T("COMPONENT_RENDERER_SLOT_TAG_TIP",
+                            "What this part of the mesh is, such as Concrete or Glass. Empty = the object's tag.\n"
+                            "Scripts read it with other.SurfaceTag; other.tag stays the object's tag."));
+                    }
+                    ImGui::Unindent(ImGui::GetFrameHeight());
+                }
                 ImGui::PopID();
                 return slotChanged;
             };
@@ -12787,6 +12872,57 @@ void Engine::renderInspectorPanel() {
                 if (obj.meshSourceIndex >= 0) {
                     ImGui::SameLine();
                     ImGui::TextDisabled("Source mesh index: %d", obj.meshSourceIndex);
+                }
+                if (const auto* shapes = getBlendShapes(obj)) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::PushID("BlendShapes");
+                    const bool shapesOpen = ImGui::TreeNodeEx("##Open", ImGuiTreeNodeFlags_DefaultOpen,
+                                                              "%s (%d)",
+                                                              Loc::T("COMPONENT_RENDERER_BLEND_SHAPES", "Blend Shapes"),
+                                                              static_cast<int>(shapes->size()));
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                        ImGui::SetTooltip("Shape keys of this mesh. 100 is the full shape.\n"
+                                          "Ctrl+click a slider to type a value, also below 0 or above 100.");
+                    }
+                    if (shapesOpen) {
+                        static ImGuiTextFilter shapeFilter;
+                        const bool showFilter = shapes->size() > 12;
+                        if (showFilter) {
+                            ImGui::SetNextItemWidth(-1.0f);
+                            if (ImGui::InputTextWithHint("##Filter", "Filter shapes...", shapeFilter.InputBuf,
+                                                         IM_ARRAYSIZE(shapeFilter.InputBuf))) {
+                                shapeFilter.Build();
+                            }
+                        }
+                        if (beginCompFields("##Fields")) {
+                            for (size_t shapeIndex = 0; shapeIndex < shapes->size(); ++shapeIndex) {
+                                const std::string& shapeName = (*shapes)[shapeIndex].name;
+                                if (showFilter && !shapeFilter.PassFilter(shapeName.c_str())) continue;
+                                ImGui::PushID(static_cast<int>(shapeIndex));
+                                float weight = FindBlendShapeWeight(obj.blendShapes, shapeName);
+                                fieldRow(shapeName.c_str());
+                                if (ImGui::SliderFloat("##Weight", &weight, 0.0f, 100.0f, "%.1f")) {
+                                    for (const SceneObject* selectedObj : selectedObjects) {
+                                        if (selectedObj) setBlendShapeWeight(selectedObj->id, shapeName, weight);
+                                    }
+                                    rendererChanged = true;
+                                }
+                                ImGui::PopID();
+                            }
+                            endCompFields();
+                        }
+                        ImGui::BeginDisabled(obj.blendShapes.empty());
+                        if (ImGui::SmallButton("Reset All")) {
+                            for (SceneObject* selectedObj : selectedObjects) {
+                                if (selectedObj) replaceBlendShapes(*selectedObj, {});
+                            }
+                            rendererChanged = true;
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::TreePop();
+                    }
+                    ImGui::PopID();
                 }
             } else {
                 ImGui::TextDisabled("%s", getBuiltInMeshLabel());
@@ -12955,6 +13091,9 @@ void Engine::renderInspectorPanel() {
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::TextDisabled("Material Slots");
+            if (IsMultiMaterialModel(obj) && obj.additionalMaterialPaths.size() + 1 < obj.meshParts.size()) {
+                obj.additionalMaterialPaths.resize(obj.meshParts.size() - 1);
+            }
             rendererChanged |= drawMaterialSlotRow(0, obj.materialPath, true);
             for (size_t slot = 0; slot < obj.additionalMaterialPaths.size(); ++slot) {
                 rendererChanged |= drawMaterialSlotRow(
@@ -12963,7 +13102,7 @@ void Engine::renderInspectorPanel() {
                     false
                 );
             }
-            if (ImGui::SmallButton("Add Material Slot")) {
+            if (!IsMultiMaterialModel(obj) && ImGui::SmallButton("Add Material Slot")) {
                 obj.additionalMaterialPaths.push_back("");
                 selectedMaterialSlot = static_cast<int>(obj.additionalMaterialPaths.size());
                 rendererChanged = true;
@@ -15764,6 +15903,7 @@ void Engine::renderInspectorPanel() {
             APPLY_CHANGED_COMPONENT_FIELD(collider, boxSize);
             APPLY_CHANGED_COMPONENT_FIELD(collider, offset);
             APPLY_CHANGED_COMPONENT_FIELD(collider, convex);
+            APPLY_CHANGED_COMPONENT_FIELD(collider, materialSlot);
             APPLY_CHANGED_COMPONENT_FIELD(collider, isTrigger);
             APPLY_CHANGED_COMPONENT_FIELD(collider, staticFriction);
             APPLY_CHANGED_COMPONENT_FIELD(collider, dynamicFriction);
@@ -16207,6 +16347,8 @@ void Engine::renderInspectorPanel() {
             APPLY_CHANGED_FIELD(meshPath);
             APPLY_CHANGED_FIELD(meshId);
             APPLY_CHANGED_FIELD(meshSourceIndex);
+            APPLY_CHANGED_FIELD(meshParts);
+            APPLY_CHANGED_FIELD(materialTags);
             APPLY_CHANGED_MATERIAL_FIELD(color);
             APPLY_CHANGED_MATERIAL_FIELD(alpha);
             APPLY_CHANGED_MATERIAL_FIELD(ambientStrength);

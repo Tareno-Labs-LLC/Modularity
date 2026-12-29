@@ -335,7 +335,7 @@ namespace {
             "ReadOnly", "Button", "After", "Every", "When", "While", "Until", "OnCollisionEnter", "OnCollisionHold",
             "OnCollisionExit", "HasAnyClip", "RandomNonEmpty", "SameReference", "PlayOneShot", "AssetPath",
             "GetOrDefault", "TryGetValue", "ContainsKey", "Contains", "StartsWith", "EndsWith", "IndexOf", "Replace",
-            "ToLower", "ToUpper", "IsEmpty", "TextR", "FloatR", "GetContactNormal", "HapticPulse",
+            "ToLower", "ToUpper", "IsEmpty", "TextR", "FloatR", "GetContactNormal", "SurfaceTag", "HapticPulse",
             // ImGui
             //"ImGui::Text", "ImGui::TextUnformatted", "ImGui::TextWrapped", "ImGui::TextDisabled", "ImGui::TextColored",
             //"ImGui::Button", "ImGui::SmallButton", "ImGui::InvisibleButton", "ImGui::ArrowButton",
@@ -389,6 +389,7 @@ namespace {
             {"TryGetValue", "TryGetValue(key, out value)"},
             {"PlayOneShot", "PlayOneShot(clip, volume)"},
             {"GetContactNormal", "Physics.GetContactNormal(out normal)"},
+            {"SurfaceTag", "other.SurfaceTag, Physics.SurfaceTag(objectId, point)"},
             {"adjust", "adjust(Modu.Platform, value)  // calibrated for the controller in use"},
             {"FloatR", "FloatR(value, decimals)"},
             {"HapticPulse", "HapticPulse(amplitude, duration, frequency)"},

@@ -38,13 +38,7 @@ inline bool ResolveMesh(SceneObject& obj, std::string* outError = nullptr) {
         return false;
     }
 
-    int sourceIndex = obj.meshSourceIndex;
-    if (sourceIndex < 0 || sourceIndex >= static_cast<int>(sceneData.meshIndices.size())) {
-        sourceIndex = 0;
-    }
-    if (!sceneData.meshIndices.empty()) {
-        obj.meshId = sceneData.meshIndices[static_cast<size_t>(sourceIndex)];
-    }
+    obj.meshId = getModelLoader().resolveMeshId(obj.meshPath, sceneData, obj.meshSourceIndex, obj.meshParts);
     return obj.meshId >= 0;
 }
 

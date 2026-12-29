@@ -8,6 +8,7 @@
 #include "MapMaker.h"
 #include "MeshEditOperations.h"
 #include "ModelLoader.h"
+#include "MaterialSlots.h"
 #ifdef __ANDROID__
 #include "../../AndroidRuntime/AndroidRuntime.h"
 #endif
@@ -8639,21 +8640,10 @@ void Engine::renderViewport() {
           break;
         case ColliderType::Mesh:
         case ColliderType::ConvexMesh: {
-          if (obj.hasRenderer && obj.renderType == RenderType::OBJMesh &&
-              obj.meshId >= 0) {
-            if (const auto *info = g_objLoader.getMeshInfo(obj.meshId)) {
-              if (info->boundsMin.x < info->boundsMax.x) {
-                localMin = info->boundsMin;
-                localMax = info->boundsMax;
-              }
-            }
-          } else if (obj.hasRenderer && obj.renderType == RenderType::Model &&
-                     obj.meshId >= 0) {
-            if (const auto *info = getModelLoader().getMeshInfo(obj.meshId)) {
-              if (info->boundsMin.x < info->boundsMax.x) {
-                localMin = info->boundsMin;
-                localMax = info->boundsMax;
-              }
+          if (const auto *info = ColliderMeshInfo(obj)) {
+            if (info->boundsMin.x < info->boundsMax.x) {
+              localMin = info->boundsMin;
+              localMax = info->boundsMax;
             }
           }
           world = glm::scale(world, obj.scale);

@@ -422,6 +422,37 @@ struct SkeletalAnimationComponent {
     std::vector<glm::mat4> finalMatrices;
 };
 
+// One blend shape (shape key / morph target) weight, in percent: 0 = off, 100 = the full shape.
+// Weights are stored by name so they survive a re-export that reorders the shapes.
+struct BlendShapeWeight {
+    std::string name;
+    float weight = 0.0f;
+};
+
+inline bool operator==(const BlendShapeWeight& a, const BlendShapeWeight& b) {
+    return a.weight == b.weight && a.name == b.name;
+}
+inline bool operator!=(const BlendShapeWeight& a, const BlendShapeWeight& b) { return !(a == b); }
+
+inline float FindBlendShapeWeight(const std::vector<BlendShapeWeight>& weights, const std::string& name) {
+    for (const BlendShapeWeight& entry : weights) {
+        if (entry.name == name) return entry.weight;
+    }
+    return 0.0f;
+}
+
+// Only non-zero weights are kept, so an object at rest stores (and saves) nothing.
+inline void AssignBlendShapeWeight(std::vector<BlendShapeWeight>& weights, const std::string& name, float weight) {
+    if (!std::isfinite(weight)) return;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        if (weights[i].name != name) continue;
+        if (weight == 0.0f) weights.erase(weights.begin() + static_cast<std::ptrdiff_t>(i));
+        else weights[i].weight = weight;
+        return;
+    }
+    if (weight != 0.0f) weights.push_back({name, weight});
+}
+
 enum class LightBakeMode { Mixed = 0, Baked = 1, Realtime = 2 };
 
 struct LightComponent {
@@ -1112,6 +1143,9 @@ struct ColliderComponent {
     float staticFriction = 0.9f;
     float dynamicFriction = 0.8f;
     float restitution = 0.0f;
+    // Mesh colliders on a model with several materials: collide only with the triangles of this
+    // material slot (a tree's bark, not its leaves). -1 = the whole mesh.
+    int materialSlot = -1;
 };
 
 struct PlayerControllerComponent {
@@ -1966,6 +2000,13 @@ public:
     std::string meshPath;  // Path to imported model file
     int meshId = -1;       // Index into loaded mesh caches (OBJLoader / ModelLoader)
     int meshSourceIndex = -1; // Source mesh index for multi-mesh models
+    // Importers split a mesh into one source mesh per material. A renderer with several materials
+    // lists them all here, in material slot order: slot 0 wears `material`, slot k wears
+    // additionalMaterialPaths[k - 1]. Empty for an object that draws one source mesh.
+    std::vector<int> meshParts;
+    // Surface tag of each material slot; empty = the object's own tag. See SurfaceTagAtPoint.
+    std::vector<std::string> materialTags;
+    std::vector<BlendShapeWeight> blendShapes; // Non-zero blend shape weights of the renderer's mesh
     MaterialProperties material;
     std::string materialPath;       // Optional external material asset
     std::string albedoTexturePath;
@@ -2109,6 +2150,11 @@ inline int FindActiveNetworkManager(const std::vector<SceneObject>& objects) {
 
 inline bool HasRendererComponent(const SceneObject& obj) {
     return obj.hasRenderer && obj.renderType != RenderType::None;
+}
+
+// One renderer drawing several source meshes, each with its own material slot.
+inline bool IsMultiMaterialModel(const SceneObject& obj) {
+    return obj.meshParts.size() > 1 && obj.renderType == RenderType::Model;
 }
 
 inline bool IsRawMeshPath(const fs::path& path) {

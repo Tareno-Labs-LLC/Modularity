@@ -176,6 +176,8 @@ Where meshes come from:
 - **OBJ** via `OBJLoader` (includes triangle data, which is also used for picking and physics).
 - **Assimp** via `ModelLoader` for formats like FBX/GLTF, with node hierarchies and animation data.
 
+A mesh with several materials is one object with one material slot per material. Each slot can have its own tag (what that part of the mesh is: Concrete, Glass, ...), and a Mesh Collider can be limited to one slot, such as a tree's bark without its leaves. Models imported before that have one object per material; **Tools > Merge Material Objects** turns them into one object and keeps their tags, colliders and scripts.
+
 Raw meshes:
 - Editable mesh assets are stored as `.rmesh` and can be loaded/saved through `ModelLoader`.
 
@@ -286,6 +288,13 @@ Two ways to animate:
 - **Keyframe animation** on the transform (position/rotation/scale).
 - **Skeletal animation** for imported skinned meshes, with optional GPU skinning.
 
+### Animation window
+Open it from **Workflow > Animation**, or switch to the Animation workspace.
+1. Select the object to animate and press **Set Root**.
+2. In the **Clip Manager** tab, create or load a `.moduanimate` clip.
+3. Turn on **Record**, move the time cursor and change the object. Every change is keyed for you. **Bind Hierarchy** adds position, rotation and scale tracks for the root and all its children, and **Key All** keys every track at the current time.
+4. Adjust the keys in the **Dopesheet** or **Curves** tab, then press **Save**. The toolbar shows `*unsaved` until you do.
+
 ## 13) Editor and Workflow
 ### Core editor areas
 The editor is built on Dear ImGui + ModuGuizmo (with an ImGuizmo-compatible API). A typical session moves through:
@@ -306,11 +315,32 @@ Inside the editor, you can compile scripts from:
 - The file browser context menu
 - The script component menu in the inspector
 
+### Version Control
+**Tools > Version Control** backs a project up with Git, without a terminal. Git has to be installed on the computer.
+- **First time**: press **Set Up Version Control**. The server address (an empty repository on GitHub, GitLab or your own server) is optional and can be added later.
+- **Pending Changes**: tick the files, describe the change and press **Check In Changes**. With a server connected this also uploads it. **Undo** puts ticked files back to their last check-in.
+- **Incoming Changes**: get check-ins made on other computers. If a file changed on both sides, you choose which version to keep.
+- **Changesets** lists the history, **Branches** creates and switches branches, and **Settings** holds the server address and your name.
+
+To open the project on another computer, use **Clone from Git...** in the launcher.
+
+### Modularity Doctor
+**Tools > Modularity Doctor** checks the open project for common problems: missing project files, build scenes that no longer exist, missing assets in the open scene, script and build settings, packages without their files, and the Android SDK and NDK when the build targets Android.
+
+Each check is marked Pass, Info, Warning or Error. Select one to see the details and, where there is one, a suggested fix. **Run All** repeats the checks after you change something. The Doctor only reports asset and project problems; it does not repair them.
+
 ## 14) Packages (Script Dependencies)
 The package manager handles script build dependencies, kind of like a tiny package registry baked into the editor:
 - Registry-based, with built-in and optional external packages.
 - Installed packages contribute include directories, defines, and link libraries.
 - The per-project manifest lives in `packages.modu`.
+
+### ModuPAK Manager
+Open it from **Packages > ModuPAK Manager** to browse and install packages. The tabs filter the list: **All Packages**, **In Project**, **Global**, **Updates** and **Incompatible**.
+- **Unpack ModuPAK** adds the selected package to the open project, **Remove ModuPAK** takes it out, and an update button appears when a newer version is available.
+- **Install Globally** keeps a copy in the package store on your computer.
+
+To share your own assets, use **Packages > Export Into ModuPAK...**. **Import ModuPAK...** brings a `.modupak` file into another project and lets you pick which files to import.
 
 ## 15) Engine Loop (High Level)
 From `Engine::run`, the core flow each frame is:

@@ -126,6 +126,13 @@ inline bool RaycastClosestDetailed(const Vector3& origin, const Vector3& directi
     hitObjectId = -1;
     return false;
 }
+
+// Tag of the material at a point on an object, such as a raycast hit; the object's own tag when
+// that material has none.
+inline std::string SurfaceTag(int objectId, const Vector3& worldPoint) {
+    ScriptContext* script = ctxPtr();
+    return script ? script->GetSurfaceTag(objectId, worldPoint) : std::string();
+}
 } // namespace Physics
 
 namespace ObjectAudio {

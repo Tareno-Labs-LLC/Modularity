@@ -273,7 +273,8 @@ public class HitSounds : ModuNode
     void OnCollisionEnter(Col other)
     {
         if (other == null || wait.Running) return;
-        AudioClip clip = surfaces.GetOrDefault(other.Tag, stone).RandomNonEmpty();
+        // SurfaceTag: tag of the touched material slot, or the object's tag when it has none.
+        AudioClip clip = surfaces.GetOrDefault(other.SurfaceTag, stone).RandomNonEmpty();
         if (speaker != null && clip != null) speaker.PlayOneShot(clip, volume);
         wait.Start(cooldown);
     }

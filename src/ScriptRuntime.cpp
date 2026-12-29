@@ -2337,6 +2337,18 @@ bool ScriptContext::GetObjectContactNormal(int objectId, glm::vec3& outNormal) c
     return engine->getContactNormalFromScript(objectId, outNormal);
 }
 
+std::string ScriptContext::GetSurfaceTag(int objectId, const glm::vec3& worldPoint) const {
+    return engine ? engine->getSurfaceTagFromScript(objectId, worldPoint) : std::string();
+}
+
+std::string ScriptContext::GetContactTag(int otherObjectId) const {
+    return object ? GetObjectContactTag(object->id, otherObjectId) : std::string();
+}
+
+std::string ScriptContext::GetObjectContactTag(int objectId, int otherObjectId) const {
+    return engine ? engine->getContactTagFromScript(otherObjectId, objectId) : std::string();
+}
+
 bool ScriptContext::AreObjectsTouching(int objectAId, int objectBId) const {
     if (!engine) return false;
     return engine->areObjectsTouchingFromScript(objectAId, objectBId);
@@ -2639,6 +2651,44 @@ bool ScriptContext::SetAnimationPlaySpeed(float speed) {
 bool ScriptContext::SetAnimationPlayOnAwake(bool playOnAwake) {
     if (!engine || !object) return false;
     return engine->setAnimationPlayOnAwakeFromScript(object->id, playOnAwake);
+}
+
+int ScriptContext::GetBlendShapeCount() const {
+    return object ? GetObjectBlendShapeCount(object->id) : 0;
+}
+
+std::string ScriptContext::GetBlendShapeName(int index) const {
+    return object ? GetObjectBlendShapeName(object->id, index) : std::string();
+}
+
+float ScriptContext::GetBlendShapeWeight(const std::string& name) const {
+    return object ? GetObjectBlendShapeWeight(object->id, name) : 0.0f;
+}
+
+bool ScriptContext::SetBlendShapeWeight(const std::string& name, float weight) {
+    return object && SetObjectBlendShapeWeight(object->id, name, weight);
+}
+
+int ScriptContext::GetObjectBlendShapeCount(int objectId) const {
+    const SceneObject* target = engine ? engine->findObjectById(objectId) : nullptr;
+    const auto* shapes = target ? engine->getBlendShapes(*target) : nullptr;
+    return shapes ? static_cast<int>(shapes->size()) : 0;
+}
+
+std::string ScriptContext::GetObjectBlendShapeName(int objectId, int index) const {
+    const SceneObject* target = engine ? engine->findObjectById(objectId) : nullptr;
+    const auto* shapes = target ? engine->getBlendShapes(*target) : nullptr;
+    if (!shapes || index < 0 || index >= static_cast<int>(shapes->size())) return {};
+    return (*shapes)[static_cast<size_t>(index)].name;
+}
+
+float ScriptContext::GetObjectBlendShapeWeight(int objectId, const std::string& name) const {
+    const SceneObject* target = engine ? engine->findObjectById(objectId) : nullptr;
+    return target ? FindBlendShapeWeight(target->blendShapes, name) : 0.0f;
+}
+
+bool ScriptContext::SetObjectBlendShapeWeight(int objectId, const std::string& name, float weight) {
+    return engine && engine->setBlendShapeWeight(objectId, name, weight);
 }
 
 std::string ScriptContext::GetSetting(const std::string& key, const std::string& fallback) const {

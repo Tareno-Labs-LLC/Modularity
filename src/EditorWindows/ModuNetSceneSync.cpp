@@ -693,7 +693,7 @@ struct ModuNetSceneSyncAccess {
                 // Reuse the loaded mesh when it did not change; load it otherwise. The sender's
                 // transform wins over any root transform the model would apply on load.
                 if (local && local->meshPath == obj.meshPath && local->renderType == obj.renderType &&
-                    local->meshSourceIndex == obj.meshSourceIndex) {
+                    local->meshSourceIndex == obj.meshSourceIndex && local->meshParts == obj.meshParts) {
                     obj.meshId = local->meshId;
                 } else if (NeedsMesh(obj)) {
                     const glm::vec3 lp = obj.localPosition, lr = obj.localRotation, ls = obj.localScale;

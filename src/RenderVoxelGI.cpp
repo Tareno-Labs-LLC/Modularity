@@ -457,7 +457,7 @@ void Renderer::bindGIBakeOuter(unsigned int program) {
 #endif
 }
 
-bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+bool Renderer::updateVoxelGI(const Camera& camera, const RenderableList& sceneObjects,
                              const SkyboxSettings& settings, int viewWidth, int viewHeight,
                              const glm::mat4& viewProj) {
 #if MODULARITY_OPENGL_ES
@@ -538,9 +538,9 @@ bool Renderer::updateVoxelGI(const Camera& camera, const std::vector<SceneObject
             gi.staticDraws.push_back(gi.bake.draws[i]);
         }
     }
-    static const std::vector<SceneObject> kNoObjects;
+    static const RenderableList kNoObjects;
     for (const SceneObject& obj : gi.bake.active ? kNoObjects : sceneObjects) {
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
         if (obj.hasTerrain || obj.hasInstancer) continue;
         if (obj.renderType == RenderType::Sprite || obj.renderType == RenderType::Mirror) continue;
         if (obj.hasUI && obj.ui.type == UIElementType::Canvas && obj.ui.renderIn3D) continue;

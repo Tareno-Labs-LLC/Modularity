@@ -14,11 +14,15 @@ struct PhysicsCollisionEvent {
     int objectAId = -1;
     int objectBId = -1;
     PhysicsCollisionPhase phase = PhysicsCollisionPhase::Enter;
+    bool hasPoint = false;                  // world-space contact point, when the backend has one
+    glm::vec3 point = glm::vec3(0.0f);
 };
 
 struct ContactPairState {
     int manifolds = 0;
     glm::vec3 normal = glm::vec3(0.0f, 1.0f, 0.0f);
+    bool hasPoint = false;
+    glm::vec3 point = glm::vec3(0.0f);      // world space, last reported contact
 };
 
 class IPhysicsBackend {
@@ -58,6 +62,10 @@ public:
 
     virtual bool areObjectsTouching(int objectAId, int objectBId) const = 0;
     virtual bool getContactNormal(int objectId, glm::vec3& outNormal) const = 0;
+    // Where two objects touch right now, in world space. False when they do not touch.
+    virtual bool getContactPoint(int objectAId, int objectBId, glm::vec3& outPoint) const {
+        (void)objectAId; (void)objectBId; (void)outPoint; return false;
+    }
 
     virtual bool setObjectsCollisionIgnored(int objectAId, int objectBId, bool ignored) = 0;
 

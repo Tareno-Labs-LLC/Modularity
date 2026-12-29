@@ -84,14 +84,16 @@ class PhysicsSystem : public IPhysicsBackend {
         std::vector<PhysicsCollisionEvent> mPendingCollisionEvents;
         std::unordered_map<uint64_t, ContactPairState> mActiveCollisionPairs;
         std::unordered_set<uint64_t> mIgnoredCollisionPairs;
-        void queueCollisionEvent(int objectAId, int objectBId, PhysicsCollisionPhase phase);
+        void queueCollisionEvent(int objectAId, int objectBId, PhysicsCollisionPhase phase,
+                                 const glm::vec3* point = nullptr);
         void endCollisionPairsForObject(int objectId);
         bool isCollisionPairIgnored(int objectAId, int objectBId) const;
     public:
         int countActiveContacts(int objectId) const override;
         bool areObjectsTouching(int objectAId, int objectBId) const override;
         bool getContactNormal(int objectId, glm::vec3& outNormal) const override;
-        void noteContactNormal(int objectAId, int objectBId, const glm::vec3& lowToHighNormal);
+        bool getContactPoint(int objectAId, int objectBId, glm::vec3& outPoint) const override;
+        void noteContact(int objectAId, int objectBId, const glm::vec3& lowToHighNormal, const glm::vec3& point);
         bool setObjectsCollisionIgnored(int objectAId, int objectBId, bool ignored) override;
         bool addForceAtPosition(int id, const glm::vec3& force, const glm::vec3& worldPoint) override;
         bool addImpulseAtPosition(int id, const glm::vec3& impulse, const glm::vec3& worldPoint) override;

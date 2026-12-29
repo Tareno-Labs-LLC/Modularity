@@ -17,6 +17,7 @@ namespace Loc = Modularity::Loc;
 #include "ModuObj.h"
 #include "Platform/ExecutablePath.h"
 #include "InstancerTools.h"
+#include "MaterialSlots.h"
 #include "InstancerRuntime.h"
 #include "TerrainRuntime.h"
 #include "AndroidToolchain.h"
@@ -4558,6 +4559,44 @@ std::string ShaderFilePathWithoutDefines(const std::string& shaderPath) {
     return query == std::string::npos ? shaderPath : shaderPath.substr(0, query);
 }
 
+// Material slots after the first draw from their .mat file, so a build needs what that file
+// names. `stagedMaterial` is the copy already in the build; its paths are rewritten to match.
+bool StageSlotMaterialAssets(const fs::path& stagedMaterial,
+                             RuntimeExportStager& stager,
+                             std::string& error,
+                             RuntimeShaderPairs* shaderPairs) {
+    if (UnityAssetImport::IsUnityYamlFile(stagedMaterial.string())) return true;
+    MaterialFileData data;
+    if (!readMaterialFile(stagedMaterial.string(), data)) return true;
+    stager.setReferenceLabel("slot material texture");
+    for (std::string* texture : {&data.albedo, &data.overlay, &data.normal, &data.metallicRoughness,
+                                 &data.metallicMap, &data.roughnessMap, &data.opacityMap, &data.emissive,
+                                 &data.occlusion, &data.height}) {
+        if (!stager.stageFileReference(*texture, "Textures", error)) return false;
+    }
+    stager.setReferenceLabel("slot material shader");
+    if (!stager.stageFileReference(data.shaderPack, "Shaders", error) ||
+        !stager.stageFileReference(data.vertexShader, "Shaders", error) ||
+        !stager.stageFileReference(data.fragmentShader, "Shaders", error)) return false;
+    if (data.props.shaderParameters.profilePath[0]) {
+        std::string profilePath = data.props.shaderParameters.profilePath;
+        if (!stager.stageDirectoryBackedReference(profilePath, "Shaders", error)) return false;
+        SetMaterialShaderProfile(data.props.shaderParameters, profilePath, false);
+    }
+    if (shaderPairs) shaderPairs->emplace(data.vertexShader, data.fragmentShader);
+    if (data.props.usesProjectShader()) {
+        const auto& profile = GetMaterialShaderProfile(data.props.shaderParameters.profileId);
+        std::string vert = profile.vert, frag = profile.frag;
+        if (!stager.stageFileReference(vert, "Shaders", error) ||
+            !stager.stageFileReference(frag, "Shaders", error)) return false;
+        if (shaderPairs) shaderPairs->emplace(vert, frag);
+    }
+    if (!writeMaterialFile(data, stagedMaterial.string())) {
+        error = "Failed to write " + stagedMaterial.string();
+        return false;
+    }
+    return true;
+}
 
 bool StageRuntimeScene(const fs::path& sourceScenePath,
                        const std::string& sceneName,
@@ -4575,6 +4614,7 @@ bool StageRuntimeScene(const fs::path& sourceScenePath,
         return false;
     }
 
+    std::set<std::string> stagedSlotMaterials;
     for (SceneObject& obj : sceneObjects) {
         stager.setReferenceOwner("Scene '" + sceneName + "' > '" + obj.name + "'");
         if (obj.material.shaderParameters.profilePath[0]) {
@@ -4585,6 +4625,15 @@ bool StageRuntimeScene(const fs::path& sourceScenePath,
         if (!RemapSceneObjectForRuntime(obj, stager, error)) {
             error = "Scene '" + sceneName + "': " + error;
             return false;
+        }
+        if (IsMultiMaterialModel(obj)) {
+            for (const std::string& path : obj.additionalMaterialPaths) {
+                if (path.empty() || !stagedSlotMaterials.insert(path).second) continue;
+                if (!StageSlotMaterialAssets(runtimeRoot / path, stager, error, shaderPairs)) {
+                    error = "Scene '" + sceneName + "': " + error;
+                    return false;
+                }
+            }
         }
         if (shaderPairs && obj.hasRenderer && obj.renderType != RenderType::None) {
             shaderPairs->emplace(obj.vertexShaderPath, obj.fragmentShaderPath);
@@ -6824,6 +6873,9 @@ bool Engine::initRenderer() {
 
     try {
         renderer.initialize();
+        renderer.setMaterialSlotLoader([this](const std::string& path, SceneObject& look) {
+            return loadMaterialLook(path, look);
+        });
         rendererInitialized = true;
         applySceneSkyboxSettings(sceneSkyboxSettings);
         applySceneTimeOfDay(sceneTimeOfDay);
@@ -7791,6 +7843,7 @@ void Engine::run() {
                     if (showSectorMapWindow) MODU_TIME_PANEL("SectorMap", renderSectorMapWindow());
 #if !MODULARITY_RUNTIME_ONLY
                     if (showAssemblageWindow) MODU_TIME_PANEL("Assemblage", renderAssemblageWindow());
+                    MODU_TIME_PANEL("MaterialMerge", renderMaterialMergeWindow());
 #endif
                     if (showLightmappingWindow) MODU_TIME_PANEL("Lightmapping", renderLightmappingWindow());
                     if (showXRPreviewWindow) MODU_TIME_PANEL("Stereo Preview", renderXRPreviewWindow());
@@ -8389,7 +8442,8 @@ void Engine::importOBJToScene(const std::string& filepath, const std::string& ob
     }
 }
 
-void Engine::importModelToScene(const std::string& filepath, const std::string& objectName) {
+void Engine::importModelToScene(const std::string& filepath, const std::string& objectName,
+                                bool separateMaterials) {
     ModelTextureResolver textureResolver(
         projectManager.currentProject.isLoaded
             ? (projectManager.currentProject.assetsPath.empty()
@@ -8729,14 +8783,52 @@ void Engine::importModelToScene(const std::string& filepath, const std::string& 
         }
     }
 
+    // The .mat a source mesh wears, for a material slot after the first. Empty when there is none.
+    const auto slotMaterialPath = [&](int meshSourceIndex) -> std::string {
+        const int matIndex = meshSourceIndex < (int)sceneData.meshMaterialIndices.size()
+            ? sceneData.meshMaterialIndices[meshSourceIndex] : -1;
+        if (matIndex < 0 || matIndex >= (int)materialPaths.size() || materialPaths[matIndex].empty()) return {};
+        const UnityAssetImport::ImportedMaterial* imported =
+            unityMeshAsset ? unityMaterialForSubmesh(meshSourceIndex) : nullptr;
+        if (!imported || firstSubmeshForMaterial(static_cast<size_t>(matIndex)) == meshSourceIndex) {
+            return materialPaths[matIndex];
+        }
+        // The slot's .mat was written from another submesh's material; this one resolved its own.
+        const fs::path original(materialPaths[matIndex]);
+        const fs::path own = original.parent_path() /
+            (original.stem().string() + "_" + std::to_string(meshSourceIndex) + ".mat");
+        MaterialFileData data;
+        data.props = imported->props;
+        data.albedo = imported->albedoPath;
+        data.normal = imported->normalPath;
+        data.occlusion = imported->occlusionPath;
+        return writeMaterialFile(data, own.string()) ? own.string() : std::string();
+    };
+
     for (size_t nodeIndex = 0; nodeIndex < sceneData.nodes.size(); ++nodeIndex) {
         const auto& node = sceneData.nodes[nodeIndex];
         int parentId = nodeObjectIds[nodeIndex];
         if (parentId < 0) continue;
+
+        // Assimp hands over one source mesh per material. They become one object, unless a slot
+        // would be left without the .mat it needs (nothing is written outside a project).
+        std::vector<int> parts;
         for (int meshSourceIndex : node.meshIndices) {
             if (meshSourceIndex < 0 || meshSourceIndex >= (int)sceneData.meshIndices.size()) continue;
-            int meshId = sceneData.meshIndices[meshSourceIndex];
-            if (meshId < 0) continue;
+            if (sceneData.meshIndices[meshSourceIndex] >= 0) parts.push_back(meshSourceIndex);
+        }
+        std::vector<std::string> slotMaterials;
+        bool oneObject = !separateMaterials && parts.size() > 1 && parts.size() <= kMaxMaterialSlots;
+        for (size_t slot = 1; oneObject && slot < parts.size(); ++slot) {
+            slotMaterials.push_back(slotMaterialPath(parts[slot]));
+            oneObject = !slotMaterials.back().empty();
+        }
+
+        for (int meshSourceIndex : parts) {
+            if (oneObject && meshSourceIndex != parts.front()) break;
+            const int meshId = oneObject
+                ? modelLoader.resolveMeshId(filepath, sceneData, meshSourceIndex, parts)
+                : sceneData.meshIndices[meshSourceIndex];
 
             const auto* meshInfo = modelLoader.getMeshInfo(meshId);
             std::string meshName = meshInfo && !meshInfo->name.empty()
@@ -8750,6 +8842,10 @@ void Engine::importModelToScene(const std::string& filepath, const std::string& 
             meshObj.meshPath = filepath;
             meshObj.meshId = meshId;
             meshObj.meshSourceIndex = meshSourceIndex;
+            if (oneObject) {
+                meshObj.meshParts = parts;
+                meshObj.additionalMaterialPaths = slotMaterials;
+            }
             meshObj.localPosition = glm::vec3(0.0f);
             meshObj.localRotation = glm::vec3(0.0f);
             meshObj.localScale = glm::vec3(1.0f);
@@ -9367,6 +9463,11 @@ int Engine::propagateMaterialAsset(const std::string& materialPath, const Materi
         applyMaterialFileData(obj, data);
         ++updated;
     }
+    renderer.updateSlotMaterials([&](const std::string& path, SceneObject& look) {
+        if (!materialPathsMatch(path, materialPath)) return false;
+        applyMaterialFileData(look, data);
+        return true;
+    });
     if (updated > 0) {
         projectManager.currentProject.hasUnsavedChanges = true;
     }
@@ -9376,7 +9477,10 @@ int Engine::propagateMaterialAsset(const std::string& materialPath, const Materi
 int Engine::countMaterialAssetUsers(const std::string& materialPath) const {
     int users = 0;
     for (const SceneObject& obj : sceneObjects) {
-        if (materialPathsMatch(obj.materialPath, materialPath)) ++users;
+        const bool uses = materialPathsMatch(obj.materialPath, materialPath) ||
+            std::any_of(obj.additionalMaterialPaths.begin(), obj.additionalMaterialPaths.end(),
+                        [&](const std::string& path) { return materialPathsMatch(path, materialPath); });
+        if (uses) ++users;
     }
     return users;
 }
@@ -9397,6 +9501,21 @@ fs::path Engine::resolveMaterialAssetPath(const std::string& rawPath) const {
         }
     }
     return path;
+}
+
+// Quiet, and through AssetSource: also reads materials inside a mounted .modbundle.
+bool Engine::loadMaterialLook(const std::string& path, SceneObject& look) const {
+    const auto& source = Modularity::Platform::GetAssetSource();
+    const std::string resolved = resolveMaterialAssetPath(path).string();
+    const std::string& readable = source.Exists(resolved) ? resolved : path;
+    if (!source.Exists(readable)) return false;
+    const std::vector<uint8_t> bytes = source.ReadAll(readable);
+    const std::string text(bytes.begin(), bytes.end());
+    MaterialFileData data;
+    // A Unity YAML .mat would parse as an all-defaults material.
+    if (text.empty() || text.compare(0, 5, "%YAML") == 0 || !parseMaterialText(text, readable, data)) return false;
+    applyMaterialFileData(look, data);
+    return true;
 }
 
 void Engine::loadMaterialFromFile(SceneObject& obj) {
@@ -10097,9 +10216,11 @@ void Engine::dispatchPhysicsCollisionEvents(float delta) {
 
     for (size_t i = 0; i < physicsCollisionEvents.size(); ++i) {
         const PhysicsCollisionEvent event = physicsCollisionEvents[i];
+        dispatchedCollision = event;
         dispatchToObject(event.objectAId, event.objectBId, event.phase);
         dispatchToObject(event.objectBId, event.objectAId, event.phase);
     }
+    dispatchedCollision = PhysicsCollisionEvent{};
     physicsCollisionEvents.clear();
 }
 
@@ -13221,8 +13342,9 @@ void Engine::updateSkinningMatrices() {
         const auto* meshInfo = (obj.renderType == RenderType::Model && obj.meshId >= 0)
             ? getModelLoader().getMeshInfo(obj.meshId) : nullptr;
         if (meshInfo && meshInfo->boundsMin.x <= meshInfo->boundsMax.x) {
-            const glm::vec3 bindMin = meshInfo->boundsMin;
-            const glm::vec3 bindMax = meshInfo->boundsMax;
+            glm::vec3 bindMin = meshInfo->boundsMin;
+            glm::vec3 bindMax = meshInfo->boundsMax;
+            meshInfo->expandBoundsForBlendShapes(obj.blendShapes, bindMin, bindMax);
             glm::vec3 lo(std::numeric_limits<float>::max());
             glm::vec3 hi(-std::numeric_limits<float>::max());
             for (const glm::mat4& m : obj.skeletal.finalMatrices) {
@@ -14018,6 +14140,40 @@ void Engine::updateAutoShot() {
         if (const char* selectId = std::getenv("MODU_AUTOSHOT_SELECT")) {
             resetSelection(std::atoi(selectId));
         }
+        // MODU_AUTOSHOT_IMPORT_MODEL=<file>: adds that model to the scene the way dropping it in would.
+        if (const char* modelPath = std::getenv("MODU_AUTOSHOT_IMPORT_MODEL")) {
+            const size_t before = sceneObjects.size();
+            importModelToScene(modelPath, "");
+            std::fprintf(stderr, "AUTOSHOT import: objects %zu -> %zu\n", before, sceneObjects.size());
+            for (size_t i = before; i < sceneObjects.size(); ++i) {
+                const SceneObject& obj = sceneObjects[i];
+                std::fprintf(stderr, "AUTOSHOT imported: %d %s parent=%d slots=%zu material=%s\n", obj.id, obj.name.c_str(),
+                             obj.parentId, obj.meshParts.size(), obj.materialPath.c_str());
+                for (const std::string& path : obj.additionalMaterialPaths) {
+                    std::fprintf(stderr, "AUTOSHOT imported:   slot material %s\n", path.c_str());
+                }
+            }
+        }
+        // MODU_AUTOSHOT_MERGE_MATERIALS=1: runs Tools > Merge Material Objects on the whole scene first, so
+        // the shot, the saved scene and the ray list can be compared with a run without it. Writes the
+        // .mat files that the tool would write; use a copy of the project.
+        if (std::getenv("MODU_AUTOSHOT_MERGE_MATERIALS")) {
+            const size_t before = sceneObjects.size();
+            const auto started = std::chrono::steady_clock::now();
+            const MaterialMerge::Plan plan = MaterialMerge::Scan(sceneObjects);
+            const auto scanned = std::chrono::steady_clock::now();
+            mergeMaterialObjects(plan.groups);
+            const auto ms = [](std::chrono::steady_clock::duration d) {
+                return std::chrono::duration<double, std::milli>(d).count();
+            };
+            std::fprintf(stderr, "AUTOSHOT merge: %zu groups, %zu skipped, objects %zu -> %zu, scan %.1f ms, merge %.1f ms\n",
+                         plan.groups.size(), plan.skipped.size(), before, sceneObjects.size(), ms(scanned - started),
+                         ms(std::chrono::steady_clock::now() - scanned));
+            for (const MaterialMerge::Skipped& skipped : plan.skipped) {
+                std::fprintf(stderr, "AUTOSHOT merge skipped: %d %s (%s): %s\n", skipped.objectId,
+                             skipped.objectName.c_str(), skipped.meshPath.c_str(), skipped.reason.c_str());
+            }
+        }
         if (const char* brushMode = std::getenv("MODU_AUTOSHOT_BRUSH")) {
             terrainBrushEnabled = true;
             terrainBrush.mode = static_cast<TerrainRuntime::BrushMode>(std::clamp(std::atoi(brushMode), 0, 5));
@@ -14168,6 +14324,33 @@ bool Engine::captureAutoShot(std::string& error) {
             }
         }
         physics->onPlayStop();
+    }
+    // MODU_AUTOSHOT_SURFACE_RAYS=x,y,z,count: starts physics and lists what `count` rays in even
+    // directions from that point hit: position, surface tag and object.
+    if (const char* rays = std::getenv("MODU_AUTOSHOT_SURFACE_RAYS")) {
+        glm::vec3 origin(0.0f);
+        int count = 0;
+        if (std::sscanf(rays, "%f,%f,%f,%d", &origin.x, &origin.y, &origin.z, &count) == 4) {
+            updateHierarchyWorldTransforms();
+            physics->onPlayStart(sceneObjects);
+            double lookupMs = 0.0;
+            for (int i = 0; i < count; ++i) {
+                const float y = 1.0f - 2.0f * (static_cast<float>(i) + 0.5f) / static_cast<float>(count);
+                const float ring = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                const float angle = static_cast<float>(i) * 2.39996323f;
+                glm::vec3 hitPos(0.0f);
+                int hitId = -1;
+                const bool hit = physics->raycastClosest(origin, glm::vec3(std::cos(angle) * ring, y, std::sin(angle) * ring),
+                                                         200.0f, -1, &hitPos, nullptr, nullptr, &hitId);
+                const auto started = std::chrono::steady_clock::now();
+                const std::string tag = hit ? getSurfaceTagFromScript(hitId, hitPos) : std::string();
+                lookupMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                std::fprintf(stderr, "AUTOSHOT ray %d: hit=%d pos=%.3f,%.3f,%.3f tag=%s object=%d\n", i, hit ? 1 : 0,
+                             hitPos.x, hitPos.y, hitPos.z, tag.c_str(), hitId);
+            }
+            std::fprintf(stderr, "AUTOSHOT rays: tag lookups took %.3f ms in all\n", lookupMs);
+            physics->onPlayStop();
+        }
     }
     // MODU_AUTOSHOT_TERRAIN_SMOKE=1: checks the Terrain component without a window interaction:
     // sidecar encode/decode round trip, world queries against the Jolt heightfield (rays straight
@@ -14554,11 +14737,8 @@ void Engine::loadSceneObjectMesh(SceneObject& obj) {
     } else if (obj.renderType == RenderType::Model) {
         std::string err;
         if (const auto* sceneData = getModelLoader().loadModelSceneCached(obj.meshPath, err)) {
-            const auto& indices = sceneData->meshIndices;
-            if (!indices.empty()) {
-                const int index = obj.meshSourceIndex;
-                obj.meshId = indices[index >= 0 && static_cast<size_t>(index) < indices.size() ? index : 0];
-            }
+            const int meshId = getModelLoader().resolveMeshId(obj.meshPath, *sceneData, obj.meshSourceIndex, obj.meshParts);
+            if (meshId >= 0) obj.meshId = meshId;
             ApplyModelRootTransform(obj, *sceneData);
         } else {
             std::cerr << "Failed to load model from scene: " << err << std::endl;
@@ -18771,6 +18951,10 @@ void Engine::duplicateSelected() {
         newObj.meshPath = it->meshPath;
         newObj.meshId = it->meshId;
         newObj.meshSourceIndex = it->meshSourceIndex;
+        newObj.meshParts = it->meshParts;
+        newObj.materialTags = it->materialTags;
+        newObj.additionalMaterialPaths = it->additionalMaterialPaths;
+        newObj.blendShapes = it->blendShapes;
         newObj.material = it->material;
         newObj.materialPath = it->materialPath;
         newObj.albedoTexturePath = it->albedoTexturePath;
@@ -21566,6 +21750,34 @@ bool Engine::getContactNormalFromScript(int id, glm::vec3& outNormal) const {
     return physics->getContactNormal(id, outNormal);
 }
 
+std::string Engine::getSurfaceTagFromScript(int id, const glm::vec3& worldPoint) {
+    const SceneObject* obj = findObjectById(id);
+    return obj ? SurfaceTagAtPoint(*obj, &worldPoint) : std::string();
+}
+
+std::string Engine::getContactTagFromScript(int id, int touchingId) {
+    const SceneObject* obj = findObjectById(id);
+    if (!obj) return std::string();
+    glm::vec3 point(0.0f);
+    bool havePoint = false;
+    const PhysicsCollisionEvent& event = dispatchedCollision;
+    if (event.hasPoint && ((event.objectAId == id && event.objectBId == touchingId) ||
+                           (event.objectAId == touchingId && event.objectBId == id))) {
+        point = event.point;
+        havePoint = true;
+    } else if (physics) {
+        havePoint = physics->getContactPoint(id, touchingId, point);
+    }
+    if (!havePoint) {
+        // Triggers on some backends report no contact points; the other object's position is close.
+        if (const SceneObject* touching = findObjectById(touchingId)) {
+            point = touching->position;
+            havePoint = true;
+        }
+    }
+    return SurfaceTagAtPoint(*obj, havePoint ? &point : nullptr);
+}
+
 bool Engine::areObjectsTouchingFromScript(int a, int b) const {
     if (!physics) return false;
     return physics->areObjectsTouching(a, b);
@@ -21912,6 +22124,37 @@ bool Engine::setAnimationPlaySpeedFromScript(int id, float speed) {
     if (!obj || !obj->hasAnimation) return false;
     obj->animation.playSpeed = std::max(0.0f, speed);
     markProjectDirty();
+    return true;
+}
+
+const std::vector<OBJLoader::LoadedMesh::BlendShape>* Engine::getBlendShapes(const SceneObject& obj) const {
+    if (!obj.hasRenderer || obj.renderType != RenderType::Model || obj.meshId < 0) return nullptr;
+    const auto* meshInfo = getModelLoader().getMeshInfo(obj.meshId);
+    return meshInfo && !meshInfo->blendShapes.empty() ? &meshInfo->blendShapes : nullptr;
+}
+
+bool Engine::setBlendShapeWeight(int id, const std::string& name, float weight) {
+    SceneObject* obj = findObjectById(id);
+    if (!obj || !std::isfinite(weight)) return false;
+    const auto hasShape = [&](const SceneObject& target) {
+        const auto* shapes = getBlendShapes(target);
+        return shapes && std::any_of(shapes->begin(), shapes->end(),
+                                     [&](const auto& shape) { return shape.name == name; });
+    };
+    if (!hasShape(*obj)) return false;
+    AssignBlendShapeWeight(obj->blendShapes, name, weight);
+
+    // The other materials of the same mesh are sibling objects here; move them together.
+    const int group = getModelLoader().getMeshInfo(obj->meshId)->blendShapeGroup;
+    if (group < 0 || obj->parentId < 0) return true;
+    const SceneObject* parent = findObjectById(obj->parentId);
+    if (!parent) return true;
+    for (int siblingId : parent->childIds) {
+        SceneObject* sibling = siblingId != id ? findObjectById(siblingId) : nullptr;
+        if (!sibling || !hasShape(*sibling)) continue;
+        if (getModelLoader().getMeshInfo(sibling->meshId)->blendShapeGroup != group) continue;
+        AssignBlendShapeWeight(sibling->blendShapes, name, weight);
+    }
     return true;
 }
 

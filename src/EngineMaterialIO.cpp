@@ -134,14 +134,7 @@ bool parseMaterialText(const std::string& text, const std::string& path, Materia
     std::istringstream f(text);
     return readMaterialStream(f, path, outData);
 }
-bool writeMaterialFile(const MaterialFileData& data, const std::string& path) {
-    // Built in memory and written through WriteFileDurably: the Inspector autosaves a material
-    // every time an edit settles, and a plain ofstream truncates first, so a crash right after
-    // could leave the .mat as zero bytes (see DurableFile.h).
-    if (FileStartsWithUnityYamlHeader(path)) {
-        std::cerr << "[Material] Refusing to overwrite a Unity YAML .mat: " << path << "\n";
-        return false;
-    }
+std::string materialFileText(const MaterialFileData& data) {
     std::ostringstream f;
     f << "# Material\n";
     f << "color=" << data.props.color.r << "," << data.props.color.g << "," << data.props.color.b << "\n";
@@ -195,9 +188,20 @@ bool writeMaterialFile(const MaterialFileData& data, const std::string& path) {
     f << "shaderPack=" << data.shaderPack << "\n";
     f << "vertexShader=" << data.vertexShader << "\n";
     f << "fragmentShader=" << data.fragmentShader << "\n";
+    return f.str();
+}
+
+bool writeMaterialFile(const MaterialFileData& data, const std::string& path) {
+    // Built in memory and written through WriteFileDurably: the Inspector autosaves a material
+    // every time an edit settles, and a plain ofstream truncates first, so a crash right after
+    // could leave the .mat as zero bytes (see DurableFile.h).
+    if (FileStartsWithUnityYamlHeader(path)) {
+        std::cerr << "[Material] Refusing to overwrite a Unity YAML .mat: " << path << "\n";
+        return false;
+    }
     std::string error;
     // Text mode keeps the CRLF line endings the old text-mode ofstream wrote on Windows.
-    if (!Modularity::WriteFileDurably(std::filesystem::path(path), f.str(), error,
+    if (!Modularity::WriteFileDurably(std::filesystem::path(path), materialFileText(data), error,
                                       Modularity::DurableFileMode::Text)) {
         std::cerr << "[Material] " << error << "\n";
         return false;

@@ -48,7 +48,7 @@ constexpr int kAnisoUnit = 23;
 // Same rule as the bake's voxel classification (RenderVoxelGI.cpp) for what counts as geometry.
 bool IsBakeGeometry(const SceneObject& obj) {
     if (!obj.IsInvariable) return false;
-    if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) return false;
+    if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) return false;
     if (obj.hasTerrain || obj.hasInstancer) return false;
     if (obj.renderType == RenderType::Sprite || obj.renderType == RenderType::Mirror) return false;
     if (obj.hasUI && obj.ui.type == UIElementType::Canvas && obj.ui.renderIn3D) return false;
@@ -186,7 +186,7 @@ bool ReadCutoutMask(GLuint texture, bool opacityMap, float cutoff, GIBakeMask& o
 #endif
 
 bool InScope(const Renderer::GIBakeScope* scope, const SceneObject& obj) {
-    return !scope || !scope->members || scope->members->count(obj.id) != 0;
+    return !scope || !scope->members || scope->members->count(RenderOwnerId(obj)) != 0;
 }
 // Geometry and lights that take part in lighting the scope, as opposed to receiving it.
 bool AffectsScope(const Renderer::GIBakeScope* scope, const SceneObject& obj) {
@@ -205,11 +205,12 @@ void SetIV3(GLuint program, const char* name, const glm::ivec3& v) {
 
 } // namespace
 
-uint64_t Renderer::giBakeInputHash(const std::vector<SceneObject>& sceneObjects,
+uint64_t Renderer::giBakeInputHash(const std::vector<SceneObject>& allObjects,
                                    const SkyboxSettings& settings,
                                    const GIBakeScope* scope) const {
     using namespace VoxelGIHelpers;
     uint64_t h = 1469598103934665603ull;
+    const RenderableList sceneObjects = renderables(allObjects, true);
     for (const SceneObject& obj : sceneObjects) {
         if (!AffectsScope(scope, obj)) continue;
         if (IsBakeGeometry(obj)) {
@@ -262,7 +263,7 @@ uint64_t Renderer::giBakeInputHash(const std::vector<SceneObject>& sceneObjects,
 
 #if !MODULARITY_OPENGL_ES
 
-bool Renderer::bakeGI(const std::vector<SceneObject>& sceneObjects, const SkyboxSettings& settings,
+bool Renderer::bakeGI(const std::vector<SceneObject>& allObjects, const SkyboxSettings& settings,
                       GIBakeData& out, std::string& status, const GIBakeScope* scope) {
     using Clock = std::chrono::steady_clock;
     const auto startTime = Clock::now();
@@ -286,6 +287,8 @@ bool Renderer::bakeGI(const std::vector<SceneObject>& sceneObjects, const Skybox
         status = "The probe bake shader failed to build (see the log).";
         return false;
     }
+
+    const RenderableList sceneObjects = renderables(allObjects, true);
 
     // --- Probe grid over the Invariable geometry ------------------------------------------
     glm::vec3 geoMin(FLT_MAX), geoMax(-FLT_MAX);
@@ -837,7 +840,7 @@ bool Renderer::bakeGI(const std::vector<SceneObject>& sceneObjects, const Skybox
     out.dims = dims;
     out.hasDirect = bakeDirect;
     out.detail = std::move(surface);
-    out.inputHash = giBakeInputHash(sceneObjects, settings, scope);
+    out.inputHash = giBakeInputHash(allObjects, settings, scope);
     if (scope && scope->members) out.bakedLightIds = std::move(bakedLightIds);
     out.grid.resize(probeCount * slabs * 4);
     const size_t rowStride = static_cast<size_t>(dims.y) * slabs;

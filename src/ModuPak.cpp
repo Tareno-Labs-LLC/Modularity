@@ -1,5 +1,7 @@
 #include "MaterialShaderProfile.h"
 #include "ModuPak.h"
+#include "EngineMaterialIO.h"
+#include "UnityAssetImport.h"
 #include "TerrainRuntime.h"
 #include "ProjectManager.h"
 #include "../include/Platform/AssetSource.h"
@@ -785,6 +787,27 @@ bool ModuObjExporter::exportObject(const fs::path& projectRoot,
         }
         collectDependency(deps, projectRoot, obj.vertexShaderPath);
         collectDependency(deps, projectRoot, obj.fragmentShaderPath);
+        for (const std::string& slotMaterial : obj.additionalMaterialPaths) {
+            if (slotMaterial.empty()) continue;
+            collectDependency(deps, projectRoot, slotMaterial);
+            const fs::path file = fs::path(slotMaterial).is_absolute() ? fs::path(slotMaterial) : projectRoot / slotMaterial;
+            MaterialFileData data;
+            if (UnityAssetImport::IsUnityYamlFile(file.string()) || !readMaterialFile(file.string(), data)) continue;
+            for (const std::string* path : {&data.albedo, &data.overlay, &data.normal, &data.metallicRoughness,
+                                            &data.metallicMap, &data.roughnessMap, &data.opacityMap, &data.emissive,
+                                            &data.occlusion, &data.height, &data.shaderPack, &data.vertexShader,
+                                            &data.fragmentShader}) {
+                collectDependency(deps, projectRoot, *path);
+            }
+            if (data.props.usesProjectShader()) {
+                collectDependency(deps, projectRoot, data.props.shaderParameters.profilePath);
+                const auto& slotProfile = GetMaterialShaderProfile(data.props.shaderParameters.profileId);
+                for (const auto* stage : {&slotProfile.vert, &slotProfile.frag, &slotProfile.gbufferFrag,
+                                          &slotProfile.shadowDirVert, &slotProfile.shadowCubeVert}) {
+                    collectDependency(deps, projectRoot, stage->substr(0, stage->find('?')));
+                }
+            }
+        }
         for (const ScriptComponent& script : obj.scripts) collectDependency(deps, projectRoot, script.path);
     }
     for (const fs::path& dep : deps) {

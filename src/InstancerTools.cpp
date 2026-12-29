@@ -76,6 +76,7 @@ std::string MeshSignature(const std::vector<SceneObject>& objects, const std::ve
         if (!HasRendererComponent(o) || o.renderType == RenderType::None) continue;
         parts.push_back(std::to_string(static_cast<int>(o.renderType)) + "|" + o.meshPath + "|" +
                         std::to_string(o.meshSourceIndex));
+        for (int part : o.meshParts) parts.back() += "," + std::to_string(part);
     }
     std::sort(parts.begin(), parts.end());
     std::string signature;

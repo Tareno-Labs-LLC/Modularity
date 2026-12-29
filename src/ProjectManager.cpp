@@ -1558,6 +1558,9 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 file << "colliderStaticFriction=" << obj.collider.staticFriction << "\n";
                 file << "colliderDynamicFriction=" << obj.collider.dynamicFriction << "\n";
                 file << "colliderRestitution=" << obj.collider.restitution << "\n";
+                if (obj.collider.materialSlot >= 0) {
+                    file << "colliderMaterialSlot=" << obj.collider.materialSlot << "\n";
+                }
             }
             file << "hasPlayerController=" << (obj.hasPlayerController ? 1 : 0) << "\n";
             if (obj.hasPlayerController) {
@@ -2074,6 +2077,11 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
             file << "additionalMaterialCount=" << obj.additionalMaterialPaths.size() << "\n";
             for (size_t mi = 0; mi < obj.additionalMaterialPaths.size(); ++mi) {
                 file << "additionalMaterial" << mi << "=" << obj.additionalMaterialPaths[mi] << "\n";
+            }
+            for (size_t mi = 0; mi < obj.materialTags.size(); ++mi) {
+                if (!obj.materialTags[mi].empty()) {
+                    file << "materialTag" << mi << "=" << obj.materialTags[mi] << "\n";
+                }
             }
             file << "nextInspectorScriptId=" << obj.nextInspectorScriptId << "\n";
             file << "componentOrder=";
@@ -2794,6 +2802,15 @@ bool SceneSerializationInternal::WriteLegacySceneStream(std::ostream& file,
                 if (obj.renderType == RenderType::Model && obj.meshSourceIndex >= 0) {
                     file << "meshSourceIndex=" << obj.meshSourceIndex << "\n";
                 }
+                if (IsMultiMaterialModel(obj)) {
+                    file << "meshParts=";
+                    for (size_t mi = 0; mi < obj.meshParts.size(); ++mi) file << (mi ? "," : "") << obj.meshParts[mi];
+                    file << "\n";
+                }
+                for (size_t bi = 0; bi < obj.blendShapes.size(); ++bi) {
+                    file << "blendShape" << bi << "=" << obj.blendShapes[bi].weight << ":"
+                         << obj.blendShapes[bi].name << "\n";
+                }
             }
 
             file << "children=";
@@ -3259,6 +3276,7 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"colliderStaticFriction", +[](SceneObject& obj, const std::string& value) { obj.collider.staticFriction = std::stof(value); }},
         {"colliderDynamicFriction", +[](SceneObject& obj, const std::string& value) { obj.collider.dynamicFriction = std::stof(value); }},
         {"colliderRestitution", +[](SceneObject& obj, const std::string& value) { obj.collider.restitution = std::stof(value); }},
+        {"colliderMaterialSlot", +[](SceneObject& obj, const std::string& value) { obj.collider.materialSlot = std::stoi(value); }},
         {"hasPlayerController", +[](SceneObject& obj, const std::string& value) { obj.hasPlayerController = std::stoi(value) != 0; }},
         {"pcEnabled", +[](SceneObject& obj, const std::string& value) { obj.playerController.enabled = std::stoi(value) != 0; }},
         {"pcMoveSpeed", +[](SceneObject& obj, const std::string& value) { obj.playerController.moveSpeed = std::stof(value); }},
@@ -4323,14 +4341,7 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
                  ModelSceneData sceneData;
                  std::string err;
                  if (getModelLoader().loadModelScene(value, sceneData, err)) {
-                    int sourceIndex = obj.meshSourceIndex;
-                     if (sourceIndex < 0 || sourceIndex >= (int)sceneData.meshIndices.size()) {
-                         sourceIndex = 0;
-                     }
-                     if (!sceneData.meshIndices.empty() &&
-                         sourceIndex >= 0 && sourceIndex < (int)sceneData.meshIndices.size()) {
-                         obj.meshId = sceneData.meshIndices[sourceIndex];
-                     }
+                     obj.meshId = getModelLoader().resolveMeshId(value, sceneData, obj.meshSourceIndex, obj.meshParts);
                      ApplyModelRootTransform(obj, sceneData);
                  } else {
                      std::cerr << "Failed to load model from scene: " << err << std::endl;
@@ -4347,18 +4358,27 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
                  ModelSceneData sceneData;
                  std::string err;
                  if (getModelLoader().loadModelScene(obj.meshPath, sceneData, err)) {
-                     int sourceIndex = obj.meshSourceIndex;
-                     if (sourceIndex < 0 || sourceIndex >= (int)sceneData.meshIndices.size()) {
-                         sourceIndex = 0;
-                     }
-                     if (!sceneData.meshIndices.empty() &&
-                         sourceIndex >= 0 && sourceIndex < (int)sceneData.meshIndices.size()) {
-                         obj.meshId = sceneData.meshIndices[sourceIndex];
-                     }
+                     obj.meshId = getModelLoader().resolveMeshId(obj.meshPath, sceneData, obj.meshSourceIndex, obj.meshParts);
                      ApplyModelRootTransform(obj, sceneData);
                  } else {
                      std::cerr << "Failed to load model from scene: " << err << std::endl;
                  }
+             }
+         }},
+        {"meshParts", +[](SceneObject& obj, const std::string& value) {
+             obj.meshParts.clear();
+             std::stringstream ss(value);
+             std::string item;
+             while (std::getline(ss, item, ',')) {
+                 if (!item.empty()) obj.meshParts.push_back(std::stoi(item));
+             }
+             if (g_deferSceneAssetLoading || obj.meshPath.empty() || !obj.hasRenderer ||
+                 obj.renderType != RenderType::Model) {
+                 return;
+             }
+             std::string err;
+             if (const ModelSceneData* sceneData = getModelLoader().loadModelSceneCached(obj.meshPath, err)) {
+                 obj.meshId = getModelLoader().resolveMeshId(obj.meshPath, *sceneData, obj.meshSourceIndex, obj.meshParts);
              }
          }},
         {"children", +[](SceneObject& obj, const std::string& value) {
@@ -5167,6 +5187,21 @@ bool SceneSerializationInternal::LoadLegacySceneStream(std::istream& file,
                     int idx = std::stoi(key.substr(11));
                     if (idx >= 0 && idx < (int)currentObj->playerMovementAudio.footstepClips.size()) {
                         currentObj->playerMovementAudio.footstepClips[idx] = value;
+                    }
+                } else if (key.rfind("materialTag", 0) == 0) {
+                    const int slot = std::stoi(key.substr(11));
+                    if (slot >= 0 && slot < 256) {
+                        if (currentObj->materialTags.size() <= static_cast<size_t>(slot)) {
+                            currentObj->materialTags.resize(static_cast<size_t>(slot) + 1);
+                        }
+                        currentObj->materialTags[static_cast<size_t>(slot)] = value;
+                    }
+                } else if (key.rfind("blendShape", 0) == 0) {
+                    // blendShapeN=weight:name
+                    const size_t colon = value.find(':');
+                    if (colon != std::string::npos && colon + 1 < value.size()) {
+                        AssignBlendShapeWeight(currentObj->blendShapes, value.substr(colon + 1),
+                                               std::stof(value.substr(0, colon)));
                     }
                 } else if (key.rfind("additionalMaterial", 0) == 0) {
                     int idx = std::stoi(key.substr(18)); // length of "additionalMaterial"

@@ -275,6 +275,16 @@ public AudioSource speaker;
 - `OnCollisionEnter/Hold/Exit(Col other)` are the same events as `OnCollideEnter/Hold/Exit`. A class that declares both names for one event does not compile.
 - `Physics.Pose.Position` and `Physics.Pose.Rotation` read the rigidbody, or the transform when there is none. `Physics.GetContactNormal(out normal)` returns false without a contact. `Math.Dot(a, b)` works on `Vec2` and `Vec3`.
 
+- `other.SurfaceTag` in a collision hook is the tag of the material that was touched. A model can have a tag under each material slot (Concrete, Glass, ...); a slot without one, and any object with a single material, gives the object's `Tag`. `other.Tag` always stays the object's own tag, so checks such as `other.Tag == "Player"` keep working.
+```moducpp
+void OnCollideEnter(Col other) {
+    contacts.TryAdd(other.Id, other.SurfaceTag);           // LastTag follows when the contact slides
+    AudioClip clip = surfaces.GetOrDefault(other.SurfaceTag, stone).RandomNonEmpty();
+}
+string floor = obj.Physics.SurfaceTag(Vec3.Down, 1.5f);    // tag of the surface a ray hits, "" for none
+string tag = Physics.SurfaceTag(hitObjectId, hitPoint);    // for a hit you already have
+```
+
 ### Modu.Platform and adjust
 `Modu.Platform` describes the running device: `Id` (`Modu.AndroidXR` = 0, `Modu.PCVR` = 1), `Headset`, `Controller`, `InteractionProfile`, `HapticScale`, `SupportsHaptics`, `SupportsHapticFrequency` and `Revision`. `Id` only says where the game runs: a Quest streaming from a PC is `PCVR` with a Touch controller. The engine detects devices when the headset or controller binding changes, so reading these costs nothing extra.
 
@@ -740,6 +750,41 @@ ctx.SetAnimationLoop(loop)
 ctx.SetAnimationPlaySpeed(speed)
 ctx.SetAnimationPlayOnAwake(playOnAwake)
 ```
+
+### Blend Shapes
+Shape keys / morph targets imported with the model. Names are the ones listed under
+**Blend Shapes** in the Renderer component. Weights are percent: `0` is off, `100` is the full
+shape, and values outside that range exaggerate or invert it.
+```text
+obj.BlendShapes["Blink"] = 100;        // write; also += -= *= /=
+float open = face.BlendShapes["Talk"]; // read, on any SceneObj
+obj.BlendShapes.Count()
+obj.BlendShapes.Name(index)
+obj.BlendShapes.Get(name)
+obj.BlendShapes.Set(name, weight)      // false when the mesh has no such shape
+
+ctx.GetBlendShapeCount()
+ctx.GetBlendShapeName(index)
+ctx.GetBlendShapeWeight(name)
+ctx.SetBlendShapeWeight(name, weight)
+ctx.GetObjectBlendShapeCount(objectId)
+ctx.GetObjectBlendShapeName(objectId, index)
+ctx.GetObjectBlendShapeWeight(objectId, name)
+ctx.SetObjectBlendShapeWeight(objectId, name, weight)
+```
+A mesh with several materials is one object with a material slot each, and a shape moves all of it.
+Objects imported before material slots have one object per material; setting a shape on any of them
+moves them all, and Tools > Merge Material Objects turns them into one. Setting a weight does not
+mark the project dirty.
+
+### Surface Tags
+The tag under each material slot of a model (see **Material Slots** in the Renderer component).
+```text
+ctx.GetSurfaceTag(objectId, worldPoint)            // tag of the material at that point
+ctx.GetContactTag(otherObjectId)                   // of the object this one is touching
+ctx.GetObjectContactTag(objectId, otherObjectId)   // of otherObjectId, where objectId touches it
+```
+All three fall back to the object's tag.
 
 ### Settings, Files, HTTP, Console
 ```text

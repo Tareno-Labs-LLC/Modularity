@@ -2,6 +2,7 @@
 #include "PhysicsSystem.h"
 #ifdef MODULARITY_ENABLE_PHYSX
 #include "PxPhysicsAPI.h"
+#include "MaterialSlots.h"
 #include "ModelLoader.h"
 #include "Rendering.h"
 #include "PhysicsContactNormal.h"
@@ -33,27 +34,31 @@ public:
             }
             if (pairs[i].events.isSet(PxPairFlag::eNOTIFY_TOUCH_FOUND) ||
                 pairs[i].events.isSet(PxPairFlag::eNOTIFY_TOUCH_PERSISTS)) {
-                recordNormal(pairHeader, pairs[i], a, b);
+                recordContact(pairs[i], a, b);
             }
         }
     }
 
-    void recordNormal(const PxContactPairHeader& /*pairHeader*/, const PxContactPair& pair,
-                      int idA, int idB) {
+    void recordContact(const PxContactPair& pair, int idA, int idB) {
         constexpr PxU32 kMaxPoints = 16;
         PxContactPairPoint points[kMaxPoints];
         const PxU32 count = pair.extractContacts(points, kMaxPoints);
         if (count == 0) return;
         PxVec3 sum(0.0f);
-        for (PxU32 i = 0; i < count; ++i) sum += points[i].normal;
+        PxVec3 position(0.0f);
+        for (PxU32 i = 0; i < count; ++i) {
+            sum += points[i].normal;
+            position += points[i].position;
+        }
+        position *= 1.0f / static_cast<float>(count);
         glm::vec3 normal(sum.x, sum.y, sum.z);
         const float lengthSq = glm::dot(normal, normal);
         if (lengthSq < 0.000001f) return;
         normal /= std::sqrt(lengthSq);
 
         // PhysX normals point from the second callback shape toward the first.
-        mOwner.noteContactNormal(idA, idB,
-            PhysicsContacts::LowToHighNormal(idA, idB, -normal));
+        mOwner.noteContact(idA, idB, PhysicsContacts::LowToHighNormal(idA, idB, -normal),
+                           glm::vec3(position.x, position.y, position.z));
     }
 
     void onTrigger(PxTriggerPair* pairs, PxU32 count) override {
@@ -360,12 +365,7 @@ bool PhysicsSystem::gatherMeshData(const SceneObject& obj, std::vector<PxVec3>& 
         indices.clear();
         return BuildTriangleMeshFromVertexStream(*sourceVertices, vertices, indices);
     };
-    const OBJLoader::LoadedMesh* meshInfo = nullptr;
-    if (obj.hasRenderer && obj.renderType == RenderType::OBJMesh && obj.meshId >= 0) {
-        meshInfo = g_objLoader.getMeshInfo(obj.meshId);
-    } else if (obj.hasRenderer && obj.renderType == RenderType::Model && obj.meshId >= 0) {
-        meshInfo = getModelLoader().getMeshInfo(obj.meshId);
-    }
+    const OBJLoader::LoadedMesh* meshInfo = ColliderMeshInfo(obj);
     if (!meshInfo) return buildFromPrimitiveStream();
     if (!meshInfo->positions.empty() && meshInfo->triangleIndices.size() >= 3) {
         vertices.reserve(meshInfo->positions.size());
@@ -533,12 +533,7 @@ bool PhysicsSystem::attachColliderShape(PxRigidActor* actor, const SceneObject& 
         }
         minDim = radius * 2.0f;
     } else {
-        const OBJLoader::LoadedMesh* meshInfo = nullptr;
-        if (obj.hasRenderer && obj.renderType == RenderType::OBJMesh && obj.meshId >= 0) {
-            meshInfo = g_objLoader.getMeshInfo(obj.meshId);
-        } else if (obj.hasRenderer && obj.renderType == RenderType::Model && obj.meshId >= 0) {
-            meshInfo = getModelLoader().getMeshInfo(obj.meshId);
-        }
+        const OBJLoader::LoadedMesh* meshInfo = ColliderMeshInfo(obj);
         const bool hasIndexed = meshInfo && !meshInfo->positions.empty() && meshInfo->triangleIndices.size() >= 3;
         const bool hasTriVerts = meshInfo && !meshInfo->triangleVertices.empty();
         if (meshInfo && !hasIndexed && !hasTriVerts) return false;
@@ -1166,19 +1161,27 @@ void PhysicsSystem::simulate(float deltaTime, std::vector<SceneObject>& objects)
     }
 }
 
-void PhysicsSystem::queueCollisionEvent(int objectAId, int objectBId, PhysicsCollisionPhase phase) {
+void PhysicsSystem::queueCollisionEvent(int objectAId, int objectBId, PhysicsCollisionPhase phase,
+                                        const glm::vec3* point) {
     if (objectAId < 0 || objectBId < 0 || objectAId == objectBId) return;
     const uint64_t key = CollisionPairKey(objectAId, objectBId);
     std::lock_guard<std::mutex> lock(mCollisionEventMutex);
+    PhysicsCollisionEvent event{objectAId, objectBId, phase};
+    if (point) {
+        event.hasPoint = true;
+        event.point = *point;
+    }
     if (phase == PhysicsCollisionPhase::Enter) {
         if (++mActiveCollisionPairs[key].manifolds != 1) return;
     } else if (phase == PhysicsCollisionPhase::Exit) {
         auto it = mActiveCollisionPairs.find(key);
         if (it == mActiveCollisionPairs.end()) return;
         if (--it->second.manifolds > 0) return;
+        event.hasPoint = it->second.hasPoint;
+        event.point = it->second.point;
         mActiveCollisionPairs.erase(it);
     }
-    mPendingCollisionEvents.push_back({objectAId, objectBId, phase});
+    mPendingCollisionEvents.push_back(event);
 }
 
 void PhysicsSystem::endCollisionPairsForObject(int objectId) {
@@ -1236,13 +1239,24 @@ bool PhysicsSystem::setObjectsCollisionIgnored(int objectAId, int objectBId, boo
     return true;
 }
 
-void PhysicsSystem::noteContactNormal(int objectAId, int objectBId,
-                                      const glm::vec3& lowToHighNormal) {
+void PhysicsSystem::noteContact(int objectAId, int objectBId, const glm::vec3& lowToHighNormal,
+                                const glm::vec3& point) {
     if (objectAId < 0 || objectBId < 0 || objectAId == objectBId) return;
     std::lock_guard<std::mutex> lock(mCollisionEventMutex);
     auto it = mActiveCollisionPairs.find(CollisionPairKey(objectAId, objectBId));
     if (it == mActiveCollisionPairs.end()) return;
     it->second.normal = lowToHighNormal;
+    it->second.point = point;
+    it->second.hasPoint = true;
+}
+
+bool PhysicsSystem::getContactPoint(int objectAId, int objectBId, glm::vec3& outPoint) const {
+    if (objectAId < 0 || objectBId < 0 || objectAId == objectBId) return false;
+    std::lock_guard<std::mutex> lock(mCollisionEventMutex);
+    const auto it = mActiveCollisionPairs.find(CollisionPairKey(objectAId, objectBId));
+    if (it == mActiveCollisionPairs.end() || !it->second.hasPoint) return false;
+    outPoint = it->second.point;
+    return true;
 }
 
 bool PhysicsSystem::getContactNormal(int objectId, glm::vec3& outNormal) const {

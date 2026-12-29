@@ -15,6 +15,7 @@
 #include <EGL/egl.h>
 #endif
 #include "ModelLoader.h"
+#include "MaterialSlots.h"
 #include "UnityAssetImport.h"
 #include "../include/Platform/AssetSource.h"
 #include "HardwareProfile.h"
@@ -617,9 +618,11 @@ bool TryGetObjectLocalBounds(const SceneObject& obj, glm::vec3& outCenter, glm::
             if (obj.meshId >= 0) {
                 if (const auto* meshInfo = getModelLoader().getMeshInfo(obj.meshId)) {
                     if (IsFiniteVec3(meshInfo->boundsMin) && IsFiniteVec3(meshInfo->boundsMax)) {
-                        outCenter = (meshInfo->boundsMin + meshInfo->boundsMax) * 0.5f;
-                        outExtents = glm::max((meshInfo->boundsMax - meshInfo->boundsMin) * 0.5f,
-                                              glm::vec3(0.001f));
+                        glm::vec3 lo = meshInfo->boundsMin;
+                        glm::vec3 hi = meshInfo->boundsMax;
+                        meshInfo->expandBoundsForBlendShapes(obj.blendShapes, lo, hi);
+                        outCenter = (lo + hi) * 0.5f;
+                        outExtents = glm::max((hi - lo) * 0.5f, glm::vec3(0.001f));
                         return true;
                     }
                 }
@@ -975,7 +978,7 @@ uint64_t HashStaticMergeMaterialKey(const SceneObject& obj, uint64_t seed) {
 }
 
 bool IsStaticMergeCandidate(const SceneObject& obj) {
-    if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) return false;
+    if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) return false;
     if (obj.hasUI || obj.hasLight || obj.hasCamera || obj.hasPostFX) return false;
     if (obj.hasRigidbody || obj.hasRigidbody2D || obj.hasPlayerController) return false;
     if (obj.hasVideoPlayer) return false;
@@ -988,6 +991,8 @@ bool IsStaticMergeCandidate(const SceneObject& obj) {
     // Merging bakes world-space vertices (8-float stream only), which drops the vertex
     // streams and per-tree pivot the project shader wind needs.
     if (ResolveProjectModel(obj) != ProjectModel::None) return false;
+    // Merged batches copy the undeformed mesh.
+    if (!obj.blendShapes.empty()) return false;
 
     switch (obj.renderType) {
         case RenderType::Cube:
@@ -1506,6 +1511,57 @@ Mesh::Mesh(const float* vertexData, size_t dataSizeBytes, bool dynamicUsage,
     glBindVertexArray(0);
 }
 
+Mesh::Mesh(const Mesh& source, const float* vertexData)
+    : Mesh(vertexData, static_cast<size_t>(source.vertexCount) * 8 * sizeof(float), true, nullptr, 0) {
+    const auto copyBuffer = [](unsigned int from, size_t bytes) {
+        unsigned int copy = 0;
+        glGenBuffers(1, &copy);
+        glBindBuffer(GL_COPY_READ_BUFFER, from);
+        glBindBuffer(GL_ARRAY_BUFFER, copy);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STATIC_DRAW);
+        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_ARRAY_BUFFER, 0, 0, static_cast<GLsizeiptr>(bytes));
+        glBindBuffer(GL_COPY_READ_BUFFER, 0);
+        return copy;
+    };
+    const size_t n = static_cast<size_t>(vertexCount);
+
+    glBindVertexArray(VAO);
+    if (source.boneVBO) {
+        // Same layout as the bone stream above.
+        const size_t stride = sizeof(int) * 4 + sizeof(float) * 4;
+        boneVBO = copyBuffer(source.boneVBO, n * stride);
+        hasBones = true;
+        glVertexAttribIPointer(3, 4, GL_INT, static_cast<GLsizei>(stride), (void*)0);
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), (void*)(sizeof(int) * 4));
+        glEnableVertexAttribArray(4);
+    }
+    if (source.extraVBO) {
+        // Same planar layout as setExtraAttributes: [color4 * N][uv1 * N][uv2 * N].
+        extraHasColor = source.extraHasColor;
+        extraHasUV1 = source.extraHasUV1;
+        extraUV2Components = source.extraUV2Components;
+        const size_t floats = n * ((extraHasColor ? 4u : 0u) + (extraHasUV1 ? 2u : 0u) +
+                                   static_cast<size_t>(extraUV2Components));
+        extraVBO = copyBuffer(source.extraVBO, floats * sizeof(float));
+        size_t offsetBytes = 0;
+        const auto bindStream = [&](unsigned int attrib, int components) {
+            glVertexAttribPointer(attrib, components, GL_FLOAT, GL_FALSE, 0, reinterpret_cast<void*>(offsetBytes));
+            glEnableVertexAttribArray(attrib);
+            offsetBytes += n * static_cast<size_t>(components) * sizeof(float);
+        };
+        if (extraHasColor) bindStream(kAttribColor, 4);
+        if (extraHasUV1) bindStream(kAttribUV1, 2);
+        if (extraUV2Components > 0) bindStream(kAttribUV2, extraUV2Components);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+}
+
+void Mesh::markContentChanged() {
+    serial = gNextMeshSerial.fetch_add(1, std::memory_order_relaxed);
+}
+
 Mesh::~Mesh() {
     glDeleteVertexArrays(1, &VAO);
     glDeleteBuffers(1, &VBO);
@@ -1629,17 +1685,19 @@ void Mesh::updateVertices(const float* vertexData, size_t dataSizeBytes) {
     vertexCount = dataSizeBytes / (strideFloats * sizeof(float));
 }
 
-static void applyCpuSkinning(OBJLoader::LoadedMesh& meshInfo, const std::vector<glm::mat4>& bones, int maxBones) {
-    if (!meshInfo.mesh || !meshInfo.isSkinned) return;
-    if (meshInfo.baseVertices.empty() || meshInfo.boneIds.empty() || meshInfo.boneWeights.empty()) return;
-    if (!meshInfo.mesh->isDynamic()) return;
+// Skins `sourceVertices` (the mesh's own rest vertices, or a blend shape deformed copy) into `target`.
+static void applyCpuSkinning(const OBJLoader::LoadedMesh& meshInfo, const std::vector<float>& sourceVertices,
+                             Mesh& target, const std::vector<glm::mat4>& bones, int maxBones) {
+    if (!meshInfo.isSkinned) return;
+    if (sourceVertices.empty() || meshInfo.boneIds.empty() || meshInfo.boneWeights.empty()) return;
+    if (!target.isDynamic()) return;
 
-    size_t vertexCount = meshInfo.baseVertices.size() / 8;
+    size_t vertexCount = sourceVertices.size() / 8;
     if (vertexCount == 0 || meshInfo.boneIds.size() != vertexCount || meshInfo.boneWeights.size() != vertexCount) {
         return;
     }
 
-    std::vector<float> skinned = meshInfo.baseVertices;
+    std::vector<float> skinned = sourceVertices;
     int boneLimit = std::min<int>(static_cast<int>(bones.size()), maxBones);
     for (size_t i = 0; i < vertexCount; ++i) {
         glm::vec3 basePos(skinned[i * 8 + 0], skinned[i * 8 + 1], skinned[i * 8 + 2]);
@@ -1668,7 +1726,121 @@ static void applyCpuSkinning(OBJLoader::LoadedMesh& meshInfo, const std::vector<
         skinned[i * 8 + 5] = skinnedNorm.z;
     }
 
-    meshInfo.mesh->updateVertices(skinned.data(), skinned.size() * sizeof(float));
+    target.updateVertices(skinned.data(), skinned.size() * sizeof(float));
+}
+
+void OBJLoader::LoadedMesh::expandBoundsForBlendShapes(const std::vector<BlendShapeWeight>& weights,
+                                                       glm::vec3& lo, glm::vec3& hi) const {
+    if (weights.empty()) return;
+    for (const BlendShape& shape : blendShapes) {
+        if (shape.deltas.empty()) continue;
+        const float w = FindBlendShapeWeight(weights, shape.name) * 0.01f;
+        if (w == 0.0f) continue;
+        const glm::vec3 a = shape.deltaMin * w;
+        const glm::vec3 b = shape.deltaMax * w;
+        lo += glm::min(glm::min(a, b), glm::vec3(0.0f));
+        hi += glm::max(glm::max(a, b), glm::vec3(0.0f));
+    }
+}
+
+// Rest vertices plus the weighted shapes. False when none of the weights moves this mesh.
+static bool buildBlendShapeVertices(const OBJLoader::LoadedMesh& meshInfo,
+                                    const std::vector<BlendShapeWeight>& weights, std::vector<float>& out) {
+    const size_t vertexCount = meshInfo.baseVertices.size() / 8;
+    if (vertexCount == 0 || meshInfo.triangleIndices.size() != vertexCount) return false;
+
+    std::vector<glm::vec3> offsets; // position, normal per entry of `positions`
+    for (const auto& shape : meshInfo.blendShapes) {
+        const float w = FindBlendShapeWeight(weights, shape.name) * 0.01f;
+        if (w == 0.0f || shape.deltas.empty()) continue;
+        if (offsets.empty()) offsets.assign(meshInfo.positions.size() * 2, glm::vec3(0.0f));
+        for (const auto& delta : shape.deltas) {
+            offsets[delta.vertex * 2u] += delta.position * w;
+            offsets[delta.vertex * 2u + 1u] += delta.normal * w;
+        }
+    }
+    if (offsets.empty()) return false;
+
+    out = meshInfo.baseVertices;
+    for (size_t i = 0; i < vertexCount; ++i) {
+        const size_t source = static_cast<size_t>(meshInfo.triangleIndices[i]) * 2u;
+        const glm::vec3& position = offsets[source];
+        const glm::vec3& normal = offsets[source + 1u];
+        float* v = out.data() + i * 8;
+        v[0] += position.x;
+        v[1] += position.y;
+        v[2] += position.z;
+        const glm::vec3 n(v[3] + normal.x, v[4] + normal.y, v[5] + normal.z);
+        const float length = glm::length(n);
+        if (length > 1e-6f) {
+            v[3] = n.x / length;
+            v[4] = n.y / length;
+            v[5] = n.z / length;
+        }
+    }
+    return true;
+}
+
+Mesh* Renderer::modelMeshFor(const SceneObject& obj) {
+    if (obj.meshId < 0) return nullptr;
+    Mesh* shared = getModelLoader().getMesh(obj.meshId);
+    if (!shared || obj.blendShapes.empty()) return shared;
+    const OBJLoader::LoadedMesh* meshInfo = getModelLoader().getMeshInfo(obj.meshId);
+    if (!meshInfo || meshInfo->blendShapes.empty()) return shared;
+
+    BlendShapeMesh& entry = blendShapeMeshes[obj.id];
+    entry.lastUsedFrame = frameSerial;
+    if (entry.sourceSerial != shared->getSerial() || entry.weights != obj.blendShapes) {
+        const bool sameSource = entry.mesh && entry.sourceSerial == shared->getSerial();
+        entry.sourceSerial = shared->getSerial();
+        entry.weights = obj.blendShapes;
+        entry.cpuSkinned = false;
+        if (!buildBlendShapeVertices(*meshInfo, obj.blendShapes, entry.vertices)) {
+            // Shapes that leave this part alone (a body part when only the face moves).
+            if (entry.mesh) retiredBlendShapeMeshes.push_back(std::move(entry.mesh));
+            entry.vertices.clear();
+        } else if (sameSource) {
+            entry.mesh->updateVertices(entry.vertices.data(), entry.vertices.size() * sizeof(float));
+            entry.mesh->markContentChanged();
+        } else {
+            if (entry.mesh) retiredBlendShapeMeshes.push_back(std::move(entry.mesh));
+            entry.mesh = std::make_unique<Mesh>(*shared, entry.vertices.data());
+        }
+    }
+    if (!entry.mesh) return shared;
+    if (entry.cpuSkinned) {
+        // The shader (or applyModelCpuSkinning, just before the draw) skins from the rest pose.
+        entry.mesh->updateVertices(entry.vertices.data(), entry.vertices.size() * sizeof(float));
+        entry.cpuSkinned = false;
+    }
+    return entry.mesh.get();
+}
+
+void Renderer::applyModelCpuSkinning(const SceneObject& obj) {
+    const OBJLoader::LoadedMesh* meshInfo = getModelLoader().getMeshInfo(obj.meshId);
+    if (!meshInfo || !meshInfo->mesh) return;
+    if (!obj.blendShapes.empty()) {
+        Mesh* mesh = modelMeshFor(obj);
+        auto it = blendShapeMeshes.find(obj.id);
+        if (mesh && it != blendShapeMeshes.end() && it->second.mesh.get() == mesh) {
+            applyCpuSkinning(*meshInfo, it->second.vertices, *mesh,
+                             obj.skeletal.finalMatrices, obj.skeletal.maxBones);
+            it->second.cpuSkinned = true;
+            return;
+        }
+    }
+    applyCpuSkinning(*meshInfo, meshInfo->baseVertices, *meshInfo->mesh,
+                     obj.skeletal.finalMatrices, obj.skeletal.maxBones);
+}
+
+void Renderer::collectBlendShapeMeshes() {
+    retiredBlendShapeMeshes.clear();
+    // Long enough that a face returning to rest and moving again keeps its buffers.
+    constexpr uint64_t kKeepFrames = 300;
+    for (auto it = blendShapeMeshes.begin(); it != blendShapeMeshes.end();) {
+        if (it->second.lastUsedFrame + kKeepFrames < frameSerial) it = blendShapeMeshes.erase(it);
+        else ++it;
+    }
 }
 
 // OBJLoader implementation
@@ -1927,18 +2099,18 @@ struct Renderer::InstancerState {
     bool warnedUnsupported = false;
 
     const std::vector<SceneObject>* streamed = nullptr;   // World::Streamer tiles that carry vegetation instancers
-    bool anyInstancer(const std::vector<SceneObject>& objects) const;
-    Cache* ensureCache(Renderer& renderer, const std::vector<SceneObject>& objects,
+    bool anyInstancer(const RenderableList& objects) const;
+    Cache* ensureCache(Renderer& renderer, const RenderableList& objects,
                        const SceneObject& object);
     // Fills `batches`/`pool` with this view's visible instances. `shadow` switches to the
     // shadow rules (castShadows, shadowDistance, optional range sphere). Returns the batch
     // count; `signature` (optional) receives a hash of everything the batches would draw.
-    size_t gather(Renderer& renderer, const std::vector<SceneObject>& objects,
+    size_t gather(Renderer& renderer, const RenderableList& objects,
                   const glm::vec3& cameraPosition, const std::array<glm::vec4, 6>& planes,
                   uint32_t cullingMask, const ShadowQuery* shadow,
                   std::vector<glm::mat4>& pool, std::vector<Batch>& batches, uint64_t* signature);
     // Appends one leader SceneRenderItem per view batch, in front of the transparent items.
-    size_t appendItems(Renderer& renderer, const std::vector<SceneObject>& objects,
+    size_t appendItems(Renderer& renderer, const RenderableList& objects,
                        const glm::mat4& view, const glm::vec3& cameraPosition,
                        std::vector<SceneRenderItem>& items);
 };
@@ -2143,7 +2315,7 @@ struct Renderer::InstanceState {
 namespace {
 
 bool InstancerPartUsable(const SceneObject& obj) {
-    if (!HasRendererComponent(obj)) return false;
+    if (!DrawsOwnMesh(obj)) return false;
     switch (obj.renderType) {
         case RenderType::None:
         case RenderType::Mirror:
@@ -2162,7 +2334,7 @@ float TransformAxisScale(const glm::mat4& m, int axis) {
 
 } // namespace
 
-bool Renderer::InstancerState::anyInstancer(const std::vector<SceneObject>& objects) const {
+bool Renderer::InstancerState::anyInstancer(const RenderableList& objects) const {
     for (const SceneObject& obj : objects) {
         if (obj.hasInstancer) return true;
     }
@@ -2170,7 +2342,7 @@ bool Renderer::InstancerState::anyInstancer(const std::vector<SceneObject>& obje
 }
 
 Renderer::InstancerState::Cache* Renderer::InstancerState::ensureCache(
-        Renderer& renderer, const std::vector<SceneObject>& objects, const SceneObject& object) {
+        Renderer& renderer, const RenderableList& objects, const SceneObject& object) {
     const InstancerComponent& comp = object.instancer;
     Cache& c = caches[object.id];
     c.lastUse = epoch;
@@ -2186,7 +2358,7 @@ Renderer::InstancerState::Cache* Renderer::InstancerState::ensureCache(
             if (part.objectIndex >= objects.size()) return false;
             const SceneObject& o = objects[part.objectIndex];
             if (o.id != part.objectId || o.meshId != part.meshId || o.renderType != part.renderType ||
-                !o.enabled || o.position != part.pos || o.rotation != part.rot || o.scale != part.scale) {
+                (!o.enabled && RenderOwnerId(o) != t.rootId) || o.position != part.pos || o.rotation != part.rot || o.scale != part.scale) {
                 return false;
             }
         }
@@ -2194,7 +2366,7 @@ Renderer::InstancerState::Cache* Renderer::InstancerState::ensureCache(
             if (watched.first >= objects.size()) return false;
             const SceneObject& o = objects[watched.first];
             if (o.id != watched.second) return false;
-            if (o.enabled && InstancerPartUsable(o) && OptimizationState::meshFor(renderer, o)) return false;
+            if (o.enabled && InstancerPartUsable(o) && OptimizationState::meshFor(renderer, o, false)) return false;
         }
         return true;
     };
@@ -2236,12 +2408,18 @@ Renderer::InstancerState::Cache* Renderer::InstancerState::ensureCache(
                 visited[index] = 1;
                 const SceneObject& o = objects[index];
                 if (o.hasInstancer) continue;   // never draw an instancer through a template
-                if (index != rootIt->second && !o.enabled) {
+                if (RenderOwnerId(o) != rootId && !o.enabled) {
                     // A part switched off inside the template (the root itself is normally the disabled one).
                     t.watch.emplace_back(index, o.id);
                     continue;
                 }
-                if (!InstancerPartUsable(o) || !OptimizationState::meshFor(renderer, o)) {
+                if (IsMultiMaterialModel(o)) {
+                    for (int slot = 0; slot < static_cast<int>(o.meshParts.size()); ++slot) {
+                        const auto slotIt = idToIndex.find(SlotObjectId(o.id, slot));
+                        if (slotIt != idToIndex.end() && !visited[slotIt->second]) stack.push_back(slotIt->second);
+                    }
+                }
+                if (!InstancerPartUsable(o) || !OptimizationState::meshFor(renderer, o, false)) {
                     if (InstancerPartUsable(o)) t.watch.emplace_back(index, o.id);
                 } else {
                     Part part;
@@ -2346,7 +2524,7 @@ Renderer::InstancerState::Cache* Renderer::InstancerState::ensureCache(
     return &c;
 }
 
-size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<SceneObject>& objects,
+size_t Renderer::InstancerState::gather(Renderer& renderer, const RenderableList& objects,
                                         const glm::vec3& cameraPosition,
                                         const std::array<glm::vec4, 6>& planes, uint32_t cullingMask,
                                         const ShadowQuery* shadow, std::vector<glm::mat4>& pool,
@@ -2435,7 +2613,7 @@ size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<Sc
                 const Template& t = cache->protos[p].lod[lod];
                 for (const Part& part : t.parts) {
                     const SceneObject& partObject = objects[part.objectIndex];
-                    Mesh* mesh = OptimizationState::meshFor(renderer, partObject);
+                    Mesh* mesh = OptimizationState::meshFor(renderer, partObject, false); // rest shape
                     if (!mesh || mesh->isDynamic() || mesh->usesBones() ||
                         partObject.runtimeHasAlbedoTextureOverride) {
                         continue;
@@ -2511,7 +2689,7 @@ size_t Renderer::InstancerState::gather(Renderer& renderer, const std::vector<Sc
     return batches.size();
 }
 
-size_t Renderer::InstancerState::appendItems(Renderer& renderer, const std::vector<SceneObject>& objects,
+size_t Renderer::InstancerState::appendItems(Renderer& renderer, const RenderableList& objects,
                                              const glm::mat4& view, const glm::vec3& cameraPosition,
                                              std::vector<SceneRenderItem>& items) {
     size_t appended = 0;
@@ -2753,10 +2931,13 @@ void Renderer::releaseProjectResources() {
         instanceState->failedTextures.clear();
     }
     instancerState.reset();
+    materialSlotState.reset();
     streamedTerrain = nullptr;
     staticMergeBatches.clear();
     staticMergeSourceIds.clear();
     staticMergeSceneSignature = 0;
+    blendShapeMeshes.clear();
+    retiredBlendShapeMeshes.clear();
     shadowCasterScratch.clear();
     shadowCasterOptScratch.clear();
     selectionOutlineCurrentDrawScratch.clear();
@@ -2996,7 +3177,7 @@ void Renderer::queueVisibleTextures(TexturePrefetchView& view) {
     };
     const FrustumPlanes frustum = BuildFrustumPlanes(view.viewProjection);
     for (const SceneObject& obj : *view.sceneObjects) {
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
         const bool wantPbr = obj.material.pbrEnabled || ResolveProjectModel(obj) != ProjectModel::None;
         if (obj.albedoTexturePath.empty() && obj.normalMapPath.empty() && !wantPbr) continue;
         glm::vec3 center;
@@ -3516,7 +3697,7 @@ void Renderer::purgePreviewTargetsIfNeeded(int keepSlot) {
     }
 }
 
-void Renderer::rebuildStaticMergeBatches(const std::vector<SceneObject>& sceneObjects) {
+void Renderer::rebuildStaticMergeBatches(const RenderableList& sceneObjects) {
     if (lastStaticMergeCheckFrameSerial == frameSerial) {
         return;
     }
@@ -5964,7 +6145,7 @@ void Renderer::renderObject(const SceneObject& obj) {
             break;
         case RenderType::Model:
             if (obj.meshId >= 0) {
-                Mesh* modelMesh = getModelLoader().getMesh(obj.meshId);
+                Mesh* modelMesh = modelMeshFor(obj);
                 if (modelMesh) {
                     modelMesh->draw();
                 }
@@ -6182,7 +6363,7 @@ float MillisecondsSince(std::chrono::steady_clock::time_point start) {
 
 } // namespace
 
-Mesh* Renderer::OptimizationState::meshFor(Renderer& renderer, const SceneObject& obj) {
+Mesh* Renderer::OptimizationState::meshFor(Renderer& renderer, const SceneObject& obj, bool applyBlendShapes) {
     switch (obj.renderType) {
         case RenderType::Cube: return renderer.cubeMesh;
         case RenderType::Sphere: return renderer.sphereMesh;
@@ -6194,14 +6375,15 @@ Mesh* Renderer::OptimizationState::meshFor(Renderer& renderer, const SceneObject
         case RenderType::OBJMesh:
             return obj.meshId != -1 ? g_objLoader.getMesh(obj.meshId) : nullptr;
         case RenderType::Model:
-            return obj.meshId != -1 ? getModelLoader().getMesh(obj.meshId) : nullptr;
+            if (obj.meshId == -1) return nullptr;
+            return applyBlendShapes ? renderer.modelMeshFor(obj) : getModelLoader().getMesh(obj.meshId);
         case RenderType::None:
             break;
     }
     return nullptr;
 }
 
-void Renderer::OptimizationState::refreshTransforms(const std::vector<SceneObject>& sceneObjects,
+void Renderer::OptimizationState::refreshTransforms(const RenderableList& sceneObjects,
                                                     const Camera& camera, bool forceRecompute) {
     if (cache.size() != sceneObjects.size()) {
         cache.resize(sceneObjects.size());
@@ -6209,7 +6391,7 @@ void Renderer::OptimizationState::refreshTransforms(const std::vector<SceneObjec
     }
     for (size_t i = 0; i < sceneObjects.size(); ++i) {
         const SceneObject& obj = sceneObjects[i];
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) {
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) {
             continue;
         }
         RenderOpt::CachedRenderable& entry = cache[i];
@@ -6273,11 +6455,11 @@ void Renderer::OptimizationState::refreshTransforms(const std::vector<SceneObjec
     }
 }
 
-void Renderer::OptimizationState::refreshMaterials(const std::vector<SceneObject>& sceneObjects,
+void Renderer::OptimizationState::refreshMaterials(const RenderableList& sceneObjects,
                                                    uint64_t frameSerial, bool forceRecompute) {
     for (size_t i = 0; i < sceneObjects.size() && i < cache.size(); ++i) {
         const SceneObject& obj = sceneObjects[i];
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) {
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) {
             continue;
         }
         RenderOpt::CachedRenderable& entry = cache[i];
@@ -6383,7 +6565,7 @@ bool Renderer::OptimizationState::shadowNeedsAlphaSampling(Renderer& renderer, u
 }
 
 void Renderer::OptimizationState::refreshStaticMerge(Renderer& renderer,
-                                                     const std::vector<SceneObject>& sceneObjects,
+                                                     const RenderableList& sceneObjects,
                                                      bool useCachedSignature) {
     if (!useCachedSignature) {
         renderer.rebuildStaticMergeBatches(sceneObjects);
@@ -6457,7 +6639,7 @@ bool Renderer::OptimizationState::isMultiDrawEligible(Renderer& renderer, const 
 }
 
 void Renderer::OptimizationState::updateMultiDrawMembership(Renderer& renderer, const Pass& pass,
-                                                            const std::vector<SceneObject>& sceneObjects) {
+                                                            const RenderableList& sceneObjects) {
     MultiDrawState& md = multiDraw;
     const uint32_t objectCount = static_cast<uint32_t>(sceneObjects.size());
     if (md.membershipFrame == renderer.frameSerial && md.objectSlot.size() == objectCount &&
@@ -6470,7 +6652,7 @@ void Renderer::OptimizationState::updateMultiDrawMembership(Renderer& renderer, 
     uint64_t signature = 1469598103934665603ull;
     for (uint32_t i = 0; i < objectCount && i < cache.size(); ++i) {
         const SceneObject& obj = sceneObjects[i];
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
         if (cache[i].objectId != obj.id) continue;
         Mesh* mesh = meshFor(renderer, obj);
         if (!isMultiDrawEligible(renderer, pass, i, obj, mesh)) continue;
@@ -6550,7 +6732,7 @@ void Renderer::OptimizationState::updateMultiDrawMembership(Renderer& renderer, 
 }
 
 bool Renderer::OptimizationState::prepareShadowBatch(Renderer& renderer, Pass& pass,
-                                                     const std::vector<SceneObject>& sceneObjects) {
+                                                     const RenderableList& sceneObjects) {
     OptimizationState& state = *renderer.optState;
     if (!pass.plan.multiDraw || state.multiDrawFailed) {
         return false;
@@ -6627,7 +6809,7 @@ bool Renderer::OptimizationState::prepareShadowBatch(Renderer& renderer, Pass& p
 }
 
 Renderer::OptimizationState::Pass* Renderer::OptimizationState::beginPass(
-    Renderer& renderer, const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+    Renderer& renderer, const Camera& camera, const RenderableList& sceneObjects,
     const glm::mat4& view, const glm::mat4& proj, const std::array<glm::vec4, 6>& planes,
     int width, int height, float farPlane, bool drawMirrorObjects) {
     const RenderOptimizationSettings& settings = renderer.optimizationSettings;
@@ -6657,7 +6839,7 @@ Renderer::OptimizationState::Pass* Renderer::OptimizationState::beginPass(
     int candidateCount = 0;
     if (settings.strategy == RenderOptimizationStrategy::Automatic) {
         for (const SceneObject& obj : sceneObjects) {
-            if (IsObjectEnabledInHierarchy(obj) && HasRendererComponent(obj)) ++candidateCount;
+            if (IsObjectEnabledInHierarchy(obj) && DrawsOwnMesh(obj)) ++candidateCount;
         }
     }
     const PassPlan plan = state.resolvePlan(settings, state.support, candidateCount,
@@ -6698,7 +6880,7 @@ Renderer::OptimizationState::Pass* Renderer::OptimizationState::beginPass(
 }
 
 void Renderer::OptimizationState::collectShadowCasters(Renderer& renderer, Pass& pass,
-                                                       const std::vector<SceneObject>& sceneObjects) {
+                                                       const RenderableList& sceneObjects) {
     if (pass.shadowCastersBuilt) {
         return;
     }
@@ -6707,7 +6889,7 @@ void Renderer::OptimizationState::collectShadowCasters(Renderer& renderer, Pass&
     // The shadow loops' own filters, applied once per pass instead of per light and face.
     for (uint32_t i = 0; i < sceneObjects.size(); ++i) {
         const SceneObject& obj = sceneObjects[i];
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
         if (obj.renderType == RenderType::Mirror || obj.renderType == RenderType::Sprite) continue;
         if (IsUiCanvas3DObject(obj)) continue;
         if (obj.hasSkeletalAnimation && obj.skeletal.enabled) continue;
@@ -6718,7 +6900,7 @@ void Renderer::OptimizationState::collectShadowCasters(Renderer& renderer, Pass&
 }
 
 void Renderer::OptimizationState::buildQueue(Renderer& renderer, Pass& pass,
-                                             const std::vector<SceneObject>& sceneObjects,
+                                             const RenderableList& sceneObjects,
                                              RenderStats& passStats) {
     using Clock = std::chrono::steady_clock;
     OptimizationState& state = *renderer.optState;
@@ -6832,7 +7014,7 @@ void Renderer::OptimizationState::buildQueue(Renderer& renderer, Pass& pass,
             if (!layerVisible(obj)) continue;
             if (obj.hasRenderer && obj.renderType == RenderType::Mirror &&
                 (!pass.drawMirrorObjects || obj.id == renderer.mirrorPassSkipId)) continue;
-            if (!HasRendererComponent(obj)) continue;
+            if (!DrawsOwnMesh(obj)) continue;
             if (multiDrawActive && md.objectSlot[i] != UINT32_MAX) continue;   // its batch draws it
             RenderOpt::CachedRenderable& entry = state.cache[i];
             if (skipStaticSources) {
@@ -7404,15 +7586,16 @@ void overdrawProbeEnd() {
 }
 }  // namespace
 
-void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<SceneObject>& sceneObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox) {
+void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<SceneObject>& allObjects, int width, int height, bool unbindFramebuffer, float fovDeg, float nearPlane, float farPlane, bool drawMirrorObjects, bool drawSkybox) {
     farPlane = std::max(farPlane, worldFarPlane);
     Camera camera = inputCamera;
     const bool stereoPass = stereoState && stereoState->rendering && !reflectionCapturePass;
     if (!defaultShader || width <= 0 || height <= 0) return;
+    const RenderableList sceneObjects = renderables(allObjects);
 
     if (skybox) {
         glm::vec3 sunDirection(0.0f, 1.0f, 0.0f);
-        const bool haveDirectionalLight = MainDirectionalSunDirection(sceneObjects, sunDirection);
+        const bool haveDirectionalLight = MainDirectionalSunDirection(allObjects, sunDirection);
         skybox->setDirectionalLight(sunDirection, haveDirectionalLight);
     }
     if (camera.orthographic && camera.orthoSize <= 0.0f) {
@@ -7430,7 +7613,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     const bool bakedGiPass = skybox != nullptr && bakedGIActive(skybox->getSettings());
     if (!reflectionCapturePass) {
         updateSkyboxReflectionTarget();
-        updateReflectionCastTargets(sceneObjects, nearPlane, farPlane);
+        updateReflectionCastTargets(allObjects, nearPlane, farPlane);
     }
 
     struct LightUniform {
@@ -7503,7 +7686,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             return g_objLoader.getMesh(obj.meshId);
         }
         if (obj.renderType == RenderType::Model && obj.meshId != -1) {
-            return getModelLoader().getMesh(obj.meshId);
+            return modelMeshFor(obj);
         }
         return nullptr;
     };
@@ -8007,7 +8190,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         std::vector<ProjectShadowCaster> projectShadowQueue;
         bool shadowGeometryReusable=true;
         for (const auto& object : sceneObjects) {
-            if (!IsObjectEnabledInHierarchy(object) || !HasRendererComponent(object) ||
+            if (!IsObjectEnabledInHierarchy(object) || !DrawsOwnMesh(object) ||
                 (object.hasSkeletalAnimation && object.skeletal.enabled) || IsUiCanvas3DObject(object)) continue;
             Mesh* mesh=selectMeshForObject(object);
             // Billboard transforms depend on the current eye even if their source
@@ -8260,7 +8443,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             query.sphere = sphere;
             query.sphereCenter = sphereCenter;
             query.sphereRadius = sphereRadius;
-            return terrainState->gather(*this, sceneObjects, camera.position, planes, 0xFFFFFFFFu, &query,
+            return terrainState->gather(*this, allObjects, camera.position, planes, 0xFFFFFFFFu, &query,
                                         terrainState->shadowPool, terrainState->shadowBatches, signature);
         };
         const auto drawTerrainShadowCasters = [&](bool cube, Shader* plainProgram, const glm::mat4& lightSpace,
@@ -8429,7 +8612,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         0.5f * static_cast<float>(shadowMap.resolution) * glm::length(lightRow);
                     shadowCasterOptScratch.clear();
                     for (const auto& caster : optPass->shadowCasters) {
-                        if (sceneObjects[caster.first].id == light.sourceId) continue;
+                        if (RenderOwnerId(sceneObjects[caster.first]) == light.sourceId) continue;
                         const RenderOpt::CullBounds& b = optState->bounds[caster.first];
                         if (b.hasBounds) {
                             if (optPass->plan.cpuCulling &&
@@ -8451,10 +8634,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 } else {
                     shadowCasterScratch.clear();
                     for (const auto& obj : sceneObjects) {
-                        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+                        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
                         if (obj.renderType == RenderType::Mirror) continue;
                         if (obj.renderType == RenderType::Sprite) continue;
-                        if (obj.id == light.sourceId) continue;
+                        if (RenderOwnerId(obj) == light.sourceId) continue;
                         bool isUiCanvas3D = obj.hasUI && obj.ui.type == UIElementType::Canvas && obj.ui.renderIn3D;
                         if (isUiCanvas3D) continue;
                         if (obj.hasSkeletalAnimation && obj.skeletal.enabled) continue;
@@ -8469,7 +8652,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                             continue;
                         }
                         ShadowCasterRef ref;
-                        ref.index = static_cast<uint32_t>(&obj - sceneObjects.data());
+                        ref.index = static_cast<uint32_t>(sceneObjects.indexOf(&obj));
                         ref.mesh = shadowMesh;
                         ref.model = model;
                         shadowCasterScratch.push_back(ref);
@@ -8655,7 +8838,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 if (optState->shadowMotion.size() < optState->cache.size())
                     optState->shadowMotion.resize(optState->cache.size());
                 for (const auto& caster : optPass->shadowCasters) {
-                    if (sceneObjects[caster.first].id == light.sourceId) continue;
+                    if (RenderOwnerId(sceneObjects[caster.first]) == light.sourceId) continue;
                     const RenderOpt::CullBounds& b = optState->bounds[caster.first];
                     if (b.hasBounds) {
                         const glm::vec3 lightDelta = b.center - light.pos;
@@ -8711,10 +8894,10 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             } else {
                 shadowCasterScratch.clear();
                 for (const auto& obj : sceneObjects) {
-                    if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+                    if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
                     if (obj.renderType == RenderType::Mirror) continue;
                     if (obj.renderType == RenderType::Sprite) continue;
-                    if (obj.id == light.sourceId) continue;
+                    if (RenderOwnerId(obj) == light.sourceId) continue;
                     bool isUiCanvas3D = obj.hasUI && obj.ui.type == UIElementType::Canvas && obj.ui.renderIn3D;
                     if (isUiCanvas3D) continue;
                     if (obj.hasSkeletalAnimation && obj.skeletal.enabled) continue;
@@ -8733,7 +8916,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                         }
                     }
                     ShadowCasterRef ref;
-                    ref.index = static_cast<uint32_t>(&obj - sceneObjects.data());
+                    ref.index = static_cast<uint32_t>(sceneObjects.indexOf(&obj));
                     ref.mesh = shadowMesh;
                     ref.model = model;
                     ref.hasBounds = hasBounds;
@@ -9188,7 +9371,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 if (!texelSplatAllowsObject(obj)) continue;
                 if (obj.hasRenderer && obj.renderType == RenderType::Mirror &&
                     (!drawMirrorObjects || obj.id == mirrorPassSkipId)) continue;
-                if (!HasRendererComponent(obj)) continue;
+                if (!DrawsOwnMesh(obj)) continue;
                 if (cullingMaskAllowsAll &&
                     staticMergeSourceIds.find(obj.id) != staticMergeSourceIds.end()) continue;
 
@@ -9485,23 +9668,23 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             MODU_PROFILE_SCOPE("Renderer::TerrainGather", ProfilerSampleCategory::RenderDetail);
             if (!terrainState) terrainState = std::make_unique<TerrainState>();
             terrainState->streamed = streamedTerrain;
-            terrainState->gather(*this, sceneObjects, camera.position, frustum.planes, camera.cullingMask,
+            terrainState->gather(*this, allObjects, camera.position, frustum.planes, camera.cullingMask,
                                  nullptr, terrainState->viewPool, terrainState->viewBatches, nullptr);
             terrainState->viewPlanes = frustum.planes;
             terrainState->haveViewPlanes = true;
             glActiveTexture(GL_TEXTURE0);
-            terrainState->prepareSurfaces(*this, sceneObjects, terrainState->viewBatches);
-            const size_t appended = terrainState->appendItems(*this, sceneObjects, view, camera.position, drawItems);
+            terrainState->prepareSurfaces(*this, allObjects, terrainState->viewBatches);
+            const size_t appended = terrainState->appendItems(*this, allObjects, view, camera.position, drawItems);
             if (activeStats) activeStats->visibleRenderables += static_cast<int>(appended);
             // Grass and pond water ride on the terrain's batches (RenderGrass.cpp).
-            terrainState->prepareVegetation(sceneObjects, terrainState->viewBatches);
+            terrainState->prepareVegetation(allObjects, terrainState->viewBatches);
             glActiveTexture(GL_TEXTURE0);
-            terrainState->appendVegetationItems(sceneObjects, view, camera.position, !reflectionCapturePass, drawItems);
+            terrainState->appendVegetationItems(allObjects, view, camera.position, !reflectionCapturePass, drawItems);
             terrainState->billboards = billboardParams;
             if (billboardParams.enabled && !reflectionCapturePass) {
-                terrainState->prepareBillboards(sceneObjects, terrainState->viewBatches);
+                terrainState->prepareBillboards(allObjects, terrainState->viewBatches);
                 glActiveTexture(GL_TEXTURE0);
-                terrainState->appendBillboardItems(sceneObjects, view, camera.position, drawItems);
+                terrainState->appendBillboardItems(allObjects, view, camera.position, drawItems);
             }
             terrainState->ocean = oceanParams;
             if (oceanParams.enabled && !reflectionCapturePass && (streamedTerrain || !sceneObjects.empty())) {
@@ -11002,7 +11185,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             static_cast<size_t>(item.terrainBatch) < terrainState->viewBatches.size()) {
             // Terrain: unit 0 carries the splat map (texture1), units 20/21 the layer arrays.
             const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(item.terrainBatch)];
-            const TerrainState::Surface surf = terrainState->surface(terrainState->objectAt(sceneObjects, terrainBatch.objectIndex));
+            const TerrainState::Surface surf = terrainState->surface(terrainState->objectAt(allObjects, terrainBatch.objectIndex));
             bindTexture2D(GL_TEXTURE0, surf.splat ? surf.splat : debugWhiteTexture);
             glActiveTexture(GL_TEXTURE0 + kProjectArrayAlbedoUnit);
             glBindTexture(GL_TEXTURE_2D_ARRAY, surf.albedoArray);
@@ -11028,14 +11211,14 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         if (item.billboardBatch >= 0 && terrainState &&
             static_cast<size_t>(item.billboardBatch) < terrainState->viewBatches.size()) {
             const auto& bbBatch = terrainState->viewBatches[static_cast<size_t>(item.billboardBatch)];
-            terrainState->bindBillboards(*this, bbBatch, terrainState->objectAt(sceneObjects, bbBatch.objectIndex), shader, camera.position);
+            terrainState->bindBillboards(*this, bbBatch, terrainState->objectAt(allObjects, bbBatch.objectIndex), shader, camera.position);
             currentActiveTexture = GL_TEXTURE0;
         }
         if ((item.grassBatch >= 0 || item.waterBatch >= 0) && terrainState) {
             const int vegetationBatch = item.grassBatch >= 0 ? item.grassBatch : item.waterBatch;
             if (static_cast<size_t>(vegetationBatch) < terrainState->viewBatches.size()) {
                 const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(vegetationBatch)];
-                const SceneObject& terrainObject = terrainState->objectAt(sceneObjects, terrainBatch.objectIndex);
+                const SceneObject& terrainObject = terrainState->objectAt(allObjects, terrainBatch.objectIndex);
                 const TerrainState::Surface surf = terrainState->surface(terrainObject);
                 bindTexture2D(GL_TEXTURE0, surf.splat ? surf.splat : debugWhiteTexture);
                 terrainState->bindVegetation(*this, terrainBatch, terrainObject, item.grassBatch >= 0, shader,
@@ -11046,12 +11229,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
 
         if (objPtr && objPtr->renderType == RenderType::Model && objPtr->meshId != -1 &&
             objPtr->hasSkeletalAnimation && objPtr->skeletal.enabled && !item.wantsGpuSkinning) {
-            const auto* meshInfo = getModelLoader().getMeshInfo(objPtr->meshId);
-            if (meshInfo) {
-                applyCpuSkinning(*const_cast<OBJLoader::LoadedMesh*>(meshInfo),
-                                 objPtr->skeletal.finalMatrices,
-                                 objPtr->skeletal.maxBones);
-            }
+            applyModelCpuSkinning(*objPtr);
         }
 
         const bool wantFrontFaceCCW = glm::determinant(glm::mat3(item.model)) >= 0.0f;
@@ -11176,7 +11354,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
                 const auto& terrainBatch = terrainState->viewBatches[static_cast<size_t>(vegetationBatch)];
                 long long submitted = 0;
                 recordDrawCall();
-                terrainState->drawVegetation(terrainBatch, terrainState->objectAt(sceneObjects, terrainBatch.objectIndex),
+                terrainState->drawVegetation(terrainBatch, terrainState->objectAt(allObjects, terrainBatch.objectIndex),
                                              item.grassBatch >= 0, shader, camera.position, submitted);
                 if (activeStats) activeStats->triangles += submitted;
             }
@@ -11372,7 +11550,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
     // against solid geometry, fogged, and through post FX. Reflection probes skip them.
     if ((!reflectionCapturePass || (mirrorPassEnv.active && mirrorPassEnv.particles)) &&
         texelSplatPass != TexelSplatPass::Capture) {
-        renderParticleSystems(sceneObjects, view, proj);
+        renderParticleSystems(allObjects, view, proj);
     }
 
     // 3D rain (RenderRain.cpp): after every blended surface, so it falls in front of glass and
@@ -12088,7 +12266,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
         }
     }
 
-    if (!reflectionCapturePass && texelSplatPass == TexelSplatPass::None) renderXRRayVisuals(camera,sceneObjects,view,proj);
+    if (!reflectionCapturePass && texelSplatPass == TexelSplatPass::None) renderXRRayVisuals(camera,allObjects,view,proj);
 
     if (stereoPass) {
         sunOnScreen = false;
@@ -12101,7 +12279,7 @@ void Renderer::renderSceneInternal(const Camera& inputCamera, const std::vector<
             }
         }
         postFxUseExternalTarget = true;
-        const GLuint processed = applyPostProcessing(camera, sceneObjects,
+        const GLuint processed = applyPostProcessing(camera, allObjects,
             eyeTarget.texture, width, height, false,
             eyeTarget.depthTexture, &proj, &xrMotionHistory[stereoEye]);
         postFxUseExternalTarget = false;
@@ -13085,11 +13263,11 @@ unsigned int Renderer::applyPostProcessing(const Camera& camera, const std::vect
 }
 
 void Renderer::renderWireframeOverlay(
-    const Camera &camera, const std::vector<SceneObject> &sceneObjects,
+    const Camera &camera, const std::vector<SceneObject> &allObjects,
     float fovDeg, float nearPlane, float farPlane, bool shadedSurface) {
 #if MODULARITY_OPENGL_ES
   (void)camera;
-  (void)sceneObjects;
+  (void)allObjects;
   (void)fovDeg;
   (void)nearPlane;
   (void)farPlane;
@@ -13126,16 +13304,17 @@ void Renderer::renderWireframeOverlay(
       return g_objLoader.getMesh(obj.meshId);
     }
     if (obj.renderType == RenderType::Model && obj.meshId >= 0) {
-      return getModelLoader().getMesh(obj.meshId);
+      return modelMeshFor(obj);
     }
     return nullptr;
   };
 
+  const RenderableList sceneObjects = renderables(allObjects);
   rebuildStaticMergeBatches(sceneObjects);
   std::vector<WireframeDrawItem> drawItems;
   drawItems.reserve(sceneObjects.size() + staticMergeBatches.size());
   for (const SceneObject &obj : sceneObjects) {
-    if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj))
+    if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj))
       continue;
     if (staticMergeSourceIds.find(obj.id) != staticMergeSourceIds.end())
       continue;
@@ -13157,11 +13336,7 @@ void Renderer::renderWireframeOverlay(
 
     if (obj.renderType == RenderType::Model && obj.meshId >= 0 &&
         obj.hasSkeletalAnimation && obj.skeletal.enabled && !wantsGpuSkinning) {
-      const auto *meshInfo = getModelLoader().getMeshInfo(obj.meshId);
-      if (meshInfo) {
-        applyCpuSkinning(*const_cast<OBJLoader::LoadedMesh *>(meshInfo),
-                         obj.skeletal.finalMatrices, obj.skeletal.maxBones);
-      }
+      applyModelCpuSkinning(obj);
     }
 
     drawItems.push_back({
@@ -13511,8 +13686,8 @@ bool Renderer::renderStereoSceneToTargets(const Camera* eyes,
     std::array<bool, 256> checkedProfiles{};
     bool checkedSkinned = false;
     stereo.checkedCustoms.clear();
-    for (const auto& object : sceneObjects) {
-        if (!IsObjectEnabledInHierarchy(object) || !HasRendererComponent(object)) continue;
+    for (const auto& object : renderables(sceneObjects)) {
+        if (!IsObjectEnabledInHierarchy(object) || !DrawsOwnMesh(object)) continue;
         // Camera-facing models are generated on the CPU and need an eye-specific
         // transform. Keep the established path until those models move to shaders.
         // Planar mirrors need no fallback: updateMirrorTargets below renders one reflection per eye.
@@ -13920,6 +14095,7 @@ void Renderer::renderCollisionOverlay(const Camera& camera, const std::vector<Sc
         if (!(obj.hasCollider && obj.collider.enabled) && !(obj.hasRigidbody && obj.rigidbody.enabled)) continue;
 
         Mesh* meshToDraw = nullptr;
+        const OBJLoader::LoadedMesh* partsToDraw = nullptr;   // a model of several material parts
         glm::vec3 scale = obj.scale;
         glm::vec3 colliderOffset(0.0f);
 
@@ -13945,12 +14121,9 @@ void Renderer::renderCollisionOverlay(const Camera& camera, const std::vector<Sc
                     break;
                 case ColliderType::Mesh:
                 case ColliderType::ConvexMesh:
-                    if (obj.hasRenderer && obj.renderType == RenderType::OBJMesh && obj.meshId >= 0) {
-                        meshToDraw = g_objLoader.getMesh(obj.meshId);
-                    } else if (obj.hasRenderer && obj.renderType == RenderType::Model && obj.meshId >= 0) {
-                        meshToDraw = getModelLoader().getMesh(obj.meshId);
-                    } else {
-                        meshToDraw = nullptr;
+                    if (const OBJLoader::LoadedMesh* info = ColliderMeshInfo(obj)) {
+                        meshToDraw = info->mesh.get();
+                        partsToDraw = info;
                     }
                     scale = obj.scale;
                     break;
@@ -13979,14 +14152,17 @@ void Renderer::renderCollisionOverlay(const Camera& camera, const std::vector<Sc
                     if (obj.meshId >= 0) meshToDraw = g_objLoader.getMesh(obj.meshId);
                     break;
                 case RenderType::Model:
-                    if (obj.meshId >= 0) meshToDraw = getModelLoader().getMesh(obj.meshId);
+                    if (obj.meshId >= 0) {
+                        meshToDraw = getModelLoader().getMesh(obj.meshId);
+                        partsToDraw = getModelLoader().getMeshInfo(obj.meshId);
+                    }
                     break;
                 default:
                     break;
             }
         }
 
-        if (!meshToDraw) continue;
+        if (!meshToDraw && (!partsToDraw || partsToDraw->partMeshIds.empty())) continue;
 
         glm::mat4 model(1.0f);
         model = glm::translate(model, obj.position);
@@ -13997,7 +14173,13 @@ void Renderer::renderCollisionOverlay(const Camera& camera, const std::vector<Sc
         model = glm::scale(model, scale);
         active->setMat4("model", model);
 
-        meshToDraw->draw();
+        if (meshToDraw) {
+            meshToDraw->draw();
+        } else {
+            for (int part : partsToDraw->partMeshIds) {
+                if (Mesh* mesh = getModelLoader().getMesh(part)) mesh->draw();
+            }
+        }
     }
 
     if (!polyOffsetLine) glDisable(GL_POLYGON_OFFSET_LINE);
@@ -14071,7 +14253,7 @@ void Renderer::renderSelectionOutlineToTarget(const Camera& camera, const std::v
 }
 #endif
 
-void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vector<SceneObject>& allObjects,
     const std::vector<int>& selectedIds, const glm::mat4& projection, unsigned int targetFramebuffer,
     int width, int height, float nearPlane, float radiusPx, float opacity, bool animateSelection,
     unsigned int depthFramebuffer, const glm::vec3* colorOverride) {
@@ -14153,10 +14335,11 @@ void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vecto
         if (obj.renderType == RenderType::Sprite) return planeMesh;
         if (obj.renderType == RenderType::Torus) return torusMesh;
         if (obj.renderType == RenderType::OBJMesh && obj.meshId >= 0) return g_objLoader.getMesh(obj.meshId);
-        if (obj.renderType == RenderType::Model && obj.meshId >= 0) return getModelLoader().getMesh(obj.meshId);
+        if (obj.renderType == RenderType::Model && obj.meshId >= 0) return modelMeshFor(obj);
         return nullptr;
     };
 
+    const RenderableList sceneObjects = renderables(allObjects);
     auto buildDrawItems = [&](const std::vector<int>& ids, std::vector<MaskDrawItem>& drawItems) {
         selectionOutlineSelectedScratch.clear();
         selectionOutlineSelectedScratch.reserve(ids.size());
@@ -14169,8 +14352,8 @@ void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vecto
 
         for (const auto& obj : sceneObjects) {
             if (!IsObjectEnabledInHierarchy(obj)) continue;
-            if (selectionOutlineSelectedScratch.find(obj.id) == selectionOutlineSelectedScratch.end()) continue;
-            if (!HasRendererComponent(obj)) continue;
+            if (selectionOutlineSelectedScratch.find(RenderOwnerId(obj)) == selectionOutlineSelectedScratch.end()) continue;
+            if (!DrawsOwnMesh(obj)) continue;
 
             Mesh* meshToDraw = resolveMesh(obj);
             if (!meshToDraw) continue;
@@ -14185,12 +14368,7 @@ void Renderer::renderSelectionOutlinePass(const Camera& camera, const std::vecto
 
             if (obj.renderType == RenderType::Model && obj.meshId >= 0 &&
                 obj.hasSkeletalAnimation && obj.skeletal.enabled && !wantsGpuSkinning) {
-                const auto* meshInfo = getModelLoader().getMeshInfo(obj.meshId);
-                if (meshInfo) {
-                    applyCpuSkinning(*const_cast<OBJLoader::LoadedMesh*>(meshInfo),
-                                     obj.skeletal.finalMatrices,
-                                     obj.skeletal.maxBones);
-                }
+                applyModelCpuSkinning(obj);
             }
 
             drawItems.push_back({

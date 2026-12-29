@@ -201,6 +201,22 @@ Use these methods directly when:
 - `GetAnimationTime`
 - `IsAnimationPlaying`
 
+### Blend Shape Members
+- `GetBlendShapeCount`, `GetBlendShapeName`, `GetBlendShapeWeight`, `SetBlendShapeWeight`
+- `GetObjectBlendShapeCount`, `GetObjectBlendShapeName`, `GetObjectBlendShapeWeight`,
+  `SetObjectBlendShapeWeight` take an object id first
+
+Weights are percent (`0` to `100` for the full shape). `obj.BlendShapes["Name"]` is the shorthand
+for scripts.
+
+### Surface Tag Members
+- `GetSurfaceTag(objectId, worldPoint)`: tag of the material at a point on an object
+- `GetContactTag(otherObjectId)`: tag of the material this object is touching on another
+- `GetObjectContactTag(objectId, otherObjectId)`: the same for any object
+
+A model has one tag per material slot; an empty one means the object's own tag. `other.SurfaceTag`
+is the shorthand in collision hooks.
+
 ### Why These Matter
 The repository’s larger scripts use audio and animation as state feedback, not only as manual authoring data.
 

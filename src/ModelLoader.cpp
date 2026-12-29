@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <unordered_set>
 #if MODULARITY_ENABLE_ASSIMP
 #include <assimp/material.h>
@@ -42,6 +43,7 @@ static void buildSceneNodes(const aiScene* scene,
                             const std::vector<int>& meshIndices,
                             ModelSceneData& out);
 static glm::mat4 aiToGlm(const aiMatrix4x4& m);
+static void linkBlendShapeParts(std::vector<OBJLoader::LoadedMesh>& loadedMeshes, const ModelSceneData& scene);
 
 #endif
 
@@ -1230,6 +1232,7 @@ bool ModelLoader::loadModelScene(const std::string& filepath, ModelSceneData& ou
     }
 
     buildSceneNodes(scene, out.meshIndices, out);
+    linkBlendShapeParts(loadedMeshes, out);
 
     out.animations.clear();
     if (scene->mNumAnimations > 0) {
@@ -1806,6 +1809,157 @@ static std::string buildNodePathFromRoot(const aiNode* node, const aiNode* root)
     return path;
 }
 
+// "Smile.Smile" (channel.geometry, how single-material FBX meshes arrive) and "Smile" (how the
+// same shape arrives on a mesh split by material) are one shape: use the short name for both.
+static std::string cleanBlendShapeName(const std::string& raw, size_t index) {
+    std::string name;
+    name.reserve(raw.size());
+    for (char c : raw) name.push_back(static_cast<unsigned char>(c) < 0x20 ? ' ' : c);
+    const size_t first = name.find_first_not_of(' ');
+    if (first == std::string::npos) return "Shape " + std::to_string(index + 1);
+    name = name.substr(first, name.find_last_not_of(' ') - first + 1);
+    const size_t half = name.size() / 2;
+    if (name.size() >= 3 && name.size() % 2 == 1 && name[half] == '.' &&
+        name.compare(0, half, name, half + 1, half) == 0) {
+        name.resize(half);
+    }
+    return name;
+}
+
+// Reads the mesh's blend shapes as sparse offsets from the rest pose. Exporters often leave the
+// shape normals out (Blender's FBX writes zeros), so those are derived from the moved surface.
+static void readBlendShapes(const aiMesh* mesh, OBJLoader::LoadedMesh& loaded) {
+    if (mesh->mNumAnimMeshes == 0 || !mesh->mAnimMeshes) return;
+    const size_t vertexCount = loaded.positions.size();
+    const std::vector<uint32_t>& indices = loaded.triangleIndices;
+    const glm::vec3 size = loaded.boundsMax - loaded.boundsMin;
+    const float epsilon = std::max(1e-9f, glm::length(size) * 1e-6f);
+    const auto toVec3 = [](const aiVector3D& v) { return glm::vec3(v.x, v.y, v.z); };
+    const auto faceNormal = [](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c) {
+        return glm::cross(b - a, c - a); // length = twice the area, so sums are area weighted
+    };
+    const auto safeNormalize = [](const glm::vec3& v) {
+        const float length = glm::length(v);
+        return length > 0.0f ? v / length : glm::vec3(0.0f);
+    };
+
+    // Importers repeat a vertex per face corner. Corners with the same position and normal are
+    // one smooth surface point and need one shared normal; hard edges stay separate.
+    std::vector<uint32_t> smoothPoint;
+    std::vector<glm::vec3> restNormals;
+    const auto prepareNormals = [&]() {
+        if (!smoothPoint.empty()) return;
+        std::map<std::array<float, 6>, uint32_t> points;
+        smoothPoint.resize(vertexCount);
+        for (size_t v = 0; v < vertexCount; ++v) {
+            const glm::vec3 p = loaded.positions[v];
+            const glm::vec3 n = toVec3(mesh->mNormals[v]);
+            // + 0.0f folds -0 into 0; normals are quantized to hide exporter noise.
+            const std::array<float, 6> key = {
+                p.x + 0.0f, p.y + 0.0f, p.z + 0.0f,
+                std::round(n.x * 512.0f) + 0.0f, std::round(n.y * 512.0f) + 0.0f, std::round(n.z * 512.0f) + 0.0f};
+            for (float f : key) {
+                if (!std::isfinite(f)) { smoothPoint.clear(); return; } // NaN breaks the map's ordering
+            }
+            smoothPoint[v] = points.emplace(key, static_cast<uint32_t>(points.size())).first->second;
+        }
+        restNormals.assign(points.size(), glm::vec3(0.0f));
+        for (size_t t = 0; t + 2 < indices.size(); t += 3) {
+            const glm::vec3 n = faceNormal(loaded.positions[indices[t]], loaded.positions[indices[t + 1]],
+                                           loaded.positions[indices[t + 2]]);
+            for (size_t k = 0; k < 3; ++k) restNormals[smoothPoint[indices[t + k]]] += n;
+        }
+    };
+
+    std::unordered_set<std::string> usedNames;
+    std::vector<glm::vec3> offsets(vertexCount);
+    loaded.blendShapes.reserve(mesh->mNumAnimMeshes);
+    for (unsigned int s = 0; s < mesh->mNumAnimMeshes; ++s) {
+        const aiAnimMesh* source = mesh->mAnimMeshes[s];
+        OBJLoader::LoadedMesh::BlendShape shape;
+        const std::string baseName = cleanBlendShapeName(source ? source->mName.C_Str() : "", s);
+        shape.name = baseName;
+        for (int copy = 2; !usedNames.insert(shape.name).second; ++copy) {
+            shape.name = baseName + " " + std::to_string(copy);
+        }
+        // A shape that does not touch this mesh is kept: the other parts of a mesh split by
+        // material may use it, and every part should list the same shapes.
+        if (!source || !source->mVertices || source->mNumVertices != vertexCount) {
+            loaded.blendShapes.push_back(std::move(shape));
+            continue;
+        }
+
+        bool anyMoved = false;
+        bool hasNormals = false;
+        for (size_t v = 0; v < vertexCount; ++v) {
+            glm::vec3 offset = toVec3(source->mVertices[v]) - loaded.positions[v];
+            const float length = glm::length(offset);
+            if (!(length > epsilon) || !std::isfinite(length)) offset = glm::vec3(0.0f);
+            else anyMoved = true;
+            offsets[v] = offset;
+            if (!hasNormals && source->mNormals && mesh->mNormals) {
+                hasNormals = glm::length(toVec3(source->mNormals[v]) - toVec3(mesh->mNormals[v])) > 1e-3f;
+            }
+        }
+
+        std::vector<glm::vec3> movedNormals;
+        if (anyMoved && !hasNormals && mesh->mNormals) {
+            prepareNormals();
+            if (!smoothPoint.empty()) {
+                movedNormals = restNormals;
+                for (size_t t = 0; t + 2 < indices.size(); t += 3) {
+                    const uint32_t a = indices[t], b = indices[t + 1], c = indices[t + 2];
+                    const glm::vec3 zero(0.0f);
+                    if (offsets[a] == zero && offsets[b] == zero && offsets[c] == zero) continue;
+                    const glm::vec3 change =
+                        faceNormal(loaded.positions[a] + offsets[a], loaded.positions[b] + offsets[b],
+                                   loaded.positions[c] + offsets[c]) -
+                        faceNormal(loaded.positions[a], loaded.positions[b], loaded.positions[c]);
+                    movedNormals[smoothPoint[a]] += change;
+                    movedNormals[smoothPoint[b]] += change;
+                    movedNormals[smoothPoint[c]] += change;
+                }
+            }
+        }
+
+        for (size_t v = 0; v < vertexCount; ++v) {
+            glm::vec3 normal(0.0f);
+            if (hasNormals) {
+                normal = toVec3(source->mNormals[v]) - toVec3(mesh->mNormals[v]);
+            } else if (!movedNormals.empty()) {
+                const uint32_t point = smoothPoint[v];
+                if (movedNormals[point] != restNormals[point]) {
+                    normal = safeNormalize(movedNormals[point]) - safeNormalize(restNormals[point]);
+                }
+            }
+            if (!std::isfinite(glm::length(normal))) normal = glm::vec3(0.0f);
+            if (offsets[v] == glm::vec3(0.0f) && glm::length(normal) < 1e-3f) continue;
+            shape.deltas.push_back({static_cast<uint32_t>(v), offsets[v], normal});
+            shape.deltaMin = glm::min(shape.deltaMin, offsets[v]);
+            shape.deltaMax = glm::max(shape.deltaMax, offsets[v]);
+        }
+        shape.deltas.shrink_to_fit();
+        loaded.blendShapes.push_back(std::move(shape));
+    }
+}
+
+// A node with several meshes is one mesh the importer split by material.
+static void linkBlendShapeParts(std::vector<OBJLoader::LoadedMesh>& loadedMeshes, const ModelSceneData& scene) {
+    for (const ModelNodeInfo& node : scene.nodes) {
+        int group = -1;
+        for (int sourceIndex : node.meshIndices) {
+            if (node.meshIndices.size() < 2 || sourceIndex < 0 ||
+                sourceIndex >= static_cast<int>(scene.meshIndices.size())) continue;
+            const int meshId = scene.meshIndices[static_cast<size_t>(sourceIndex)];
+            if (meshId < 0 || meshId >= static_cast<int>(loadedMeshes.size())) continue;
+            OBJLoader::LoadedMesh& part = loadedMeshes[static_cast<size_t>(meshId)];
+            if (part.blendShapes.empty()) continue;
+            if (group < 0) group = part.blendShapeGroup >= 0 ? part.blendShapeGroup : meshId;
+            part.blendShapeGroup = group;
+        }
+    }
+}
+
 static bool buildSceneMeshes(const std::string& filepath, const aiScene* scene,
                              std::vector<OBJLoader::LoadedMesh>& loadedMeshes,
                              ModelSceneData& out, std::string& errorMsg) {
@@ -2088,6 +2242,7 @@ static bool buildSceneMeshes(const std::string& filepath, const aiScene* scene,
         loaded.boneArmaturePaths = std::move(boneArmaturePaths);
         loaded.inverseBindMatrices = std::move(inverseBindMatrices);
         loaded.baseVertices = vertices;
+        readBlendShapes(mesh, loaded);
         if (isSkinned) {
             loaded.boneIds.reserve(boneVertices.size());
             loaded.boneWeights.reserve(boneVertices.size());
@@ -2517,6 +2672,120 @@ const OBJLoader::LoadedMesh* ModelLoader::getMeshInfo(int index) const {
     return &loadedMeshes[index];
 }
 
+void ModelLoader::invalidateSceneCache(const std::string& filepath) {
+    cachedScenes.erase(filepath);
+    const std::string prefix = filepath + "|";
+    for (auto it = combinedMeshes.begin(); it != combinedMeshes.end();) {
+        if (it->first.compare(0, prefix.size(), prefix) == 0) it = combinedMeshes.erase(it);
+        else ++it;
+    }
+}
+
+int ModelLoader::resolveMeshId(const std::string& filepath, const ModelSceneData& scene, int sourceIndex,
+                               const std::vector<int>& parts) {
+    const std::vector<int>& indices = scene.meshIndices;
+    if (indices.empty()) return -1;
+    const auto meshFor = [&](int index) {
+        return index >= 0 && index < static_cast<int>(indices.size()) ? indices[static_cast<size_t>(index)] : -1;
+    };
+    if (parts.size() > 1) {
+        std::string key = filepath + "|";
+        std::vector<int> meshIds;
+        bool any = false;
+        for (int part : parts) {
+            key += std::to_string(part) + ",";
+            meshIds.push_back(meshFor(part));
+            any = any || getMeshInfo(meshIds.back());
+        }
+        if (any) {
+            const auto known = combinedMeshes.find(key);
+            if (known != combinedMeshes.end()) return known->second;
+            const int combined = combineMeshes(filepath, meshIds);
+            combinedMeshes[key] = combined;
+            return combined;
+        }
+    }
+    const int mesh = meshFor(sourceIndex);
+    return sourceIndex >= 0 && sourceIndex < static_cast<int>(indices.size()) ? mesh : indices.front();
+}
+
+int ModelLoader::combineMeshes(const std::string& filepath, const std::vector<int>& meshIds) {
+    OBJLoader::LoadedMesh combined;
+    combined.path = filepath;
+    combined.hasNormals = true;
+    combined.hasTexCoords = true;
+    combined.partMeshIds = meshIds;
+    combined.partBones.resize(meshIds.size());
+    std::unordered_multimap<std::string, int> boneLookup;
+    std::unordered_map<std::string, size_t> shapeLookup;
+    for (size_t slot = 0; slot < meshIds.size(); ++slot) {
+        const OBJLoader::LoadedMesh* part = getMeshInfo(meshIds[slot]);
+        if (!part) {
+            combined.partMeshIds[slot] = -1;
+            continue;
+        }
+        if (combined.name.empty()) combined.name = part->name;
+        combined.vertexCount += part->vertexCount;
+        combined.faceCount += part->faceCount;
+        combined.hasNormals = combined.hasNormals && part->hasNormals;
+        combined.hasTexCoords = combined.hasTexCoords && part->hasTexCoords;
+        combined.boundsMin = glm::min(combined.boundsMin, part->boundsMin);
+        combined.boundsMax = glm::max(combined.boundsMax, part->boundsMax);
+        combined.triangleVertices.insert(combined.triangleVertices.end(),
+                                         part->triangleVertices.begin(), part->triangleVertices.end());
+        const uint32_t firstVertex = static_cast<uint32_t>(combined.positions.size());
+        combined.positions.insert(combined.positions.end(), part->positions.begin(), part->positions.end());
+        combined.triangleIndices.reserve(combined.triangleIndices.size() + part->triangleIndices.size());
+        for (uint32_t index : part->triangleIndices) combined.triangleIndices.push_back(firstVertex + index);
+
+        // The parts of one mesh usually share their bones; keep each bone once. Same-named bones
+        // of another armature, or with another bind pose, stay apart.
+        std::vector<int>& boneMap = combined.partBones[slot];
+        combined.isSkinned = combined.isSkinned || part->isSkinned;
+        for (size_t b = 0; b < part->boneNames.size(); ++b) {
+            const std::string nodePath = b < part->boneNodePaths.size() ? part->boneNodePaths[b] : std::string();
+            const glm::mat4 bind = b < part->inverseBindMatrices.size() ? part->inverseBindMatrices[b] : glm::mat4(1.0f);
+            int found = -1;
+            const auto range = boneLookup.equal_range(part->boneNames[b]);
+            for (auto it = range.first; it != range.second && found < 0; ++it) {
+                const size_t candidate = static_cast<size_t>(it->second);
+                if (combined.boneNodePaths[candidate] == nodePath &&
+                    combined.inverseBindMatrices[candidate] == bind) {
+                    found = it->second;
+                }
+            }
+            if (found < 0) {
+                found = static_cast<int>(combined.boneNames.size());
+                combined.boneNames.push_back(part->boneNames[b]);
+                combined.boneNodePaths.push_back(nodePath);
+                combined.boneArmaturePaths.push_back(b < part->boneArmaturePaths.size() ? part->boneArmaturePaths[b]
+                                                                                       : std::string());
+                combined.inverseBindMatrices.push_back(bind);
+                boneLookup.emplace(part->boneNames[b], found);
+            }
+            boneMap.push_back(found);
+        }
+
+        // Names and extents only: the parts deform their own vertices.
+        for (const auto& shape : part->blendShapes) {
+            const auto known = shapeLookup.emplace(shape.name, combined.blendShapes.size());
+            if (known.second) {
+                OBJLoader::LoadedMesh::BlendShape merged;
+                merged.name = shape.name;
+                merged.deltaMin = shape.deltaMin;
+                merged.deltaMax = shape.deltaMax;
+                combined.blendShapes.push_back(std::move(merged));
+            } else {
+                auto& merged = combined.blendShapes[known.first->second];
+                merged.deltaMin = glm::min(merged.deltaMin, shape.deltaMin);
+                merged.deltaMax = glm::max(merged.deltaMax, shape.deltaMax);
+            }
+        }
+    }
+    loadedMeshes.push_back(std::move(combined));
+    return static_cast<int>(loadedMeshes.size()) - 1;
+}
+
 const std::vector<OBJLoader::LoadedMesh>& ModelLoader::getAllMeshes() const {
     return loadedMeshes;
 }
@@ -2524,6 +2793,7 @@ const std::vector<OBJLoader::LoadedMesh>& ModelLoader::getAllMeshes() const {
 void ModelLoader::clear() {
     std::vector<OBJLoader::LoadedMesh>().swap(loadedMeshes);
     cachedScenes.clear();
+    combinedMeshes.clear();
     sceneRefScratch = ModelSceneData{};
     UnityAssetImport::ClearProjectIndexCache();
 }

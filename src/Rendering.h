@@ -2,6 +2,7 @@
 
 #include "Common.h"
 #include "SceneObject.h"
+#include "RenderableList.h"
 #include "RendererResizePolicy.h"
 #include "../include/Shaders/Shader.h"
 #include "../include/Textures/Texture.h"
@@ -54,6 +55,9 @@ public:
     Mesh(const float* vertexData, size_t dataSizeBytes);
     Mesh(const float* vertexData, size_t dataSizeBytes, bool dynamicUsage,
          const void* boneData, size_t boneDataBytes);
+    // A dynamic copy of `source` with its own positions/normals/uvs and the same bone and
+    // extra streams, for objects that deform their mesh (blend shapes).
+    Mesh(const Mesh& source, const float* vertexData);
     ~Mesh();
 
     void draw() const;
@@ -64,6 +68,9 @@ public:
     bool usesBones() const { return hasBones; }
     unsigned int getVertexBuffer() const { return VBO; }
     uint64_t getSerial() const { return serial; }
+    // The vertices now describe a different shape: takes a new serial, so shadow maps and
+    // other caches keyed on the mesh refresh.
+    void markContentChanged();
 
     // Optional per-vertex streams for foliage (auxiliary), in their own buffer on the
     // same VAO so the 8-float main stream - which the MDI arena, CPU skinning and
@@ -123,6 +130,31 @@ public:
         std::vector<float> baseVertices;
         std::vector<SubMesh> subMeshes;
         std::vector<std::string> materialSlots;
+        // Blend shapes, indexed like `positions` and sparse: only vertices a shape moves.
+        struct BlendShape {
+            struct Delta {
+                uint32_t vertex = 0;
+                glm::vec3 position{0.0f};
+                glm::vec3 normal{0.0f};
+            };
+            std::string name;
+            std::vector<Delta> deltas;
+            glm::vec3 deltaMin{0.0f}; // extent of the position deltas at full weight
+            glm::vec3 deltaMax{0.0f};
+        };
+        std::vector<BlendShape> blendShapes;
+        // Importers split one mesh into a part per material. Parts of the same mesh share this
+        // id (-1 = not split) and must keep equal weights or the surface tears where they meet.
+        int blendShapeGroup = -1;
+        // Grows a mesh-local box so it encloses the mesh with these weights applied.
+        void expandBoundsForBlendShapes(const std::vector<BlendShapeWeight>& weights,
+                                        glm::vec3& lo, glm::vec3& hi) const;
+        // Set on a combined mesh (ModelLoader::resolveMeshId with several parts): the loaded mesh
+        // behind each material slot (-1 = no longer in the file), and per slot the index in this
+        // mesh's bone list of every bone the part knows. A combined mesh has no GPU buffers of
+        // its own; it is what bounds, picking, physics and bone binding see.
+        std::vector<int> partMeshIds;
+        std::vector<std::vector<int>> partBones;
         // Extra streams uploaded through Mesh::setExtraAttributes (informational).
         bool hasVertexColors = false;
         bool hasUV1 = false;
@@ -643,6 +675,7 @@ private:
             r.giViewScopeActive = true;
             r.giPrimaryView = primary;
             r.giViewCameraPos = cameraPos;
+            r.beginMaterialSlotView();
         }
         ~GiViewScope() {
             renderer.giViewScopeActive = prevActive;
@@ -911,7 +944,7 @@ private:
     // The first texture a view is missing starts decoding every other one it needs in parallel
     // (Textures/TexturePrefetch.h). Set while a view renders; null outside.
     struct TexturePrefetchView {
-        const std::vector<SceneObject>* sceneObjects = nullptr;
+        const RenderableList* sceneObjects = nullptr;
         glm::mat4 viewProjection{1.0f};
         glm::vec3 cameraPosition{0.0f};
         glm::vec3 cameraUp{0.0f, 1.0f, 0.0f};
@@ -992,6 +1025,23 @@ private:
     float shadowMaxDistance = 0.0f;
     RendererColorPrecision colorPrecision = RendererColorPrecision::Auto;
     TextureFormatPolicy defaultTextureFormatPolicy = TextureFormatPolicy::Auto;
+    // Meshes deformed by blend shapes, one per object that has a non-zero weight. Rebuilt only
+    // when the weights change; an ordinary mesh to every pass and shader.
+    struct BlendShapeMesh {
+        std::unique_ptr<Mesh> mesh;
+        std::vector<float> vertices;             // deformed, before skinning
+        std::vector<BlendShapeWeight> weights;   // what `vertices` was built from
+        uint64_t sourceSerial = 0;
+        uint64_t lastUsedFrame = 0;
+        bool cpuSkinned = false;                 // the GPU copy holds a CPU-skinned pose
+    };
+    std::unordered_map<int, BlendShapeMesh> blendShapeMeshes;
+    // Replaced mid-frame, when a draw list may still point at them; freed on the next frame.
+    std::vector<std::unique_ptr<Mesh>> retiredBlendShapeMeshes;
+    // The mesh a RenderType::Model object draws: the shared one, or its deformed copy.
+    Mesh* modelMeshFor(const SceneObject& obj);
+    void applyModelCpuSkinning(const SceneObject& obj);
+    void collectBlendShapeMeshes();
     Mesh* cubeMesh = nullptr;
     Mesh* sphereMesh = nullptr;
     Mesh* capsuleMesh = nullptr;
@@ -1191,7 +1241,7 @@ private:
     bool ensureVoxelGIPrograms();
     // Brings the GI volume up to date (at most once per frame) and binds it to
     // units 16 / 23. Returns whether surfaces should sample it this pass.
-    bool updateVoxelGI(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+    bool updateVoxelGI(const Camera& camera, const RenderableList& sceneObjects,
                        const SkyboxSettings& settings, int viewWidth, int viewHeight,
                        const glm::mat4& viewProj);
     bool ensureGIScreenTargets(int width, int height);
@@ -1256,10 +1306,10 @@ private:
     void releaseParticleBuffers();
     // World-space rain and splashes for this view (RenderRain.cpp). No-op unless the
     // weather is raining and SkyboxSettings::weather.rain3D is on.
-    void renderWeatherRain(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+    void renderWeatherRain(const Camera& camera, const RenderableList& sceneObjects,
                            const glm::mat4& view, const glm::mat4& proj, int width, int height,
                            RainMeshResolver resolveMesh, void* resolveContext);
-    void updateRainOcclusion(const glm::vec3& cameraPos, const std::vector<SceneObject>& sceneObjects,
+    void updateRainOcclusion(const glm::vec3& cameraPos, const RenderableList& sceneObjects,
                              RainMeshResolver resolveMesh, void* resolveContext);
     void releaseRainResources();
     void refreshTextureCacheBudget(bool force = false);
@@ -1267,7 +1317,15 @@ private:
     float updateEyeAdaptation(unsigned int sourceTexture, int width, int height,
                               const PostFXSettings& settings);
     void purgePreviewTargetsIfNeeded(int keepSlot);
-    void rebuildStaticMergeBatches(const std::vector<SceneObject>& sceneObjects);
+    void rebuildStaticMergeBatches(const RenderableList& sceneObjects);
+    // Models with several material slots, drawn as one object per slot (RenderMaterialSlots.cpp).
+    // `refresh` re-reads the scene even when this view already did.
+    struct MaterialSlotState;
+    mutable std::shared_ptr<MaterialSlotState> materialSlotState;   // shared: complete only in its own file
+    std::function<bool(const std::string&, SceneObject&)> materialSlotLoader;
+    RenderableList renderables(const std::vector<SceneObject>& objects, bool refresh = false) const;
+    void beginMaterialSlotView();
+    void collectMaterialSlots();
     void resetStats(RenderStats& stats);
     void recordDrawCall();
     void recordMeshDraw();
@@ -1398,6 +1456,8 @@ public:
     int getHeight() const { return currentHeight; }
     void setFrameSerial(uint64_t serial) {
         frameSerial = serial;
+        collectBlendShapeMeshes();
+        collectMaterialSlots();
         // Whatever the views did not ask for by now is not needed (a map its shader ignores).
         if (texturePrefetchFrame != 0 && serial > texturePrefetchFrame + 2) {
             texturePrefetchFrame = 0;
@@ -1407,6 +1467,13 @@ public:
         capturedSceneFrustums.clear();
         capturedSceneViews.clear();
     }
+    // Reads a .mat into an object's material fields, for material slots after the first.
+    void setMaterialSlotLoader(std::function<bool(const std::string&, SceneObject&)> loader) {
+        materialSlotLoader = std::move(loader);
+    }
+    // Offers every slot material in use to `update` (path, look); true = it changed.
+    void updateSlotMaterials(const std::function<bool(const std::string&, SceneObject&)>& update);
+    void reloadSlotMaterials();
     bool hasCapturedSceneFrustums() const { return !capturedSceneFrustums.empty(); }
     bool isObjectVisibleInCapturedFrustums(const SceneObject& obj, float radiusMargin = 1.0f) const;
     // Largest face-on size, in pixels, of a sprite-quad object across this

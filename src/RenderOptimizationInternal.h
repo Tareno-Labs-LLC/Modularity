@@ -498,34 +498,35 @@ struct Renderer::OptimizationState {
 
     // ----- Scene-aware half (Rendering.cpp).
     static Pass* beginPass(Renderer& renderer, const Camera& camera,
-                           const std::vector<SceneObject>& sceneObjects,
+                           const RenderableList& sceneObjects,
                            const glm::mat4& view, const glm::mat4& proj,
                            const std::array<glm::vec4, 6>& planes, int width, int height,
                            float farPlane, bool drawMirrorObjects);
     static void buildQueue(Renderer& renderer, Pass& pass,
-                           const std::vector<SceneObject>& sceneObjects, RenderStats& passStats);
+                           const RenderableList& sceneObjects, RenderStats& passStats);
     static void collectShadowCasters(Renderer& renderer, Pass& pass,
-                                     const std::vector<SceneObject>& sceneObjects);
+                                     const RenderableList& sceneObjects);
     static void finishPass(Renderer& renderer, Pass& pass, RenderStats& passStats);
-    static Mesh* meshFor(Renderer& renderer, const SceneObject& obj);
-    void refreshTransforms(const std::vector<SceneObject>& sceneObjects, const Camera& camera,
+    // applyBlendShapes = false gives the shared mesh, for draws not tied to one scene object.
+    static Mesh* meshFor(Renderer& renderer, const SceneObject& obj, bool applyBlendShapes = true);
+    void refreshTransforms(const RenderableList& sceneObjects, const Camera& camera,
                            bool forceRecompute);
-    void refreshMaterials(const std::vector<SceneObject>& sceneObjects, uint64_t frameSerial,
+    void refreshMaterials(const RenderableList& sceneObjects, uint64_t frameSerial,
                           bool forceRecompute);
     bool resolveAlphaBlend(Renderer& renderer, uint32_t objectIndex, const SceneObject& obj);
     // Whether a shadow caster must sample alpha (opacity map, translucency, or an albedo
     // with binary/partial alpha). Cached on (materialVersion, texture generation).
     bool shadowNeedsAlphaSampling(Renderer& renderer, uint32_t objectIndex, const SceneObject& obj);
     static bool albedoNeedsShadowAlpha(Renderer& renderer, const SceneObject& obj);
-    void refreshStaticMerge(Renderer& renderer, const std::vector<SceneObject>& sceneObjects,
+    void refreshStaticMerge(Renderer& renderer, const RenderableList& sceneObjects,
                             bool useCachedSignature);
     bool isMultiDrawEligible(Renderer& renderer, const Pass& pass, uint32_t objectIndex,
                              const SceneObject& obj, Mesh* mesh);
     void updateMultiDrawMembership(Renderer& renderer, const Pass& pass,
-                                   const std::vector<SceneObject>& sceneObjects);
+                                   const RenderableList& sceneObjects);
     // Shadow caster batching for this pass. False when casters draw one at a time.
     static bool prepareShadowBatch(Renderer& renderer, Pass& pass,
-                                   const std::vector<SceneObject>& sceneObjects);
+                                   const RenderableList& sceneObjects);
 
     // ----- GL half (RenderOptimization.cpp).
     static RenderOptimizationSupport querySupport();

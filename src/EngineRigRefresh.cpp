@@ -62,7 +62,13 @@ void Engine::processRigRefreshCommand() {
 
         getModelLoader().invalidateSceneCache(modelPath);
         const size_t before = sceneObjects.size();
-        importModelToScene(modelPath, oldName + " (refreshing)");
+        // One object per material in the scene (an import from before material slots) stays that way.
+        bool separateMaterials = true;
+        for (int id : CollectSubtree(*this, oldRootId)) {
+            const SceneObject* part = findObjectById(id);
+            if (part && IsModelMesh(*part, modelPath) && IsMultiMaterialModel(*part)) separateMaterials = false;
+        }
+        importModelToScene(modelPath, oldName + " (refreshing)", separateMaterials);
         const int newRootId = selectedObjectId;
         if (sceneObjects.size() <= before || newRootId < 0 || newRootId == oldRootId || !findObjectById(newRootId)) {
             showEditorToast("Could not re-import " + modelPath + ".", ConsoleMessageType::Error, 3.0);
@@ -177,6 +183,16 @@ void Engine::processRigRefreshCommand() {
                 newMesh->meshPath = fresh.meshPath;
                 newMesh->meshId = fresh.meshId;
                 newMesh->meshSourceIndex = fresh.meshSourceIndex;
+                newMesh->meshParts = fresh.meshParts;
+                // Materials follow their slot; slots the new export added get its own.
+                const size_t slots = fresh.meshParts.empty() ? 1 : fresh.meshParts.size();
+                newMesh->additionalMaterialPaths.resize(fresh.meshParts.empty()
+                    ? previous.additionalMaterialPaths.size() : slots - 1);
+                for (size_t slot = previous.additionalMaterialPaths.size(); slot + 1 < slots; ++slot) {
+                    newMesh->additionalMaterialPaths[slot] = fresh.additionalMaterialPaths[slot];
+                }
+                newMesh->materialTags.resize(std::min(previous.materialTags.size(), slots));
+                if (newMesh->collider.materialSlot >= static_cast<int>(slots)) newMesh->collider.materialSlot = -1;
                 newMesh->position = fresh.position;
                 newMesh->rotation = fresh.rotation;
                 newMesh->scale = fresh.scale;

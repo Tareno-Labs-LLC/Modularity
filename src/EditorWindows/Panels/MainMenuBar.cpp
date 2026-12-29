@@ -569,6 +569,12 @@ void Engine::renderMainMenuBar(bool embedded) {
       }
       ImGui::Separator();
 #if !MODULARITY_RUNTIME_ONLY
+      ImGui::MenuItem(Loc::Window("WINDOW_MATERIAL_MERGE", "Merge Material Objects"), nullptr,
+                      &showMaterialMergeWindow);
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", Loc::T("MENU_TOOLS_MATERIAL_MERGE_TIP",
+            "Turn models that have one object per material into one object with material slots"));
+      }
       if (ImGui::MenuItem("Transcode EXR Textures")) {
         transcodeProjectExrTextures();
       }

@@ -144,7 +144,7 @@ void Renderer::releaseRainResources() {
     rainState.occlusionValid = false;
 }
 
-void Renderer::updateRainOcclusion(const glm::vec3& cameraPos, const std::vector<SceneObject>& sceneObjects,
+void Renderer::updateRainOcclusion(const glm::vec3& cameraPos, const RenderableList& sceneObjects,
                                    RainMeshResolver resolveMesh, void* resolveContext) {
     if (!directionalShadowDepthShader || directionalShadowDepthShader->ID == 0 || !resolveMesh) {
         rainState.occlusionValid = false;
@@ -242,7 +242,7 @@ void Renderer::updateRainOcclusion(const glm::vec3& cameraPos, const std::vector
 
     const float reach = kOcclusionHalfExtent * 1.4143f;
     for (const SceneObject& obj : sceneObjects) {
-        if (!IsObjectEnabledInHierarchy(obj) || !HasRendererComponent(obj)) continue;
+        if (!IsObjectEnabledInHierarchy(obj) || !DrawsOwnMesh(obj)) continue;
         if (obj.renderType == RenderType::Mirror || obj.renderType == RenderType::Sprite) continue;
         if (obj.hasUI && obj.ui.type == UIElementType::Canvas && obj.ui.renderIn3D) continue;
         if (obj.hasSkeletalAnimation && obj.skeletal.enabled) continue;
@@ -271,7 +271,7 @@ void Renderer::updateRainOcclusion(const glm::vec3& cameraPos, const std::vector
     rainState.occlusionValid = true;
 }
 
-void Renderer::renderWeatherRain(const Camera& camera, const std::vector<SceneObject>& sceneObjects,
+void Renderer::renderWeatherRain(const Camera& camera, const RenderableList& sceneObjects,
                                  const glm::mat4& view, const glm::mat4& proj, int width, int height,
                                  RainMeshResolver resolveMesh, void* resolveContext) {
     static_assert(kRainMaxLights == 8, "rain light uniform name tables hold 8 entries");

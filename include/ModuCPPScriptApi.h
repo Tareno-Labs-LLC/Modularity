@@ -1223,6 +1223,30 @@ template <std::string SceneObject::*A, std::string SceneObject::*B>
 bool operator!=(const ObjTextProperty<A>& a, const ObjTextProperty<B>& b) { return a.get() != b.get(); }
 template <std::string SceneObject::*A, std::string SceneObject::*B>
 std::string operator+(const ObjTextProperty<A>& a, const ObjTextProperty<B>& b) { return a.get() + b.get(); }
+// `other.SurfaceTag` in a collision callback: asks the engine which material was touched.
+struct SurfaceTagProperty {
+    SceneObject* const* pp;
+    std::string get() const {
+        const SceneObject* t = resolveAccessTarget(pp);
+        ScriptContext* c = ctxPtr();
+        return t && c ? c->GetContactTag(t->id) : std::string();
+    }
+    operator std::string() const { return get(); }
+    std::string operator()() const { return get(); }
+    bool empty() const { return get().empty(); }
+    friend bool operator==(const SurfaceTagProperty& a, const std::string& b) { return a.get() == b; }
+    friend bool operator!=(const SurfaceTagProperty& a, const std::string& b) { return a.get() != b; }
+    friend bool operator==(const std::string& a, const SurfaceTagProperty& b) { return a == b.get(); }
+    friend bool operator!=(const std::string& a, const SurfaceTagProperty& b) { return a != b.get(); }
+    friend bool operator==(const SurfaceTagProperty& a, const char* b) { return a.get() == b; }
+    friend bool operator!=(const SurfaceTagProperty& a, const char* b) { return a.get() != b; }
+    friend bool operator==(const char* a, const SurfaceTagProperty& b) { return b.get() == a; }
+    friend bool operator!=(const char* a, const SurfaceTagProperty& b) { return b.get() != a; }
+    friend std::string operator+(const SurfaceTagProperty& a, const std::string& b) { return a.get() + b; }
+    friend std::string operator+(const std::string& a, const SurfaceTagProperty& b) { return a + b.get(); }
+    friend std::string operator+(const SurfaceTagProperty& a, const char* b) { return a.get() + b; }
+    friend std::string operator+(const char* a, const SurfaceTagProperty& b) { return a + b.get(); }
+};
 using ObjNameProperty = ObjTextProperty<&SceneObject::name>;
 using ObjTagProperty = ObjTextProperty<&SceneObject::tag>;
 } // namespace detail
@@ -1392,6 +1416,8 @@ struct PhysicsAccess {
     bool Raycast(const Vector3& direction, float distance) const;
     bool RaycastHit(const Vector3& direction, float distance,
                     Vector3& outHitPos, Vector3& outHitNormal) const;
+    // Tag of the surface a ray from this object hits first, "" when it hits nothing.
+    std::string SurfaceTag(const Vector3& direction, float distance) const;
 };
 
 // Read/write proxy for the object's transform lock. It intentionally remains
@@ -1415,6 +1441,46 @@ struct InvariableAccess {
     InvariableAccess& operator=(bool value) { set(value); return *this; }
 };
 
+// Blend shapes of an object's Renderer by name: `face.BlendShapes["Blink"] = 100;`. Weights are
+// percent, like the inspector sliders. An unknown name reads 0 and ignores writes.
+struct BlendShapeAccess {
+    SceneObject* const* pp = nullptr;
+    SceneObject* target() const { return detail::resolveAccessTarget(pp); }
+
+    struct Weight {
+        SceneObject* object = nullptr;
+        std::string name;
+        float get() const { return object ? FindBlendShapeWeight(object->blendShapes, name) : 0.0f; }
+        bool set(float value) const {
+            ScriptContext* c = ctxPtr();
+            return c && object && c->SetObjectBlendShapeWeight(object->id, name, value);
+        }
+        operator float() const { return get(); }
+        const Weight& operator=(float value) const { set(value); return *this; }
+        const Weight& operator=(const Weight& o) const { set(o.get()); return *this; }
+        const Weight& operator+=(float value) const { set(get() + value); return *this; }
+        const Weight& operator-=(float value) const { set(get() - value); return *this; }
+        const Weight& operator*=(float value) const { set(get() * value); return *this; }
+        const Weight& operator/=(float value) const { set(get() / value); return *this; }
+        Weight(SceneObject* o, std::string n) : object(o), name(std::move(n)) {}
+        Weight(const Weight&) = default;
+    };
+
+    Weight operator[](const std::string& name) const { return Weight(target(), name); }
+    int Count() const {
+        ScriptContext* c = ctxPtr();
+        SceneObject* t = target();
+        return c && t ? c->GetObjectBlendShapeCount(t->id) : 0;
+    }
+    std::string Name(int index) const {
+        ScriptContext* c = ctxPtr();
+        SceneObject* t = target();
+        return c && t ? c->GetObjectBlendShapeName(t->id, index) : std::string();
+    }
+    float Get(const std::string& name) const { return (*this)[name].get(); }
+    bool Set(const std::string& name, float weight) const { return (*this)[name].set(weight); }
+};
+
 struct ObjectFacade {
     ScriptContext* scriptCtx = nullptr;
     UILabelProxy UILabel{};
@@ -1422,6 +1488,7 @@ struct ObjectFacade {
     Rigidbody3DAccess Rigidbody3D{};
     TransformAccess   Transform{};
     PhysicsAccess     Physics{};
+    BlendShapeAccess  BlendShapes{};
     InvariableAccess  Invariable{};
     // V7 shorthands: `obj.position += v;`, `obj.rotation.y`, `obj.SetRotation(r)`.
     union { TransformAccess::PositionProxy position; TransformAccess::PositionProxy Position; };
@@ -1608,6 +1675,7 @@ struct SceneObj {
     TransformAccess   Transform{&ptr};
     PhysicsAccess     Physics{&ptr};
     AudioAccess       Audio{&ptr};
+    BlendShapeAccess  BlendShapes{&ptr};
     InvariableAccess  Invariable{&ptr};
 
     // Direct-read identity/state (C#-like, no ctx round-trip): Id, Name, Tag, Enabled.
@@ -1682,10 +1750,21 @@ using AudioSource = SceneObj;
 
 // The other object in a collision callback (`OnCollisionEnter(Col other)`). A validated handle:
 // `other == null`, `other.Tag`, `other.Id`; `(*other).tag` and `SceneObject*` uses still work.
+// `other.Tag` is the whole object's tag. `other.SurfaceTag` is the tag of the material this
+// object touched ("Glass" on the windows of a "Concrete" wall), or `other.Tag` when that
+// material has no tag of its own.
 struct Col : SceneObj {
-    using SceneObj::SceneObj;
-    Col() = default;
-    Col(const SceneObj& o) : SceneObj(o) {}
+    detail::SurfaceTagProperty SurfaceTag;
+
+    Col(SceneObject* p) noexcept : SceneObj(p), SurfaceTag{&ptr} {}
+    Col() : Col(static_cast<SceneObject*>(nullptr)) {}
+    Col(std::nullptr_t) : Col() {}
+    Col(const SceneObj& o) : Col(o.ptr) {}
+    Col(const Col& o) : Col(o.ptr) {}
+    Col& operator=(const Col& o) { ptr = o.ptr; return *this; }
+    Col& operator=(const SceneObj& o) { ptr = o.ptr; return *this; }
+    Col& operator=(SceneObject* p) { ptr = p; return *this; }
+    Col& operator=(std::nullptr_t) { ptr = nullptr; return *this; }
 };
 
 // Access proxy implementations
@@ -1918,6 +1997,18 @@ inline bool PhysicsAccess::RaycastHit(const Vector3& direction, float distance,
     SceneObject* t = target();
     if (!t) return false;
     return c->RaycastClosest(t->position, direction, distance, &outHitPos, &outHitNormal, nullptr);
+}
+
+inline std::string PhysicsAccess::SurfaceTag(const Vector3& direction, float distance) const {
+    ScriptContext* c = ctxPtr();
+    SceneObject* t = c ? target() : nullptr;
+    if (!t) return std::string();
+    Vector3 hit(0.0f);
+    int hitId = -1;
+    if (!c->RaycastClosestIgnoring(t->position, direction, distance, t->id, &hit, nullptr, nullptr, &hitId)) {
+        return std::string();
+    }
+    return c->GetSurfaceTag(hitId, hit);
 }
 
 inline int PhysicsAccess::ContactCount() const {
