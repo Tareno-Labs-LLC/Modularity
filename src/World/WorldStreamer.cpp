@@ -227,7 +227,8 @@ void Streamer::workerMain() {
         ++mBuildCount;
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            mInFlight.erase(job.key);
+            // The key stays in mInFlight until integrate() takes the result, so select()
+            // does not queue a second build of a tile whose result is already waiting.
             mResults.push_back(std::move(r));
         }
     }
@@ -409,6 +410,7 @@ void Streamer::integrate(int budget) {
             if (mResults.empty()) break;
             r = std::move(mResults.front());
             mResults.pop_front();
+            mInFlight.erase(r.key);
         }
         if (r.generation != mGeneration) {
             // Selection may have skipped this tile while an old job still held it.
@@ -423,6 +425,7 @@ void Streamer::integrate(int budget) {
             slot = allocSlot();
             if (slot < 0) {
                 std::lock_guard<std::mutex> lock(mMutex);
+                mInFlight.insert(r.key);
                 mResults.push_front(std::move(r));
                 break;
             }
@@ -630,6 +633,7 @@ void Streamer::update(const glm::dvec3& focus, bool wantCollision, IPhysicsBacke
         std::lock_guard<std::mutex> lock(mMutex);
         ++mGeneration;
         mQueue.clear();
+        for (const Result& dropped : mResults) mInFlight.erase(dropped.key);
         mResults.clear();
     }
 

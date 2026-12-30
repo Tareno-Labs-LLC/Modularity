@@ -833,7 +833,10 @@ namespace {
         static auto* cache = new std::unordered_map<std::string, std::string>();
         std::lock_guard<std::mutex> lock(identityMutex);
         if (auto it = cache->find(driver); it != cache->end()) return it->second;
-        std::string identity = runCaptureTrimmed(driver + " -dumpfullversion -dumpmachine 2>/dev/null");
+        // One query each: GCC prints only the first of -dumpfullversion/-dumpmachine and
+        // clang only the last, so a combined call missed clang (Xcode, NDK) upgrades.
+        std::string identity = runCaptureTrimmed("{ " + driver + " --version | head -n 1; " + driver +
+                                                 " -dumpmachine; } 2>/dev/null");
         for (char& c : identity) {
             if (c == '\n' || c == '\r') c = ' ';
         }

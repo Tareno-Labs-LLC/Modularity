@@ -55,6 +55,7 @@ std::string Decide(const std::vector<const SceneObject*>& parts, Group& group) {
     const SceneObject& first = *parts.front();
     if (parts.size() > static_cast<size_t>(kMaxMaterialSlots)) return "too many parts";
     const SceneObject* owner = nullptr;
+    const SceneObject* firstSkinned = nullptr;   // compare rigs against this, not parts.front()
     std::vector<size_t> solid;
     for (size_t i = 0; i < parts.size(); ++i) {
         const SceneObject& part = *parts[i];
@@ -62,9 +63,11 @@ std::string Decide(const std::vector<const SceneObject*>& parts, Group& group) {
         if (part.enabled != first.enabled) return "only some parts are enabled";
         if (part.layer != first.layer) return "the parts are on different layers";
         if (part.faceCamera != first.faceCamera) return "only some parts face the camera";
-        if (part.hasSkeletalAnimation && first.hasSkeletalAnimation &&
-            (part.skeletal.skeletonRootId != first.skeletal.skeletonRootId ||
-             part.skeletal.enabled != first.skeletal.enabled)) return "the parts use different skeletons";
+        if (part.hasSkeletalAnimation) {
+            if (!firstSkinned) firstSkinned = &part;
+            else if (part.skeletal.skeletonRootId != firstSkinned->skeletal.skeletonRootId ||
+                     part.skeletal.enabled != firstSkinned->skeletal.enabled) return "the parts use different skeletons";
+        }
         if (HasOtherComponents(part)) {
             if (owner) return "more than one part has its own components or scripts";
             owner = &part;

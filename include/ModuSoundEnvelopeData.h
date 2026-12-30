@@ -219,7 +219,8 @@ inline const Clip* find(std::string path) {
 inline float sample(const Clip& clip, float time) {
     if (time < 0 || time >= clip.count * step) return 0;
     const float position = time / step;
-    const int i = static_cast<int>(position);
+    // Float rounding can put time just under count*step yet position at count.
+    const int i = std::min(static_cast<int>(position), clip.count - 1);
     const int j = std::min(i + 1, clip.count - 1);
     const float fraction = position - i;
     return (clip.values[i] * (1 - fraction) + clip.values[j] * fraction) / 255.0f;

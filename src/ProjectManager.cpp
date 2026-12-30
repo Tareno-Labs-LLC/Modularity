@@ -3889,14 +3889,14 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
         {"hasWorld", +[](SceneObject& obj, const std::string& value) { obj.hasWorld = std::stoi(value) != 0; }},
         {"worldEnabled", +[](SceneObject& obj, const std::string& value) { obj.hasWorld = true; obj.world.enabled = std::stoi(value) != 0; }},
         {"worldDefinition", +[](SceneObject& obj, const std::string& value) { obj.hasWorld = true; obj.world.definitionPath = value; }},
-        {"worldViewDistance", +[](SceneObject& obj, const std::string& value) { obj.world.viewDistance = std::stof(value); }},
+        {"worldViewDistance", +[](SceneObject& obj, const std::string& value) { obj.world.viewDistance = std::clamp(std::stof(value), 1000.0f, 60000.0f); }},
         {"worldCollisionDistance", +[](SceneObject& obj, const std::string& value) { obj.world.collisionDistance = std::stof(value); }},
-        {"worldSplitFactor", +[](SceneObject& obj, const std::string& value) { obj.world.splitFactor = std::stof(value); }},
+        {"worldSplitFactor", +[](SceneObject& obj, const std::string& value) { obj.world.splitFactor = std::clamp(std::stof(value), 1.1f, 4.0f); }},
         {"worldMaxCollisionTiles", +[](SceneObject& obj, const std::string& value) { obj.world.maxCollisionTiles = std::stoi(value); }},
         {"worldTileCache", +[](SceneObject& obj, const std::string& value) { obj.world.tileCacheSize = std::stoi(value); }},
         {"worldTilesPerFrame", +[](SceneObject& obj, const std::string& value) { obj.world.tilesPerFrame = std::stoi(value); }},
-        {"worldWorkers", +[](SceneObject& obj, const std::string& value) { obj.world.workerThreads = std::stoi(value); }},
-        {"worldTileResolution", +[](SceneObject& obj, const std::string& value) { obj.world.fineResolution = std::stoi(value); }},
+        {"worldWorkers", +[](SceneObject& obj, const std::string& value) { obj.world.workerThreads = std::clamp(std::stoi(value), 1, 8); }},
+        {"worldTileResolution", +[](SceneObject& obj, const std::string& value) { obj.world.fineResolution = std::clamp(std::stoi(value), 17, 513); }},
         {"worldStreamInEditor", +[](SceneObject& obj, const std::string& value) { obj.world.streamInEditor = std::stoi(value) != 0; }},
         {"worldShowTileBounds", +[](SceneObject& obj, const std::string& value) { obj.world.showTileBounds = std::stoi(value) != 0; }},
         {"worldOverrideMall", +[](SceneObject& obj, const std::string& value) { obj.world.overrideMall = std::stoi(value) != 0; }},
@@ -4369,8 +4369,12 @@ const std::unordered_map<std::string, KeyHandler>& GetSceneObjectKeyHandlers() {
              obj.meshParts.clear();
              std::stringstream ss(value);
              std::string item;
-             while (std::getline(ss, item, ',')) {
-                 if (!item.empty()) obj.meshParts.push_back(std::stoi(item));
+             // At most one part per material slot (the importer's own cap): more would copy
+             // vertex data without limit and collide with the next owner's slot object ids.
+             while (std::getline(ss, item, ',') && obj.meshParts.size() < 256) {
+                 if (item.empty()) continue;
+                 const int part = std::stoi(item);
+                 if (part >= 0) obj.meshParts.push_back(part);
              }
              if (g_deferSceneAssetLoading || obj.meshPath.empty() || !obj.hasRenderer ||
                  obj.renderType != RenderType::Model) {
