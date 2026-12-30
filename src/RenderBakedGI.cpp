@@ -370,10 +370,19 @@ void Renderer::stepBakeAreaLoad(bool finishNow) {
         load.data = load.read.get();
         const bool ok = load.data && variant && !variant->state.valid && beginBakedGrid(load.state, *load.data);
         if (!ok) {
-            if (variant && !variant->state.valid) {
-                std::cerr << "[BakedGI] could not load area bake " << load.path << "\n";
-                variant->state.failedPath = load.path;
+            // Mark every unbaked variant that shares this file, not just the one found
+            // above: startNext may have started the read for a later duplicate, and if
+            // that one is never marked the scene-load loop restarts the read forever.
+            bool marked = false;
+            for (BakeArea& a : bakeAreas) {
+                if (a.configId != load.configId) continue;
+                for (BakeAreaVariant& v : a.variants) {
+                    if (v.path != load.path || v.state.valid) continue;
+                    v.state.failedPath = load.path;
+                    marked = true;
+                }
             }
+            if (marked) std::cerr << "[BakedGI] could not load area bake " << load.path << "\n";
             releaseBakedState(load.state);
             bakeAreaLoad.reset();
             return;

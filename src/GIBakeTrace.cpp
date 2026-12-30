@@ -14,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -53,7 +54,24 @@ bool ParallelFor(size_t count, size_t grain, const GIBakeProgress& progress, flo
     std::vector<std::thread> threads;
     const int wanted = static_cast<int>(std::min<size_t>(static_cast<size_t>(WorkerCount()), (count + grain - 1) / grain));
     running = wanted;
-    for (int i = 0; i < wanted; ++i) threads.emplace_back(work);
+    for (int i = 0; i < wanted; ++i) {
+        try {
+            threads.emplace_back(work);
+        } catch (const std::system_error&) {
+            // Out of threads: count only the ones that started (a joinable thread left in
+            // the vector during unwinding would call std::terminate).
+            std::lock_guard<std::mutex> lock(mutex);
+            running -= wanted - i;
+            break;
+        }
+    }
+    if (threads.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            running = 1;
+        }
+        work();     // no helper could start: do it all here
+    }
     bool keep = true;
     {
         std::unique_lock<std::mutex> lock(mutex);

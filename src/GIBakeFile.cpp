@@ -10,7 +10,10 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 #include <future>
 #include <mutex>
 #include <system_error>
@@ -207,6 +210,9 @@ bool UnpackGIBake(const uint8_t* bytes, size_t size, std::vector<uint8_t>& plain
     const uint64_t plainSize = PackedPlainSize(bytes, size);
     const size_t chunk = size >= kPackedHeader ? ReadU32(bytes + 16) : 0;
     // LZ4 cannot shrink anything by more than 255 times: refuse sizes the file cannot hold.
+    // On 32-bit builds a plain size past SIZE_MAX would be truncated by resize() below
+    // while the chunk count still uses the full size.
+    if (plainSize > static_cast<uint64_t>(SIZE_MAX)) return Fail(error, "bake too large for this build");
     if (plainSize == 0 || plainSize > kMaxPlainSize || plainSize / 256 > size || chunk < 65536 ||
         chunk > (size_t(64) << 20)) return Fail(error, "invalid packed size");
     const size_t count = static_cast<size_t>((plainSize + chunk - 1) / chunk);
@@ -375,7 +381,8 @@ bool DecodeGIBake(const uint8_t* bytes, size_t size, GIBakeData& out, std::strin
     if (!(d.spacing > 0.0f) || d.spacing > 1000.0f) return Fail(error, "invalid spacing");
     if (dx < 1 || dy < 1 || dz < 1 || dx > 1024 || dy > 1024 || dz > 1024) return Fail(error, "invalid dimensions");
     const size_t slabs = d.hasDirect ? 12 : 6;
-    const size_t texels = static_cast<size_t>(dx) * dy * dz * slabs;
+    // 64-bit maths: dims up to 1024^3 * 12 slabs * 4 overflows a 32-bit size_t.
+    const uint64_t texels = static_cast<uint64_t>(dx) * dy * dz * slabs;
     if (texels * 4 > kMaxGridHalfs || texels * 4 != gridCount) return Fail(error, "grid size mismatch");
     // The 3D texture height is dy * slabs and must fit a GL 3D texture.
     if (static_cast<size_t>(dy) * slabs > 4096) return Fail(error, "grid height too large");
@@ -427,7 +434,8 @@ bool DecodeGIBake(const uint8_t* bytes, size_t size, GIBakeData& out, std::strin
     return true;
 }
 
-bool LoadGIBake(const std::string& path, GIBakeData& out, std::string* error) {
+namespace {
+bool LoadGIBakeUnchecked(const std::string& path, GIBakeData& out, std::string* error) {
     if (path.empty()) return Fail(error, "no path");
     std::vector<uint8_t> bytes = Modularity::Platform::GetAssetSource().ReadAll(path);
     if (bytes.empty()) {
@@ -440,6 +448,21 @@ bool LoadGIBake(const std::string& path, GIBakeData& out, std::string* error) {
         bytes.swap(plain);      // the packed bytes go before the decoded copy is made
     }
     return DecodeGIBake(bytes.data(), bytes.size(), out, error);
+}
+} // namespace
+
+bool LoadGIBake(const std::string& path, GIBakeData& out, std::string* error) {
+    // A big bake can need several GB for the packed, plain and decoded copies. Running out
+    // must fail this load, not throw out of the area loader's future or ensureBakedGI.
+    try {
+        return LoadGIBakeUnchecked(path, out, error);
+    } catch (const std::bad_alloc&) {
+        out = GIBakeData{};
+        return Fail(error, "not enough memory to load the bake");
+    } catch (const std::exception& e) {
+        out = GIBakeData{};
+        return Fail(error, e.what());
+    }
 }
 
 namespace {
