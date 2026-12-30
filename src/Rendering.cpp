@@ -1732,8 +1732,9 @@ static void applyCpuSkinning(const OBJLoader::LoadedMesh& meshInfo, const std::v
 void OBJLoader::LoadedMesh::expandBoundsForBlendShapes(const std::vector<BlendShapeWeight>& weights,
                                                        glm::vec3& lo, glm::vec3& hi) const {
     if (weights.empty()) return;
+    // No `deltas.empty()` skip: a combined multi-material mesh keeps only each shape's name
+    // and extents, and a shape with no extents adds nothing anyway.
     for (const BlendShape& shape : blendShapes) {
-        if (shape.deltas.empty()) continue;
         const float w = FindBlendShapeWeight(weights, shape.name) * 0.01f;
         if (w == 0.0f) continue;
         const glm::vec3 a = shape.deltaMin * w;

@@ -778,6 +778,10 @@ bool JoltPhysicsBackend::addStreamedTerrain(const SceneObject& tile) {
 void JoltPhysicsBackend::removeStreamedTerrain(int tileId) {
     auto it = mStreamedTerrain.find(tileId);
     if (it == mStreamedTerrain.end()) return;
+    // The body's id mapping goes away below, so Jolt's OnContactRemoved can't map it
+    // back to this tile. End its pairs now, or they stay "touching" and the next tile
+    // reusing this slot id never gets an Enter.
+    endCollisionPairsForObject(tileId);
     if (mPhysicsSystem && !it->second.IsInvalid()) {
         JPH::BodyInterface& bi = mPhysicsSystem->GetBodyInterfaceNoLock();
         bi.RemoveBody(it->second);

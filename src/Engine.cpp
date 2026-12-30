@@ -10081,6 +10081,7 @@ void Engine::updateNetworking(float delta) {
         config.sendRateHz = cfgSource.sendRateHz;
         config.serializationRateHz = cfgSource.serializationRateHz;
         config.maxOutboundBytesPerSecond = cfgSource.maxOutboundBytesPerSecond;
+        config.despawnObjectsOnOwnerLeave = cfgSource.despawnOnOwnerLeave;
 
         Net::SceneBridge bridge;
         bridge.sceneObjects = &sceneObjects;
@@ -10093,6 +10094,11 @@ void Engine::updateNetworking(float delta) {
                 return nullptr;
             }
             return moduObjAssetCache.get(it->second, outError);
+        };
+        // Remote transforms and spawns write world TRS; without this the next
+        // hierarchy pass copies the stale local TRS back over them for root objects.
+        bridge.syncLocalTransform = [this](int sceneObjectId) {
+            if (SceneObject* obj = findObjectById(sceneObjectId)) syncLocalTransform(*obj);
         };
 
 
@@ -10263,7 +10269,9 @@ void Engine::updateScripts(float delta) {
             scriptTickCount = static_cast<int>(scriptTickAccumulator / step);
             if (scriptTickCount > kMaxTicksPerFrame) {
                 scriptTickCount = kMaxTicksPerFrame;
-                scriptTickAccumulator = step;
+                // Keep exactly the ticks run this frame, so the subtraction below leaves 0
+                // (setting it to one step left it at -7 steps and skipped the next ticks).
+                scriptTickAccumulator = static_cast<double>(kMaxTicksPerFrame) * step;
             }
             scriptTickAccumulator -= static_cast<double>(scriptTickCount) * step;
             scriptTickDelta = static_cast<float>(step);

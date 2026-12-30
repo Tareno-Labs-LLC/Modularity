@@ -690,7 +690,9 @@ void Renderer::TerrainState::prepareSurfaces(Renderer& renderer, const std::vect
 
         // Layer arrays: shared between every terrain with the same layer settings.
         const uint64_t signature = LayerSignature(t);
-        if (e.albedoArray == 0 || e.layerSignature != signature) {
+        // A terrain out of view for a long time can have its shared set dropped by the
+        // sweep below while its entry still holds the deleted texture names: rebuild then.
+        if (e.albedoArray == 0 || e.layerSignature != signature || !sharedLayers.count(signature)) {
             auto shared = sharedLayers.find(signature);
             if (shared == sharedLayers.end()) {
                 ProfilerScope scope("Terrain::BuildLayerArrays", ProfilerSampleCategory::Asset);
@@ -709,8 +711,7 @@ void Renderer::TerrainState::prepareSurfaces(Renderer& renderer, const std::vect
             e.normalArray = shared->second.normal;
             e.layerSignature = signature;
         } else {
-            auto shared = sharedLayers.find(signature);
-            if (shared != sharedLayers.end()) shared->second.lastUse = epoch;
+            sharedLayers.find(signature)->second.lastUse = epoch;
         }
     }
     // Drop layer sets nothing has used for a long while (edited layer settings leave old sets behind).
