@@ -2685,11 +2685,23 @@ endif()
 # so skip CPack entirely on Android.
 if(NOT ANDROID)
 
-# The release label in the archive name: "Modularity V7.0 - Windows.zip", whose
-# top folder carries the same name. build.ps1 --version=V7.1 overrides it, and
-# moves the finished archive from the binary dir up next to Dev-ExportedBuild.
-set(MODULARITY_RELEASE_VERSION "V7.0" CACHE STRING
-    "Release label used in the packaged archive name (e.g. V7.0)")
+# The release label in the archive name: "Modularity V7.0-R1 - Windows.zip", whose
+# top folder carries the same name. It comes from src/EngineVersion.h;
+# build.ps1 --version=V7.1-B1 overrides it, and moves the finished archive from
+# the binary dir up next to Dev-ExportedBuild.
+set(MODULARITY_RELEASE_VERSION "" CACHE STRING
+    "Overrides the release label in the packaged archive name (default: src/EngineVersion.h)")
+# "V7.0" is the old default, still cached in build directories made before this.
+if(NOT MODULARITY_RELEASE_VERSION OR MODULARITY_RELEASE_VERSION STREQUAL "V7.0")
+    set(_modularity_version_header "${CMAKE_CURRENT_SOURCE_DIR}/src/EngineVersion.h")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_modularity_version_header}")
+    file(STRINGS "${_modularity_version_header}" _modularity_version_line
+        REGEX "^#define MODULARITY_ENGINE_VERSION_LABEL ")
+    if(NOT _modularity_version_line MATCHES "\"([^\"]+)\"")
+        message(FATAL_ERROR "No MODULARITY_ENGINE_VERSION_LABEL in ${_modularity_version_header}")
+    endif()
+    set(MODULARITY_RELEASE_VERSION "${CMAKE_MATCH_1}")
+endif()
 
 string(REGEX REPLACE "^[Vv]" "" _modularity_release_number "${MODULARITY_RELEASE_VERSION}")
 set(CPACK_PACKAGE_NAME "Modularity")

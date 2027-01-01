@@ -1,4 +1,5 @@
 #include "PackageManager.h"
+#include "EngineVersion.h"
 #include "Platform/ProcessLaunch.h"
 #include "Sha256.h"
 
@@ -397,17 +398,6 @@ int countChar(const std::string& line, char target) {
     return static_cast<int>(std::count(line.begin(), line.end(), target));
 }
 
-std::string normalizeVersionToken(std::string value) {
-    std::string out;
-    out.reserve(value.size());
-    for (char c : value) {
-        if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
 bool startsWithInsensitive(const std::string& value, const std::string& prefix) {
     if (value.size() < prefix.size()) {
         return false;
@@ -591,7 +581,7 @@ bool PackageManager::hasUpdateAvailable(const std::string& id) const {
         return false;
     }
     const bool hasProjectLegacy = hasLegacyVersionedPackageAt(packagesFolder(), *pkg);
-    const bool hasGlobalLegacy = hasLegacyVersionedPackageAt(globalPackagesFolder() / currentEngineVersion() / pkg->author, *pkg) ||
+    const bool hasGlobalLegacy = hasLegacyVersionedPackageAt(globalPackagesFolder() / engineVersionNumber() / pkg->author, *pkg) ||
                                  hasLegacyVersionedPackageAt(globalPackagesFolder(), *pkg);
     const bool available = hasProjectLegacy || hasGlobalLegacy;
     updateAvailableCache.emplace(id, available);
@@ -1285,7 +1275,7 @@ fs::path PackageManager::resolveRegistrySourcePath(const PackageInfo& pkg) const
     }
 
     const fs::path packagesRoot = registryRoot / "Packages";
-    const fs::path preferredRoot = packagesRoot / currentEngineVersion();
+    const fs::path preferredRoot = packagesRoot / engineVersionNumber();
     auto searchRoot = [&](const fs::path& versionRoot) -> fs::path {
         if (!fs::exists(versionRoot, ec) || !fs::is_directory(versionRoot, ec)) {
             ec.clear();
@@ -1377,7 +1367,7 @@ fs::path PackageManager::packageCacheFolder() const {
 }
 
 fs::path PackageManager::globalRegistryPackagePath(const PackageInfo& pkg) const {
-    return normalizePath(globalPackagesFolder() / currentEngineVersion() / pkg.author / registryPackageFolderName(pkg));
+    return normalizePath(globalPackagesFolder() / engineVersionNumber() / pkg.author / registryPackageFolderName(pkg));
 }
 
 fs::path PackageManager::registryPackageFolderName(const PackageInfo& pkg) const {
@@ -1895,50 +1885,15 @@ bool PackageManager::isBuiltIn(const std::string& id) const {
 
 #pragma region Utility Helpers
 std::string PackageManager::currentEngineVersion() {
-    return "7.0.0";
+    return std::string(MODULARITY_ENGINE_VERSION_LABEL).substr(1);
+}
+
+std::string PackageManager::engineVersionNumber() {
+    return MODULARITY_ENGINE_VERSION_NUMBER;
 }
 
 bool PackageManager::isCompatibleVersionString(const std::string& rule, const std::string& currentVersion) {
-    const std::string trimmedRule = trim(rule);
-    if (trimmedRule.empty()) {
-        return true;
-    }
-
-    const std::string normalizedRule = normalizeVersionToken(trimmedRule);
-    const std::string normalizedCurrent = normalizeVersionToken(currentVersion);
-    if (normalizedRule.empty() || normalizedCurrent.empty()) {
-        return true;
-    }
-
-    auto parseParts = [](const std::string& version) {
-        std::vector<int> parts;
-        std::stringstream ss(version);
-        std::string token;
-        while (std::getline(ss, token, '.')) {
-            try {
-                parts.push_back(std::stoi(token));
-            } catch (...) {
-                parts.push_back(0);
-            }
-        }
-        return parts;
-    };
-
-    std::vector<int> requiredParts = parseParts(normalizedRule);
-    std::vector<int> currentParts = parseParts(normalizedCurrent);
-    const size_t count = std::max(requiredParts.size(), currentParts.size());
-    requiredParts.resize(count, 0);
-    currentParts.resize(count, 0);
-
-    for (size_t i = 0; i < count; ++i) {
-        if (currentParts[i] > requiredParts[i]) {
-            return true;
-        }
-        if (currentParts[i] < requiredParts[i]) {
-            return false;
-        }
-    }
-    return true;
+    return engineVersionSatisfies(rule, currentVersion);
 }
 
 std::string PackageManager::trim(const std::string& value) {

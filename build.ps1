@@ -524,7 +524,7 @@ function Show-Usage {
     Write-Host '  --no-discord            Build without the Discord Social SDK'
     Write-Host '  --zip                   Package as .zip (default; fast to compress)'
     Write-Host '  --7z                    Package as .7z (smaller, but much slower)'
-    Write-Host '  --version=<label>       Release label in the archive name (default: V7.0)'
+    Write-Host '  --version=<label>       Release label in the archive name (default: src\EngineVersion.h)'
     Write-Host '  --asan                  AddressSanitizer build into Build-ASAN\ (also --ASANDEBUG, --fsanitize)'
     Write-Host '  --help                  Show this help message'
 }
@@ -545,9 +545,10 @@ $buildCppStandard = 'c++23'
 # rival the compile time on a 4-core machine. Pass --7z for release builds.
 $packageFormat = 'ZIP'
 $packageExt = 'zip'
-# Release label for the archive name: "Modularity V7.0 - Windows.zip". Also
+# Release label for the archive name: "Modularity V7.0-R1 - Windows.zip". Also
 # baked into CMake (MODULARITY_RELEASE_VERSION) so a bare cpack run agrees.
-$releaseVersion = 'V7.0'
+# Left empty here, it is read from src\EngineVersion.h once the root is known.
+$releaseVersion = ''
 $asanBuild = $false
 $jobs = 0
 
@@ -620,6 +621,16 @@ if (-not $root) {
     exit 1
 }
 Set-Location $root
+
+if (-not $releaseVersion) {
+    $versionHeader = Join-Path $root 'src\EngineVersion.h'
+    $versionLine = Select-String -LiteralPath $versionHeader -Pattern '^#define MODULARITY_ENGINE_VERSION_LABEL "([^"]+)"' | Select-Object -First 1
+    if (-not $versionLine) {
+        Write-Err "No MODULARITY_ENGINE_VERSION_LABEL in $versionHeader"
+        exit 1
+    }
+    $releaseVersion = $versionLine.Matches[0].Groups[1].Value
+}
 
 # build\ holds exactly three things:
 #   Dev-Resources\      the CMake trees, debug files (.pdb, import .lib) and

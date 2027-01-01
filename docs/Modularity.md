@@ -24,7 +24,7 @@ The build scripts do the heavy lifting so you don't have to memorize CMake. They
   - Initializes git submodules.
   - Builds the editor into `build/` (`build.sh`), or on Windows (`build.ps1`) keeps the CMake tree in `build/Dev-Resources/` and links the editor and player into `build/Dev-ExportedBuild/`.
   - Builds a player-only target into `player-cache/` inside that CMake tree; game exports reuse it.
-  - Packages a release archive (`build/Modularity V7.0 - Windows.zip` on Windows).
+  - Packages a release archive (`build/Modularity V7.0-R1 - Windows.zip` on Windows).
 - `build.sh --Windows` cross-builds a Windows target from Linux using MinGW-w64.
   - Needs `x86_64-w64-mingw32-g++` or `x86_64-w64-mingw32-clang++` plus `windres`.
   - Uses the vendored GLFW MinGW toolchain file.

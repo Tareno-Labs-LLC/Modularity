@@ -63,7 +63,7 @@ ScriptToolchainStamp currentScriptToolchainStamp(const std::vector<fs::path>& in
     ScriptToolchainStamp stamp;
     stamp.abiVersion = MODULARITY_NATIVE_SCRIPT_ABI_VERSION;
     stamp.layoutSignature = MODULARITY_SCRIPT_LAYOUT_SIGNATURE();
-    stamp.engineVersion = PackageManager::currentEngineVersion();
+    stamp.engineVersion = PackageManager::engineVersionNumber();
 
     for (const fs::path& dir : includeDirs) {
         if (dir.empty()) continue;
