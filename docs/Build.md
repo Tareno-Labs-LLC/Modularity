@@ -17,6 +17,19 @@ See `CLAUDE.md` for the full flag list. (it's human readable too, no worries!)
 ./buildandrun.sh                 # Build.sh then run the resulting binary
 ```
 
+## Version names
+The version lives in `src/EngineVersion.h`; change the label there and the About window, launcher, package checks and archive names follow. Labels sort oldest to newest like this:
+
+| Label | Build |
+| --- | --- |
+| `V7.0-NX1` | NEXT build |
+| `V7.0-A1` | Alpha |
+| `V7.0-B1` | Beta |
+| `V7.0-RC1` | Release candidate |
+| `V7.0-R1` | Release |
+
+`tools/version-selftest/run.sh` checks the order and that older names (`6.8+`, `V7.0 Beta`, `Modularity-7.0-PreRelease-2`) still read correctly.
+
 ## Windows (`build.ps1`) output layout
 `build.ps1` (or the `build.bat` shim) leaves exactly three things in `build\`:
 
@@ -24,11 +37,11 @@ See `CLAUDE.md` for the full flag list. (it's human readable too, no worries!)
 | --- | --- |
 | `Dev-ExportedBuild\` | The runnable editor and player. The linker writes `Modularity.exe` and `ModularityPlayer.exe` straight here; POST_BUILD steps add the DLLs, `Resources\` and the Script SDK. Run the editor from here. |
 | `Dev-Resources\` | Everything you only open to debug: the CMake tree, `.pdb` files and the import `.lib` scripts link against (`Dev-Resources\Release\`), the `player-cache\` tree game exports reuse, and `github-publish` (kept by `--clean`). |
-| `Modularity V7.0 - Windows.zip` | The release archive, built by CPack from the install rules (not a copy of `Dev-ExportedBuild`): no PDBs, import libs, PhysX SDK headers or unused FFmpeg DLLs. `Modularity.exe` sits at the top of the archive's folder. |
+| `Modularity V7.0-R1 - Windows.zip` | The release archive, built by CPack from the install rules (not a copy of `Dev-ExportedBuild`): no PDBs, import libs, PhysX SDK headers or unused FFmpeg DLLs. `Modularity.exe` sits at the top of the archive's folder. |
 
 ```powershell
-.\build.ps1                  # Release build + "Modularity V7.0 - Windows.zip"
-.\build.ps1 --version=V7.1   # change the release label
+.\build.ps1                  # Release build + "Modularity V7.0-R1 - Windows.zip"
+.\build.ps1 --version=V7.1-B1   # change the release label for this build only
 .\build.ps1 --7z             # .7z instead of .zip (smaller, slower)
 .\build.ps1 --clean          # wipe Dev-Resources (keeping github-publish) and Dev-ExportedBuild; Build-Android is untouched
 ```

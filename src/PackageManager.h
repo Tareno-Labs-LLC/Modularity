@@ -83,7 +83,8 @@ public:
     };
     bool resolveRegistryPackageLocations(const std::string& id, RegistryPackageLocations& out) const;
 
-    static std::string currentEngineVersion();
+    static std::string currentEngineVersion();  // release label without the V: "7.0-R1"
+    static std::string engineVersionNumber();   // plain number for paths and stamps: "7.0.0"
     fs::path globalPackagesRoot() const { return globalPackagesFolder(); }
 
 private:

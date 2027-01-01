@@ -2,6 +2,7 @@
 #include "../../EditorLocalization.h"
 #include "../CodexPluginSetup.h"
 #include "Engine.h"
+#include "EngineVersion.h"
 #include "TerrainRuntime.h"
 
 namespace Loc = Modularity::Loc;
@@ -709,7 +710,7 @@ void Engine::renderMainMenuBar(bool embedded) {
                        moduLogo)) {
       ImGui::PushFont(nullptr, ImGui::GetFontSize() * 0.90f);
       cardModalText("aka ModuEngine");
-      cardModalText("V7.0 Beta");
+      cardModalText(MODULARITY_ENGINE_VERSION_LABEL);
       ImGui::PopFont();
       ImGui::Spacing();
       cardModalText("Modularity™ is a trademark of Tareno Labs™");

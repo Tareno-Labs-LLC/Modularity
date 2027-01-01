@@ -134,7 +134,7 @@ A Windows build leaves exactly three things in `build\`:
 `build.ps1 --asan` builds an AddressSanitizer editor and player into `Build-ASAN\` instead (never packaged).
 
 Android work lives next to `build\` in `Build-Android\` (SDK/NDK, the Android editor's Cling/TinyCC caches, APKs and their signing key).
-- `Modularity V7.0 - Windows.zip`: the release archive (`build.ps1 --version=V7.1` changes the label, `--7z` the format).
+- `Modularity V7.0-R1 - Windows.zip`: the release archive (named from `src/EngineVersion.h`; `build.ps1 --version=V7.1-B1` changes the label, `--7z` the format).
 See [docs/Build.md](docs/Build.md) for build flags, Android requirements, packaging, CPU compatibility, and release verification details.
 
 ## Project status and known limitations
